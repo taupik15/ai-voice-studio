@@ -5,7 +5,7 @@
  * intercepted here (handled directly by IndexedDB & OPFS Model Manager).
  */
 
-const SHELL_CACHE = 'ai-voice-studio-shell-v1';
+const SHELL_CACHE = 'ai-voice-studio-shell-v2';
 const SHELL_ASSETS = [
   './',
   './index.html',

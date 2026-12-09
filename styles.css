@@ -296,13 +296,15 @@ button:disabled {
 /* Engine Switcher */
 .engine-switcher {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 8px;
 }
 
 .engine-option {
+  min-width: 0;
+  overflow: hidden;
   text-align: left;
-  padding: 12px;
+  padding: 11px;
   border-radius: var(--radius-sm);
   background: var(--bg-elev);
   border: 1px solid var(--border);
@@ -318,7 +320,8 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 4px;
   margin-bottom: 4px;
 }
 
