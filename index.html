@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#090b10" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Voice Studio" />
+  <meta name="description" content="AI Voice Studio lokal di browser: TTS multilingual (Indonesia & bahasa asing), voice cloning, export MP3/WAV tanpa server." />
+  <title>AI Voice Studio — Local Browser TTS</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Desktop Sidebar -->
+    <aside class="sidebar" aria-label="Navigasi Utama">
+      <div class="brand">
+        <img class="brand-icon" src="./icons/icon.svg" alt="AI Voice Studio" />
+        <div>
+          <div class="brand-title">AI Voice Studio</div>
+          <div class="brand-sub">100% Lokal di Browser</div>
+        </div>
+      </div>
+
+      <button class="nav-item active" data-view="tts">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+        Text to Speech
+      </button>
+      <button class="nav-item" data-view="cloning">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h3l2-6 4 12 3-8 2 4h6"/></svg>
+        Voice Cloning
+      </button>
+      <button class="nav-item" data-view="voices">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        Voice Library
+      </button>
+      <button class="nav-item" data-view="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        Models &amp; Settings
+      </button>
+
+      <div class="sidebar-footer" id="sidebar-device-status">
+        <div><span class="status-dot" id="sidebar-dot"></span><span id="sidebar-status-text">Mendeteksi perangkat...</span></div>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <div class="main-wrap">
+      <!-- Mobile Header -->
+      <header class="mobile-header">
+        <div class="brand">
+          <img class="brand-icon" src="./icons/icon.svg" alt="AI Voice Studio" />
+          <div>
+            <div class="brand-title">AI Voice Studio</div>
+            <div class="brand-sub" id="mobile-engine-badge">Local Browser AI</div>
+          </div>
+        </div>
+        <button class="badge accent" data-view="settings" id="mobile-storage-pill">Model Manager</button>
+      </header>
+
+      <main class="main-content">
+        <!-- ═══════════════ VIEW 1: TEXT TO SPEECH ═══════════════ -->
+        <section id="view-tts" class="view">
+          <div class="page-header">
+            <h1 class="page-title">Text to Speech</h1>
+            <p class="page-desc">Ubah teks menjadi suara natural langsung di perangkatmu — tanpa backend dan tanpa API berbayar.</p>
+          </div>
+
+          <!-- Engine Switcher Card -->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Pilih Mesin AI</h2>
+              <span class="badge" id="tts-engine-status-badge">Siap</span>
+            </div>
+            <div class="engine-switcher">
+              <button class="engine-option active" id="btn-engine-arbo" data-engine="arbo">
+                <div class="engine-option-top">
+                  <span class="engine-option-name">ArboTTS Fast</span>
+                  <span class="badge green" id="badge-arbo-state">9 MB</span>
+                </div>
+                <div class="engine-option-meta">ID &amp; EN • WASM SIMD • Semua HP</div>
+              </button>
+              <button class="engine-option" id="btn-engine-omni" data-engine="omnivoice">
+                <div class="engine-option-top">
+                  <span class="engine-option-name">OmniVoice Pro</span>
+                  <span class="badge accent" id="badge-omni-state">1.2 GB</span>
+                </div>
+                <div class="engine-option-meta">Multilingual • WebGPU f16</div>
+              </button>
+            </div>
+            <div class="notice amber hidden" id="omni-compat-warning" style="margin-top: 10px; margin-bottom: 0;"></div>
+          </div>
+
+          <!-- Voice & Language Controls -->
+          <div class="card">
+            <div class="grid-2">
+              <div class="field">
+                <label class="field-label" for="tts-lang">Bahasa</label>
+                <select id="tts-lang" class="select"></select>
+              </div>
+              <div class="field">
+                <label class="field-label" for="tts-voice">
+                  <span>Karakter Suara</span>
+                  <button type="button" class="chip" id="btn-preview-voice" style="padding:2px 8px;margin:0;">Preview</button>
+                </label>
+                <select id="tts-voice" class="select"></select>
+              </div>
+            </div>
+
+            <!-- Custom Voice Instruct (OmniVoice only) -->
+            <div class="field hidden" id="omni-instruct-wrap" style="margin-top: 12px;">
+              <label class="field-label" for="tts-instruct">Instruksi Gaya Suara (Opsional, Bahasa Inggris)</label>
+              <input id="tts-instruct" class="input" type="text" placeholder="Contoh: female, warm, calm narrator, clear studio voice" />
+            </div>
+
+            <!-- Sliders -->
+            <div class="grid-2" style="margin-top: 12px;">
+              <div class="field">
+                <label class="field-label" for="tts-speed">
+                  <span>Kecepatan</span>
+                  <span id="tts-speed-val">1.00x</span>
+                </label>
+                <input id="tts-speed" class="range" type="range" min="0.7" max="1.4" step="0.05" value="1.0" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="tts-pause">
+                  <span>Jeda Antar Kalimat/Paragraf</span>
+                  <span id="tts-pause-val">300 ms</span>
+                </label>
+                <input id="tts-pause" class="range" type="range" min="0" max="1200" step="50" value="300" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Text Editor Card -->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Teks</h2>
+              <span class="badge" id="tts-char-count">0 karakter</span>
+            </div>
+            <textarea
+              id="tts-text"
+              class="textarea"
+              placeholder="Ketik atau tempel naskah panjang di sini... Gunakan [pause 1.0s] untuk menambahkan jeda khusus."
+            >Halo! Selamat datang di AI Voice Studio. Seluruh suara ini dihasilkan langsung secara lokal di perangkat kamu tanpa server dan tanpa biaya API.</textarea>
+
+            <div class="chip-row">
+              <button type="button" class="chip" data-sample="id">Contoh Indonesia</button>
+              <button type="button" class="chip" data-sample="en">Contoh Inggris</button>
+              <button type="button" class="chip" data-sample="story">Narasi Panjang</button>
+              <button type="button" class="chip" id="btn-insert-pause">+ [pause 0.8s]</button>
+              <button type="button" class="chip" id="btn-clear-text">Bersihkan</button>
+            </div>
+
+            <div class="btn-row" style="margin-top: 14px;">
+              <button id="btn-generate" class="btn btn-primary" style="flex: 1;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                Generate Audio
+              </button>
+              <button id="btn-cancel-gen" class="btn btn-danger hidden">Batalkan</button>
+            </div>
+
+            <!-- Live Progress -->
+            <div id="tts-progress" class="progress-wrap hidden">
+              <div class="progress-head">
+                <span id="tts-progress-detail">Menyiapkan model...</span>
+                <span id="tts-progress-pct">0%</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="tts-progress-bar"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Output Studio Player -->
+          <div id="player-card" class="card player-card hidden">
+            <div class="card-header">
+              <h2 class="card-title" id="player-title">Hasil Audio</h2>
+              <span class="badge green" id="player-metrics">-</span>
+            </div>
+            <canvas id="waveform-canvas" class="waveform-canvas"></canvas>
+            <audio id="audio-el" class="hidden"></audio>
+            <div class="player-controls">
+              <div class="player-meta">
+                <button id="btn-play-pause" class="play-btn" aria-label="Putar / Jeda">
+                  <svg id="icon-play" width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                  <svg id="icon-pause" class="hidden" width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/></svg>
+                </button>
+                <span class="player-time" id="player-time">0:00 / 0:00</span>
+              </div>
+              <div class="btn-row">
+                <button id="btn-dl-wav" class="btn btn-secondary btn-sm">Download WAV</button>
+                <button id="btn-dl-mp3" class="btn btn-primary btn-sm">Download MP3</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Session Audio History -->
+          <div id="history-card" class="card hidden">
+            <div class="card-header">
+              <h2 class="card-title">Riwayat Audio Sesi Ini</h2>
+              <button id="btn-clear-history" class="chip">Hapus Semua</button>
+            </div>
+            <div id="history-list"></div>
+          </div>
+        </section>
+
+        <!-- ═══════════════ VIEW 2: VOICE CLONING ═══════════════ -->
+        <section id="view-cloning" class="view hidden">
+          <div class="page-header">
+            <h1 class="page-title">Voice Cloning</h1>
+            <p class="page-desc">Analisis karakteristik suara dari rekaman sendiri atau mikrofon, 100% lokal di perangkat.</p>
+          </div>
+
+          <div class="notice amber">
+            <strong>Etika &amp; Izin:</strong> Hanya gunakan rekaman suara milik sendiri atau suara yang sudah mendapat izin eksplisit. Semua pemrosesan berjalan lokal — rekaman tidak pernah dikirim ke server.
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">1. Sumber Suara Referensi (5–15 detik)</h2>
+              <span class="badge accent">ArboTTS Acoustic Clone</span>
+            </div>
+
+            <div class="dropzone" id="clone-dropzone">
+              <input type="file" id="clone-file" accept="audio/*" class="hidden" />
+              <div style="font-weight: 600; margin-bottom: 4px;" id="clone-file-label">Ketuk untuk unggah audio (WAV, MP3, M4A)</div>
+              <div style="font-size: 12.5px; color: var(--text-muted);">Atau rekam langsung lewat mikrofon di bawah</div>
+            </div>
+
+            <div class="btn-row" style="margin-top: 12px;">
+              <button id="btn-rec-start" class="btn btn-secondary btn-sm">Rekam Mikrofon</button>
+              <button id="btn-rec-stop" class="btn btn-danger btn-sm hidden">Stop Rekam</button>
+              <span id="rec-status" class="badge hidden">Merekam...</span>
+            </div>
+
+            <div id="clone-analysis" class="hidden" style="margin-top: 14px;">
+              <div class="model-meta-grid">
+                <div class="meta-pill"><span>Pitch (F0)</span><strong id="clone-f0">-</strong></div>
+                <div class="meta-pill"><span>Karakter</span><strong id="clone-gender">-</strong></div>
+                <div class="meta-pill"><span>Durasi</span><strong id="clone-dur">-</strong></div>
+                <div class="meta-pill"><span>Adaptasi Pitch</span><strong id="clone-semi">-</strong></div>
+              </div>
+              <audio id="clone-ref-audio" controls style="width: 100%; height: 38px;"></audio>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">2. Teks untuk Suara Hasil Cloning</h2>
+            </div>
+            <div class="grid-2" style="margin-bottom: 10px;">
+              <div class="field">
+                <label class="field-label" for="clone-lang">Bahasa</label>
+                <select id="clone-lang" class="select">
+                  <option value="id">Bahasa Indonesia</option>
+                  <option value="en">English</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="field-label" for="clone-speed">
+                  <span>Kecepatan</span>
+                  <span id="clone-speed-val">1.00x</span>
+                </label>
+                <input id="clone-speed" class="range" type="range" min="0.7" max="1.4" step="0.05" value="1.0" />
+              </div>
+            </div>
+            <textarea id="clone-text" class="textarea" style="min-height: 100px;" placeholder="Ketik teks yang ingin dibacakan dengan karakter suara rekamanmu...">Halo, ini adalah suara hasil adaptasi lokal dari rekaman suaraku sendiri di AI Voice Studio.</textarea>
+            <button id="btn-clone-generate" class="btn btn-primary btn-block" style="margin-top: 12px;" disabled>
+              Generate dengan Suara Referensi
+            </button>
+          </div>
+
+          <div class="notice accent">
+            <strong>Info Roadmap (Phase 6):</strong> Mode di atas menggunakan adaptasi akustik + DSP ringan dari ArboTTS (~9 MB, langsung jalan di semua HP). <em>Neural Zero-Shot Voice Cloning</em> berbasis encoder HiggsAudioV2 (622 MB) + Whisper akan diaktifkan di rilis Phase 6 berikutnya.
+          </div>
+        </section>
+
+        <!-- ═══════════════ VIEW 3: VOICE LIBRARY ═══════════════ -->
+        <section id="view-voices" class="view hidden">
+          <div class="page-header">
+            <h1 class="page-title">Voice Library</h1>
+            <p class="page-desc">Jelajahi koleksi karakter suara bawaan pria dan wanita untuk ArboTTS maupun OmniVoice.</p>
+          </div>
+
+          <div class="chip-row" style="margin-bottom: 14px;">
+            <button class="chip active-filter" data-vfilter="all">Semua</button>
+            <button class="chip" data-vfilter="arbo">ArboTTS Fast</button>
+            <button class="chip" data-vfilter="omnivoice">OmniVoice Pro</button>
+            <button class="chip" data-vfilter="male">Pria</button>
+            <button class="chip" data-vfilter="female">Wanita</button>
+          </div>
+
+          <div id="voice-library-grid" class="voice-grid"></div>
+        </section>
+
+        <!-- ═══════════════ VIEW 4: MODELS & SETTINGS ═══════════════ -->
+        <section id="view-settings" class="view hidden">
+          <div class="page-header">
+            <h1 class="page-title">AI Model Manager &amp; Settings</h1>
+            <p class="page-desc">Unduh, kelola, dan hapus model AI langsung dari Hugging Face / CDN ke penyimpanan lokal browser.</p>
+          </div>
+
+          <!-- Storage Overview -->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Penyimpanan Browser Lokal</h2>
+              <button id="btn-refresh-storage" class="chip">Refresh</button>
+            </div>
+            <div class="progress-head">
+              <span id="storage-usage-text">Menghitung penyimpanan...</span>
+              <span id="storage-quota-text">-</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="storage-bar"></div>
+            </div>
+            <p style="font-size: 12px; color: var(--text-muted); margin: 10px 0 0;">
+              Catatan Safari iOS: Tambahkan situs ini ke <strong>Home Screen (PWA)</strong> agar cache model lebih awet dan tidak mudah dibersihkan otomatis oleh iOS.
+            </p>
+          </div>
+
+          <!-- Model Cards Container -->
+          <div id="model-manager-list"></div>
+
+          <!-- Memory Management -->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Pengelolaan Memori (RAM / GPU)</h2>
+            </div>
+            <p style="font-size: 13px; color: var(--text-muted); margin-top: 0;">
+              Lepaskan model aktif dari RAM/GPU tanpa menghapus file unduhan. Berguna di iPhone/Android agar tab tetap ringan.
+            </p>
+            <button id="btn-unload-ram" class="btn btn-secondary btn-sm">Kosongkan RAM / Unload Model Aktif</button>
+          </div>
+
+          <!-- Device Diagnostics -->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Diagnostik Perangkat</h2>
+              <span class="badge" id="diag-platform">-</span>
+            </div>
+            <div class="model-meta-grid" id="diag-grid"></div>
+          </div>
+
+          <!-- License Notice -->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Lisensi &amp; Privasi</h2>
+            </div>
+            <p style="font-size: 13px; color: var(--text-muted); margin: 0;">
+              Aplikasi ini 100% statis (GitHub Pages) dan tidak menyimpan bobot model di repository. Kode engine WebGPU menggunakan lisensi <strong>Apache 2.0</strong> (diadaptasi dari VocoLoco). Bobot model <strong>OmniVoice</strong> berlisensi <strong>CC BY-NC</strong> (non-komersial) dan tokenizer audionya menggunakan <strong>Boson Higgs Audio 2 Community License</strong>. Lihat <code>LICENSES.md</code> untuk detail lengkap.
+            </p>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="bottom-nav" aria-label="Navigasi Bawah">
+      <button class="bottom-nav-btn active" data-view="tts">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+        <span>TTS</span>
+      </button>
+      <button class="bottom-nav-btn" data-view="cloning">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h3l2-6 4 12 3-8 2 4h6"/></svg>
+        <span>Cloning</span>
+      </button>
+      <button class="bottom-nav-btn" data-view="voices">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
+        <span>Voices</span>
+      </button>
+      <button class="bottom-nav-btn" data-view="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        <span>Models</span>
+      </button>
+    </nav>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="./vendor/lamejs.min.js" defer></script>
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
