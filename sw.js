@@ -5,7 +5,7 @@
  * intercepted here (handled directly by IndexedDB & OPFS Model Manager).
  */
 
-const SHELL_CACHE = 'ai-voice-studio-shell-v2';
+const SHELL_CACHE = 'ai-voice-studio-shell-v3';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -17,10 +17,15 @@ const SHELL_ASSETS = [
   './js/model-manager.js',
   './js/engine-manager.js',
   './js/audio-utils.js',
+  './js/storage-db.js',
+  './js/trim-editor.js',
   './js/arbo/g2p.js',
   './js/arbo/en_dict.js',
   './js/arbo/dsp.js',
   './workers/arbo-worker.js',
+  './workers/tts-worker.js',
+  './workers/encoder-worker.js',
+  './workers/asr-worker.js',
   './vendor/lamejs.min.js',
   './vendor/text-chunker.js',
   './vendor/sentence-buffer.js',

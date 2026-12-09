@@ -23,6 +23,8 @@ Model berikut diunduh langsung oleh browser pengguna dan tunduk pada lisensi mas
 - **Audio Decoder & Voice Encoder (Higgs Audio v2 Tokenizer)** oleh Boson AI
   - Lisensi: **Boson Higgs Audio 2 Community License** (berbasis Meta Llama 3 Community License).
   - *Built with Higgs Materials licensed from Boson AI USA, Inc., Copyright Boson AI USA, Inc., All Rights Reserved and Meta Llama 3 licensed under the Meta Llama 3 Community License, Copyright Meta Platforms, Inc., All Rights Reserved.*
+- **Whisper large-v3-turbo** oleh OpenAI (opsional untuk auto-transkrip referensi cloning)
+  - Lisensi: **MIT License**.
 - **Qwen2 Tokenizer** (vocabulary & merges)
   - Lisensi: **Apache License 2.0**.
 - **ArboTTS / Paradee-8M INT8 ONNX** (`ARBO-TEAM/arbotts-demo`)
