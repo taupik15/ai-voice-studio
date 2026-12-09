@@ -92,11 +92,13 @@ export class EngineManager {
     this.omniWorker = null;
     this.omniReady = false;
     this.omniBackend = null;
+    this.encoderWorker = null;
+    this.asrWorker = null;
     this.activeSynthesisAbort = false;
     this.jobSeq = 0;
   }
 
-  /** Unload a specific engine or both to free RAM/GPU memory. */
+  /** Unload a specific engine or all workers to free RAM/GPU memory. */
   unload(engineId = 'all') {
     if ((engineId === 'all' || engineId === 'arbo') && this.arboWorker) {
       try { this.arboWorker.postMessage({ type: 'unload' }); } catch { /* ignore */ }
@@ -109,6 +111,14 @@ export class EngineManager {
       this.omniWorker = null;
       this.omniReady = false;
       this.omniBackend = null;
+    }
+    if ((engineId === 'all' || engineId === 'encoder') && this.encoderWorker) {
+      this.encoderWorker.terminate();
+      this.encoderWorker = null;
+    }
+    if ((engineId === 'all' || engineId === 'asr') && this.asrWorker) {
+      this.asrWorker.terminate();
+      this.asrWorker = null;
     }
   }
 
@@ -329,6 +339,8 @@ export class EngineManager {
     text,
     lang = null,
     instruct = 'female, moderate pitch',
+    refTokens = null,
+    refText = null,
     speed = 1.0,
     pauseMs = 350,
     numStep = 20,
@@ -337,13 +349,14 @@ export class EngineManager {
     this.activeSynthesisAbort = false;
     await this.ensureOmniVoiceReady({ onStatus: onProgress });
 
-    const chunks = chunkText(text);
+    const chunks = chunkText(text, refTokens && refText ? { refText, refTokens: Math.floor(refTokens.length / 8) } : {});
     const items = chunks.length > 0 ? chunks : [{ text: text.trim(), pauseAfter: 0 }];
     const audioPieces = [];
     const t0 = performance.now();
 
-    let chainedTokens = null;
-    let chainedText = null;
+    // If a saved neural cloned voice is passed, reuse its exact reference for every chunk
+    let chainedTokens = refTokens ? new Int32Array(refTokens) : null;
+    let chainedText = refTokens ? (refText || null) : null;
     let chainedRateTokens = null;
 
     for (let i = 0; i < items.length; i++) {
@@ -394,28 +407,29 @@ export class EngineManager {
         };
 
         this.omniWorker.addEventListener('message', handler);
+        const refCopy = chainedTokens ? new Int32Array(chainedTokens) : null;
         // OmniVoice natively detects language from text when lang is null (VocoLoco standard).
-        // Passing short 2-letter ISO codes like "id"/"en" can corrupt the <|lang_start|> prompt.
         this.omniWorker.postMessage({
           type: 'synthesize',
           jobId,
           text: chunk.text,
           lang: null,
-          instruct: chainedTokens ? null : (instruct || null),
-          refTokens: chainedTokens,
-          refText: chainedText,
+          instruct: refCopy ? null : (instruct || null),
+          refTokens: refCopy,
+          refText: refCopy ? chainedText : null,
           refRateTokens: chainedRateTokens,
+          denoise: !refCopy,
           numStep,
           guidanceScale: 2.0,
           tShift: 0.1,
           speed: 1.0,
           tempo: speed,
-          returnTokens: i === 0 && items.length > 1,
+          returnTokens: !refTokens && i === 0 && items.length > 1,
           normalize: true,
         });
       });
 
-      if (i === 0 && res.tokens) {
+      if (!refTokens && i === 0 && res.tokens) {
         chainedTokens = res.tokens;
         chainedText = chunk.text;
         chainedRateTokens = res.rateTokens;
@@ -438,6 +452,111 @@ export class EngineManager {
       engine: 'omnivoice',
       backend: this.omniBackend || 'webgpu',
     };
+  }
+
+  // ─── Phase 6: Isolated Neural Voice Encoder (HiggsAudioV2, ~622 MB) ────────
+
+  async encodeVoiceReference(pcm24k, onProgress) {
+    if (!this.capabilities.hasWebGPU) {
+      throw new Error('Neural Voice Cloning (HiggsAudioV2) membutuhkan WebGPU. Gunakan mode Acoustic Clone (ArboTTS) di perangkat ini.');
+    }
+
+    // RAM safety for iPhone: unload TTS & ASR workers before loading the 622 MB encoder
+    this.unload('all');
+
+    const id = ++this.jobSeq;
+    const worker = new Worker('./workers/encoder-worker.js', { type: 'module' });
+    this.encoderWorker = worker;
+
+    try {
+      return await new Promise((resolve, reject) => {
+        worker.onerror = (err) => reject(new Error(err?.message || 'Encoder worker error'));
+        worker.onmessage = (e) => {
+          const msg = e.data;
+          if (msg.type === 'progress') {
+            let pct = null;
+            if (msg.totalBytes && msg.loadedBytes != null) {
+              pct = Math.min(99, Math.round((msg.loadedBytes / msg.totalBytes) * 100));
+            }
+            onProgress?.({
+              stage: msg.stage || 'encoding',
+              percent: pct,
+              detail: msg.detail || 'Mengekstrak embedding suara...',
+            });
+          } else if (msg.type === 'encoded' && msg.id === id) {
+            resolve({
+              tokens: msg.tokens, // Int32Array [C*T]
+              tokenCount: msg.tokenCount,
+              numCodebooks: msg.numCodebooks,
+              duration: msg.duration,
+            });
+          } else if (msg.type === 'error') {
+            reject(new Error(msg.message || 'Gagal mengekstrak voice embedding'));
+          }
+        };
+
+        const copy = new Float32Array(pcm24k);
+        worker.postMessage({ type: 'encode', id, pcm: copy, base: HF_OMNIVOICE_BASE }, [copy.buffer]);
+      });
+    } finally {
+      // Immediately terminate worker so iOS/WebKit releases all 622 MB GPU memory
+      this.unload('encoder');
+    }
+  }
+
+  // ─── Phase 6: Optional Whisper Large-v3-Turbo ASR (~936 MB) ────────────────
+
+  async transcribeReferenceAudio(pcm16k, onProgress) {
+    if (!this.capabilities.canRunOmniVoiceWebGPU) {
+      throw new Error('Whisper WebGPU membutuhkan dukungan shader-f16. Kamu tetap bisa mengetik transkrip referensi secara manual (hemat 936 MB!).');
+    }
+
+    // RAM safety for iPhone: unload TTS & Encoder workers before loading Whisper
+    this.unload('all');
+
+    const id = ++this.jobSeq;
+    const worker = new Worker('./workers/asr-worker.js', { type: 'module' });
+    this.asrWorker = worker;
+
+    try {
+      return await new Promise((resolve, reject) => {
+        worker.onerror = (err) => reject(new Error(err?.message || 'Whisper ASR worker error'));
+        worker.onmessage = (e) => {
+          const msg = e.data;
+          if (msg.type === 'progress') {
+            let pct = null;
+            if (msg.totalBytes && msg.loadedBytes != null) {
+              pct = Math.min(99, Math.round((msg.loadedBytes / msg.totalBytes) * 100));
+            }
+            const label =
+              msg.phase === 'download'
+                ? `Mengunduh Whisper (${pct ?? '...'}%)`
+                : msg.phase === 'compile'
+                ? 'Menyiapkan shader Whisper WebGPU...'
+                : 'Mentranskrip rekaman suara...';
+            onProgress?.({ stage: msg.phase || 'transcribe', percent: pct, detail: label });
+          } else if (msg.type === 'result' && msg.id === id) {
+            resolve({ text: msg.text || '', lang: msg.lang || null });
+          } else if (msg.type === 'error') {
+            reject(new Error(msg.message || 'Transkripsi Whisper gagal'));
+          }
+        };
+
+        const copy = new Float32Array(pcm16k);
+        worker.postMessage(
+          {
+            type: 'transcribe',
+            id,
+            pcm: copy,
+            base: HF_OMNIVOICE_BASE,
+            resident: !this.capabilities.lowMemory,
+          },
+          [copy.buffer]
+        );
+      });
+    } finally {
+      this.unload('asr');
+    }
   }
 }
 
