@@ -25,39 +25,53 @@ export const OMNIVOICE_LANGUAGES = [
 
 export const OMNIVOICE_VOICES = [
   {
-    id: 'omni-female-clear',
-    name: 'Nadia (Jernih & Natural)',
+    id: 'omni-female-mid',
+    name: 'Nadia (Natural)',
     gender: 'female',
-    instruct: 'female, clear, natural, warm studio voice',
-    desc: 'Suara wanita hangat dan jernih untuk narasi, konten, dan presentasi.',
+    instruct: 'female, moderate pitch',
+    desc: 'Suara wanita jernih dan natural untuk narasi, konten, dan presentasi.',
   },
   {
-    id: 'omni-male-deep',
-    name: 'Raka (Bariton & Tenang)',
+    id: 'omni-male-low',
+    name: 'Raka (Bariton)',
     gender: 'male',
-    instruct: 'male, deep, calm, resonant broadcast voice',
-    desc: 'Suara pria berwibawa dan tenang untuk dokumenter dan audiobook.',
+    instruct: 'male, low pitch',
+    desc: 'Suara pria bariton tenang dan berwibawa untuk dokumenter & audiobook.',
   },
   {
-    id: 'omni-female-energetic',
-    name: 'Sora (Ceria & Ekspresif)',
+    id: 'omni-female-high',
+    name: 'Sora (Ceria)',
     gender: 'female',
-    instruct: 'female, young, bright, expressive, lively tone',
-    desc: 'Suara wanita energik dan ramah untuk video pendek dan asisten.',
+    instruct: 'female, high pitch',
+    desc: 'Suara wanita muda, cerah, dan ekspresif untuk video pendek & asisten.',
   },
   {
-    id: 'omni-male-casual',
-    name: 'Bima (Santai & Modern)',
+    id: 'omni-male-mid',
+    name: 'Bima (Santai)',
     gender: 'male',
-    instruct: 'male, young, conversational, natural everyday speech',
-    desc: 'Suara pria santai seperti percakapan sehari-hari dan podcast.',
+    instruct: 'male, moderate pitch',
+    desc: 'Suara pria natural seperti percakapan sehari-hari dan podcast.',
+  },
+  {
+    id: 'omni-female-low',
+    name: 'Ayu (Hangat)',
+    gender: 'female',
+    instruct: 'female, low pitch',
+    desc: 'Suara wanita lembut, dalam, dan menenangkan untuk storytelling.',
+  },
+  {
+    id: 'omni-male-high',
+    name: 'Dimas (Muda)',
+    gender: 'male',
+    instruct: 'male, high pitch',
+    desc: 'Suara pria muda yang dinamis dan energik.',
   },
   {
     id: 'omni-custom',
-    name: 'Kustom (Instruksi Gaya)',
+    name: 'Kustom (Tag Gaya)',
     gender: 'neutral',
     instruct: '',
-    desc: 'Tulis sendiri deskripsi karakter suara (mis. "female, whisper, slow").',
+    desc: 'Gunakan tag OmniVoice: male / female, low pitch / moderate pitch / high pitch.',
   },
 ];
 
@@ -313,11 +327,11 @@ export class EngineManager {
 
   async synthesizeOmniVoice({
     text,
-    lang = 'id',
-    instruct = 'female, clear, natural, warm studio voice',
+    lang = null,
+    instruct = 'female, moderate pitch',
     speed = 1.0,
     pauseMs = 350,
-    numStep = 24,
+    numStep = 20,
     onProgress,
   }) {
     this.activeSynthesisAbort = false;
@@ -351,14 +365,18 @@ export class EngineManager {
           const msg = e.data;
           if (msg.type === 'progress') {
             let pct = Math.round((i / items.length) * 100);
-            if (msg.step && msg.totalSteps) {
-              const frac = (i + msg.step / msg.totalSteps) / items.length;
+            const totalSteps = msg.numStep || msg.totalSteps || numStep;
+            if (msg.step && totalSteps) {
+              const frac = (i + msg.step / totalSteps) / items.length;
               pct = Math.min(99, Math.round(frac * 100));
             }
+            const stepLabel = msg.step && totalSteps
+              ? `Langkah ${msg.step}/${totalSteps}`
+              : (msg.detail || 'Memproses...');
             onProgress?.({
               stage: msg.stage || 'generating',
               percent: pct,
-              detail: msg.detail || `Langkah ${msg.step || ''}/${msg.totalSteps || ''}`,
+              detail: items.length > 1 ? `Bagian ${i + 1}/${items.length} • ${stepLabel}` : stepLabel,
             });
             return;
           }
@@ -376,16 +394,21 @@ export class EngineManager {
         };
 
         this.omniWorker.addEventListener('message', handler);
+        // OmniVoice natively detects language from text when lang is null (VocoLoco standard).
+        // Passing short 2-letter ISO codes like "id"/"en" can corrupt the <|lang_start|> prompt.
         this.omniWorker.postMessage({
           type: 'synthesize',
           jobId,
           text: chunk.text,
-          lang: lang || null,
+          lang: null,
           instruct: chainedTokens ? null : (instruct || null),
           refTokens: chainedTokens,
           refText: chainedText,
           refRateTokens: chainedRateTokens,
           numStep,
+          guidanceScale: 2.0,
+          tShift: 0.1,
+          speed: 1.0,
           tempo: speed,
           returnTokens: i === 0 && items.length > 1,
           normalize: true,
