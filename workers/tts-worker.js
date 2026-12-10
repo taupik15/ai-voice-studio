@@ -476,7 +476,7 @@ async function decodeTokens(tokens, C, T, { quiet = false } = {}) {
 }
 
 function postProcessAudio(pcm, sr, normalize = true, edges = {}) {
-  const out = trimAndFade(pcm, sr, { smartTrim: true, minRunMs: 60, ...edges }).pcm;
+  const out = trimAndFade(pcm, sr, { smartTrim: true, minRunMs: 40, ...edges }).pcm;
   let peak = peakAbs(out);
   if (normalize && peak > 1e-6) {
     const s = 0.5 / peak;
@@ -932,8 +932,18 @@ async function encodeReference({ requestId, refAudio }) {
 
 // ─── Synthesize ─────────────────────────────────────────────────────────────
 
-const SHORT_TEXT_TOKENS = 100; // ~4 s
-const HEADROOM_TOKENS = 12;    // ~0.5 s
+const SHORT_TEXT_TOKENS = 110; // ~4.4 s
+const HEADROOM_TOKENS = 15;    // ~0.6 s safety margin so final syllables are never clipped
+
+// Normalize target text before tokenization: clean duplicate whitespace/punctuation and ensure terminal punctuation
+function normalizeTargetText(raw, isContinuation = false) {
+  let t = String(raw || '').replace(/[\r\n]+/g, ' ').replace(/[ \t]+/g, ' ').trim();
+  t = t.replace(/!{2,}/g, '!').replace(/\?{2,}/g, '?').replace(/\.{3,}/g, '.');
+  if (!isContinuation && t) {
+    t = addEndPunctuation(t);
+  }
+  return t;
+}
 
 async function synthesize(params) {
   const {
@@ -945,8 +955,9 @@ async function synthesize(params) {
     tempo = 1.0, // speed slider: stretches the finished audio, pitch unchanged
     seed = null,
     returnTokens = false, normalize = true,
-    leadMs = 100, trailMs = 100, // silence kept before and after the speech (the app keeps more at the ends of the whole text)
-    denoise = true, // OmniVoice default; the app turns it off when there is a reference
+    leadMs = 120, trailMs = 180, // safe outer-edge silence margins so quiet onsets/endings are never clipped
+    isContinuation = false,
+    denoise = true, // OmniVoice default; the app turns it off by default for cloned references
     autoGender = true, // reference voices without instruct: name their gender, see genderInstruct (voice-pitch.js)
   } = params;
 
@@ -978,20 +989,20 @@ async function synthesize(params) {
     // whenever either half is missing.
     // refRateTokens: a chained reference's token count without the headroom
     // below, so headroom never makes the following chunks slower.
-    const estRefText = refAudioTokens && refText ? addEndPunctuation(refText) : null; // like upstream's prompt
+    const cleanText = normalizeTargetText(text, isContinuation);
+    const estRefText = refAudioTokens && refText ? addEndPunctuation(refText) : null;
     const estRefTokens = refAudioTokens ? (refRateTokens ?? refAudioTokens[0].length) : null;
-    const estimate = estimateTargetTokens(text, estRefText, estRefTokens, speed);
-    // Short texts get headroom: the estimate scales with text length, the
-    // slowdown at the end of a sentence doesn't, and short outputs ran out of
-    // time mid-word. Unused time ends as trailing silence, which gets trimmed.
+    const estimate = estimateTargetTokens(cleanText, estRefText, estRefTokens, speed);
     const headroom = estimate < SHORT_TEXT_TOKENS ? HEADROOM_TOKENS : 0;
-    const maxTokens = lowMemory ? 260 : 700;
+    // Phase 5 L+T GPU memory guard on lowMemory mobile: keeps Plan <= 85 MB even with 12-15s cloned voices!
+    const refLen = refAudioTokens ? refAudioTokens[0].length : 0;
+    const maxTokens = lowMemory ? Math.max(120, Math.min(260, 620 - refLen)) : 700;
     let numTargetTokens = Math.min(estimate + headroom, maxTokens);
 
     postMessage({ type: 'progress', stage: 'preparing', detail: `Target: ${numTargetTokens} tokens` });
 
     const refInfo = refAudioTokens && autoGender && !instruct ? await referenceInfo(refAudioTokens, C, knownRefInfo) : null;
-    const inputs = await prepareInferenceInputs(text, numTargetTokens, tokenizer, config, {
+    const inputs = await prepareInferenceInputs(cleanText, numTargetTokens, tokenizer, config, {
       lang, instruct: instruct ?? genderInstruct(refInfo?.pitch), refText: refAudioTokens ? refText : null, refAudioTokens,
       denoise,
     });
