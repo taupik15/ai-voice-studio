@@ -339,10 +339,23 @@ function makeSplitPasses({ inputIds, audioMask, totalLen: L, numTargetTokens: T,
 
 // The engine's plan (working buffers, bind groups) for this generation's shape (L, T);
 // freed after the generation (synthesize), long ones take hundreds of MB
-async function enginePasses(inp) {
+async function enginePasses(inp, { planLmax = 0, planTmax = 0 } = {}) {
   const { inputIds, audioMask, totalLen: L, numTargetTokens: T } = inp;
-  await engine.tuneFor(L, T); // once: the fastest tiles on this device
-  enginePlan = engine.plan(L, T);
+  await engine.tuneFor(L, T);
+  // V3.2 Reusable Plan: allocate ONCE for (Lmax, Tmax) and reuse across ALL chunks with ZERO GPUBuffer churn!
+  if (!enginePlan || !enginePlan.canFit(L, T)) {
+    if (enginePlan) {
+      enginePlan.destroy();
+      enginePlan = null;
+      if (lowMemory && engineDevice) {
+        await engineDevice.queue.onSubmittedWorkDone().catch(() => {});
+      }
+    }
+    const capL = Math.max(L, planLmax || L);
+    const capT = Math.max(T, planTmax || T);
+    enginePlan = engine.plan(capL, capT);
+  }
+  enginePlan.reconfigure(L, T);
   await enginePlan.setInputs(Int32Array.from(inputIds, Number), audioMask.indexOf(1));
   return { layout: {} };
 }
@@ -389,14 +402,14 @@ async function referenceInfo(refAudioTokens, C, known = null) {
   return refInfos.get(key);
 }
 
-async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layerPenalty = 5.0, posTemp = 5.0) {
+async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layerPenalty = 5.0, posTemp = 5.0, planCaps = {}) {
   const { totalLen: condLen, numTargetTokens, C } = inp;
   const maskId = cfg.audio_mask_id;
   const V = cfg.audio_vocab_size;
   const nPos = C * numTargetTokens;
 
   const split = !onGpu || condLen - numTargetTokens > SPLIT_MIN_PAD;
-  const passes = engine ? await enginePasses(inp) : split ? makeSplitPasses(inp, maskId) : makeBatchedPasses(inp, maskId, V);
+  const passes = engine ? await enginePasses(inp, planCaps) : split ? makeSplitPasses(inp, maskId) : makeBatchedPasses(inp, maskId, V);
   const ppParams = { C, T: numTargetTokens, V, maskId, guidanceScale, layerPenalty, ...passes.layout };
 
   const tokens = new BigInt64Array(nPos).fill(BigInt(maskId));
@@ -411,7 +424,7 @@ async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layer
       engine.segments = 10;
       engine.segWait = true;
     } else {
-      engine.segments = 6;
+      engine.segments = lowMemory ? 8 : 6;
       engine.segWait = false;
     }
   }
@@ -1044,10 +1057,17 @@ async function synthesize(params) {
 
     let tokens;
     try {
-      tokens = await generateIterative(inputs, config, numStep, guidanceScale, tShift);
+      const planCaps = {
+        planLmax: params.planLmax || 0,
+        planTmax: params.planTmax || 0,
+      };
+      tokens = await generateIterative(inputs, config, numStep, guidanceScale, tShift, 5.0, 5.0, planCaps);
     } finally {
-      enginePlan?.destroy(); // see enginePasses
-      enginePlan = null;
+      // Keep reusable Plan alive across chunks when keepPlan=true (V3.2 zero-churn mode)!
+      if (!params.keepPlan) {
+        enginePlan?.destroy();
+        enginePlan = null;
+      }
       if (lowMemory && engineDevice) {
         await engineDevice.queue.onSubmittedWorkDone().catch(() => {});
       }
@@ -1164,7 +1184,12 @@ async function handleMessage(msg) {
     await decodeBatchMessage(msg);
   } else if (msg.type === 'encode-reference') {
     await encodeReference(msg);
-  } else if (msg.type === 'release-model') { // phones: the jobs before are done, app.js ends this worker
+  } else if (msg.type === 'release-model') {
+    // Explicitly flush & destroy GPU buffers and GPUDevice BEFORE main thread terminates this worker!
+    try {
+      if (engineDevice) await engineDevice.queue.onSubmittedWorkDone().catch(() => {});
+    } catch { /* ignore */ }
+    releaseEngine();
     postMessage({ type: 'released' });
   }
 }
