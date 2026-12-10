@@ -9,12 +9,14 @@
 import { computeWaveformPeaks } from './audio-utils.js';
 
 export class TrimEditor {
-  constructor({ canvas, startSlider, endSlider, infoEl }) {
+  constructor({ canvas, startSlider, endSlider, infoEl, onSelectionChange = null }) {
     this.canvas = canvas;
     this.startSlider = startSlider;
     this.endSlider = endSlider;
     this.infoEl = infoEl;
+    this.onSelectionChange = onSelectionChange;
     this.audioBuffer = null;
+    this.monoData = null;
     this.peaks = null;
     this.startSec = 0;
     this.endSec = 0;
@@ -60,12 +62,13 @@ export class TrimEditor {
 
       this.audioBuffer = audioBuf;
       const mono = mixToMono(audioBuf);
+      this.monoData = mono;
       this.peaks = computeWaveformPeaks(mono, 90);
 
       const dur = audioBuf.duration;
       this.startSec = 0;
-      // Default to optimal 3-12s window for zero-shot voice cloning
-      this.endSec = Math.min(dur, 12);
+      // Default to optimal 5-10s window for zero-shot voice cloning (lean for mobile GPU RAM)
+      this.endSec = Math.min(dur, 10);
 
       if (this.startSlider && this.endSlider) {
         this.startSlider.min = '0';
@@ -80,6 +83,7 @@ export class TrimEditor {
       }
 
       this.render();
+      this.onSelectionChange?.(this.analyzeSelectionQuality());
       return audioBuf;
     } catch (err) {
       // Include the browser's actual decode reason instead of returning a vague
@@ -124,10 +128,83 @@ export class TrimEditor {
     this.startSec = s;
     this.endSec = e;
     this.render();
+    this.onSelectionChange?.(this.analyzeSelectionQuality());
   }
 
   getSelectionDuration() {
     return Math.max(0, this.endSec - this.startSec);
+  }
+
+  /**
+   * Phase 4: Analyze selected audio slice quality (duration, volume, clipping, silence ratio)
+   * so users get clear non-blocking guidance before encoding a cloned voice.
+   */
+  analyzeSelectionQuality() {
+    const duration = this.getSelectionDuration();
+    if (!this.audioBuffer || !this.monoData || duration <= 0) {
+      return { duration: 0, effectiveSpeechSec: 0, peakDb: -Infinity, rmsDb: -Infinity, silenceRatio: 1, clippedRatio: 0, status: 'warn', warnings: [] };
+    }
+    const sr = this.audioBuffer.sampleRate;
+    const sIdx = Math.max(0, Math.floor(this.startSec * sr));
+    const eIdx = Math.min(this.monoData.length, Math.ceil(this.endSec * sr));
+    const len = Math.max(1, eIdx - sIdx);
+
+    let sumSq = 0;
+    let peak = 0;
+    let clipped = 0;
+    for (let i = sIdx; i < eIdx; i++) {
+      const a = Math.abs(this.monoData[i]);
+      sumSq += a * a;
+      if (a > peak) peak = a;
+      if (a >= 0.985) clipped++;
+    }
+    const rms = Math.sqrt(sumSq / len);
+    const rmsDb = rms > 0 ? 20 * Math.log10(rms) : -Infinity;
+    const peakDb = peak > 0 ? 20 * Math.log10(peak) : -Infinity;
+    const clippedRatio = clipped / len;
+
+    // Compute 20 ms frame silence ratio relative to -38 dBFS (or rms - 18 dB)
+    const frame = Math.max(1, Math.round(sr * 0.02));
+    const silentThresh = Math.min(-36, Math.max(-48, rmsDb - 18));
+    let silentFrames = 0;
+    let totalFrames = 0;
+    for (let i = sIdx; i < eIdx; i += frame) {
+      const end = Math.min(eIdx, i + frame);
+      let fSq = 0;
+      for (let j = i; j < end; j++) fSq += this.monoData[j] * this.monoData[j];
+      const fRms = Math.sqrt(fSq / Math.max(1, end - i));
+      const fDb = fRms > 0 ? 20 * Math.log10(fRms) : -Infinity;
+      if (fDb < silentThresh) silentFrames++;
+      totalFrames++;
+    }
+    const silenceRatio = totalFrames > 0 ? silentFrames / totalFrames : 0;
+    const effectiveSpeechSec = Math.max(0.2, duration * (1 - silenceRatio));
+
+    const warnings = [];
+    if (duration < 3.0) {
+      warnings.push('Potongan terlalu pendek (< 3 dtk). Idealnya 5–10 detik agar warna suara akurat.');
+    } else if (duration > 12.5) {
+      warnings.push('Potongan > 12 dtk memakan RAM GPU lebih besar di HP. Idealnya 5–10 detik.');
+    }
+    if (clippedRatio > 0.003 || peak >= 0.992) {
+      warnings.push('Audio terlalu keras / teriak / clipping — pilih bagian bicara yang lebih rata & natural agar hasil tidak patah-patah.');
+    } else if (rmsDb < -34) {
+      warnings.push('Volume rekaman terlalu pelan — akan dinormalisasi otomatis, tetapi rekaman yang lebih dekat ke mikrofon lebih jernih.');
+    }
+    if (silenceRatio > 0.42) {
+      warnings.push(`Banyak jeda kosong (${Math.round(silenceRatio * 100)}%) — potong ke bagian yang terus berbicara agar ritme tidak penuh jeda.`);
+    }
+
+    return {
+      duration,
+      effectiveSpeechSec,
+      peakDb,
+      rmsDb,
+      silenceRatio,
+      clippedRatio,
+      status: warnings.length === 0 ? 'good' : 'warn',
+      warnings,
+    };
   }
 
   render() {
@@ -138,7 +215,7 @@ export class TrimEditor {
 
     if (this.infoEl) {
       const sel = this.getSelectionDuration();
-      const qualityHint = sel < 3 ? ' (terlalu pendek, ideal 5–15 dtk)' : sel > 15 ? ' (maks ideal 15 dtk)' : ' (durasi ideal)';
+      const qualityHint = sel < 3 ? ' (terlalu pendek, ideal 5–10 dtk)' : sel > 12 ? ' (cukup panjang, ideal 5–10 dtk)' : ' (durasi ideal)';
       this.infoEl.textContent = `Potongan: ${this.startSec.toFixed(1)}s – ${this.endSec.toFixed(1)}s (${sel.toFixed(1)} dtk)${qualityHint}`;
     }
 

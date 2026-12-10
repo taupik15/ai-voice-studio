@@ -53,6 +53,7 @@ import {
 import { TrimEditor } from './trim-editor.js';
 import { analyzeReferenceAudio } from './arbo/dsp.js';
 import { prepareReference } from '../vendor/audio-postprocess.js';
+import { calculateTotalWeight } from '../vendor/duration-estimator.js';
 
 // ─── App State ──────────────────────────────────────────────────────────────
 
@@ -514,22 +515,27 @@ function updateVoiceSelectionDetails() {
   const instructInput = $('tts-instruct');
   const sel = getSelectedVoiceConfig();
 
+  const denoiseWrap = $('tts-denoise-wrap');
   if (activeEngine === 'omnivoice') {
     wrap.classList.remove('hidden');
     if (sel.isSaved && sel.profile.kind === 'neural-clone') {
       instructInput.value = `(Menggunakan embedding Voice Clone: ${sel.profile.name})`;
       instructInput.disabled = true;
+      denoiseWrap?.classList.remove('hidden');
     } else if (sel.isSaved) {
       instructInput.disabled = false;
       instructInput.value = sel.profile.instruct || 'female, moderate pitch';
+      denoiseWrap?.classList.add('hidden');
     } else {
       instructInput.disabled = false;
       if (sel.builtIn && sel.builtIn.id !== 'omni-custom') {
         instructInput.value = sel.builtIn.instruct;
       }
+      denoiseWrap?.classList.add('hidden');
     }
   } else {
     wrap.classList.add('hidden');
+    denoiseWrap?.classList.add('hidden');
   }
 
   if (sel.isSaved && sel.profile.defaultSpeed) {
@@ -665,6 +671,9 @@ function buildCurrentJobSpec(overrides = {}) {
   let instruct = $('tts-instruct').value.trim();
   let refTokens = null;
   let refText = null;
+  let refInfo = null;
+  let savedProfileId = null;
+  const denoiseRef = !!$('tts-denoise-ref')?.checked;
 
   if (overrides.savedProfile) {
     const p = overrides.savedProfile;
@@ -674,6 +683,8 @@ function buildCurrentJobSpec(overrides = {}) {
     instruct = p.instruct || 'female, moderate pitch';
     refTokens = p.refTokens || null;
     refText = p.refText || null;
+    refInfo = p.refInfo || null;
+    savedProfileId = p.id || null;
   } else if (sel.isSaved) {
     const p = sel.profile;
     voiceLabel = p.name;
@@ -682,6 +693,8 @@ function buildCurrentJobSpec(overrides = {}) {
     instruct = p.instruct || 'female, moderate pitch';
     refTokens = p.refTokens || null;
     refText = p.refText || null;
+    refInfo = p.refInfo || null;
+    savedProfileId = p.id || null;
   } else if (sel.builtIn) {
     voiceLabel = sel.builtIn.name;
     speakerId = sel.builtIn.id;
@@ -700,6 +713,9 @@ function buildCurrentJobSpec(overrides = {}) {
     instruct,
     refTokens,
     refText,
+    refInfo,
+    savedProfileId,
+    denoiseRef,
     title: overrides.title || `${voiceLabel} • ${engine === 'arbo' ? 'ArboTTS' : 'OmniVoice'}`,
     status: 'pending',
   };
@@ -748,9 +764,19 @@ async function executeJob(job, { autoPlay = true } = {}) {
       instruct: job.instruct,
       refTokens: job.refTokens,
       refText: job.refText,
+      refInfo: job.refInfo,
+      denoiseRef: job.denoiseRef,
       speed: job.speed,
       pauseMs: job.pauseMs,
       numStep: job.numStep,
+      onRefInfo: async (measured) => {
+        if (!job.savedProfileId || !measured) return;
+        const existing = savedVoices.find((v) => v.id === job.savedProfileId);
+        if (existing && existing.refInfo?.key !== measured.key) {
+          existing.refInfo = measured;
+          await saveVoiceProfile(existing).catch(() => {});
+        }
+      },
       onProgress: (p) => setProgress(true, p.detail, p.percent),
     });
   }
@@ -1143,6 +1169,25 @@ function renderCloneReadiness() {
   }
 }
 
+function updateCloneQualityHint(q) {
+  const box = $('clone-quality-hint');
+  if (!box) return;
+  if (!q || !q.duration) {
+    box.classList.add('hidden');
+    return;
+  }
+  const silPct = Math.round((q.silenceRatio || 0) * 100);
+  const rmsTxt = Number.isFinite(q.rmsDb) ? `${q.rmsDb.toFixed(0)} dBFS` : '-';
+  if (q.warnings && q.warnings.length > 0) {
+    box.className = 'notice amber';
+    box.innerHTML = `<strong>Tips Kualitas Referensi</strong> (Volume ${rmsTxt} • Jeda kosong ~${silPct}%):<ul style="margin:5px 0 0 18px;padding:0;">${q.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join('')}</ul>`;
+  } else {
+    box.className = 'notice green';
+    box.innerHTML = `<strong>Kualitas potongan sangat baik</strong> (${q.duration.toFixed(1)} dtk • Volume ${rmsTxt} • Jeda kosong ~${silPct}%). Siap untuk ekstraksi Voice Clone.`;
+  }
+  box.classList.remove('hidden');
+}
+
 function setCloneProgress(visible, detail = '', percent = null) {
   $('clone-progress').classList.toggle('hidden', !visible);
   if (!visible) return;
@@ -1271,6 +1316,21 @@ async function handleCreateCloneProfile() {
       'Ketik persis kalimat yang diucapkan pada potongan audio (atau gunakan tombol Auto-Transkrip Whisper).'
     );
     return;
+  }
+
+  // Phase 4: Validate transcript weight vs effective speech duration to prevent skipped words / weird pauses
+  const q = trimEditor?.analyzeSelectionQuality?.();
+  if (q && q.effectiveSpeechSec > 1.5) {
+    const textWeight = calculateTotalWeight(refText);
+    const charsPerSec = textWeight / q.effectiveSpeechSec;
+    if (charsPerSec < 5.0 || charsPerSec > 32.0) {
+      const warnMsg =
+        charsPerSec < 5.0
+          ? `Transkrip terlihat terlalu pendek dibanding durasi ucapan (${q.effectiveSpeechSec.toFixed(1)} dtk). Transkrip yang tidak persis kata-per-kata dapat menyebabkan hasil cloning banyak jeda atau melompati kata.`
+          : `Transkrip terlihat terlalu panjang dibanding durasi ucapan (${q.effectiveSpeechSec.toFixed(1)} dtk). Pastikan transkrip hanya berisi kata pada potongan Trim Editor.`;
+      const proceed = window.confirm(`${warnMsg}\n\nTetap lanjutkan membuat profil dengan transkrip ini?`);
+      if (!proceed) return;
+    }
   }
 
   const encSt = modelStates['higgs-audio-encoder'];
@@ -1592,6 +1652,7 @@ async function init() {
     startSlider: $('trim-start'),
     endSlider: $('trim-end'),
     infoEl: $('trim-info'),
+    onSelectionChange: updateCloneQualityHint,
   });
 
   $('pref-auto-unload').checked = !!prefs.autoUnloadRam;
@@ -2038,11 +2099,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v2.3';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v2.4';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v2.3';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v2.4';
     }
 
     await refreshAllModelUI();

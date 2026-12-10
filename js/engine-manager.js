@@ -363,29 +363,37 @@ export class EngineManager {
     instruct = 'female, moderate pitch',
     refTokens = null,
     refText = null,
+    refInfo = null,
+    denoiseRef = false,
     speed = 1.0,
     pauseMs = 350,
     numStep = 20,
+    onRefInfo = null,
     onProgress,
   }) {
     this.activeSynthesisAbort = false;
     await this.ensureOmniVoiceReady({ localOnly: true, onStatus: onProgress });
 
-    // On mobile/iPhone (lowMemory), use compact chunk budgets so Plan attention buffers stay ~50-65 MB
-    // instead of ~196 MB, keeping both Seimbang (20 steps) & Maksimal (32 steps) safely under iOS Jetsam limit!
-    const mobileBudget = numStep >= 28 ? 145 : 180;
+    // Phase 2 & 5: Calibrated mobile chunk budget (235 for Seimbang, 190 for Maksimal 32 steps)
+    // with dynamic L+T VRAM guard when a long cloned reference (10-15s) is used.
+    const refTokenFrames = refTokens ? Math.floor(refTokens.length / 8) : 0;
+    const baseMobileBudget = numStep >= 28 ? 190 : 235;
+    const vramSafeBudget = refTokenFrames > 260 ? Math.max(145, 580 - refTokenFrames) : baseMobileBudget;
+    const mobileBudget = Math.min(baseMobileBudget, vramSafeBudget);
+
     const chunkOpts = {
-      ...(refTokens && refText ? { refText, refTokens: Math.floor(refTokens.length / 8) } : {}),
-      ...(this.capabilities.lowMemory ? { budget: mobileBudget, minTail: 60, mergeStretch: 1.15 } : {}),
+      ...(refTokens && refText ? { refText, refTokens: refTokenFrames } : {}),
+      ...(this.capabilities.lowMemory ? { budget: mobileBudget, minTail: 70, mergeStretch: 1.2 } : {}),
     };
     const chunks = chunkText(text, chunkOpts);
-    const items = chunks.length > 0 ? chunks : [{ text: text.trim(), pauseAfter: 0 }];
+    const items = chunks.length > 0 ? chunks : [{ text: text.trim(), boundary: 'sentence', pauseAfter: 0 }];
     const audioPieces = [];
     const t0 = performance.now();
 
     let chainedTokens = refTokens ? new Int32Array(refTokens) : null;
     let chainedText = refTokens ? refText || null : null;
     let chainedRateTokens = null;
+    let knownRefInfo = refInfo || null;
 
     for (let i = 0; i < items.length; i++) {
       if (this.activeSynthesisAbort) {
@@ -393,6 +401,9 @@ export class EngineManager {
       }
 
       const chunk = items[i];
+      const prevChunk = i > 0 ? items[i - 1] : null;
+      const isContOut = chunk.boundary === 'continuation';
+      const isContIn = prevChunk?.boundary === 'continuation';
       const jobId = ++this.jobSeq;
 
       onProgress?.({
@@ -404,6 +415,11 @@ export class EngineManager {
       const res = await new Promise((resolve, reject) => {
         const handler = (e) => {
           const msg = e.data;
+          if (msg.type === 'ref-info') {
+            knownRefInfo = { key: msg.key, pitch: msg.pitch };
+            try { onRefInfo?.(knownRefInfo); } catch { /* ignore */ }
+            return;
+          }
           if (msg.type === 'progress') {
             let pct = Math.round((i / items.length) * 100);
             const totalSteps = msg.numStep || msg.totalSteps || numStep;
@@ -448,9 +464,13 @@ export class EngineManager {
           refTokens: refCopy,
           refText: refCopy ? chainedText : null,
           refRateTokens: chainedRateTokens,
-          // Upstream OmniVoice applies <|denoise|> when a cloned reference is supplied so mic hiss isn't copied;
-          // disable only when chaining already-clean generated chunk-0 tokens.
-          denoise: !!refTokens || !refCopy,
+          refInfo: refTokens ? knownRefInfo : null,
+          // Phase 1: Default denoise=false for Neural Clone (VocoLoco standard) so soft syllables never drop out;
+          // users can opt in via denoiseRef for noisy room recordings.
+          denoise: refTokens ? !!denoiseRef : !refCopy,
+          leadMs: isContIn ? 45 : 120,
+          trailMs: isContOut ? 55 : 180,
+          isContinuation: isContOut,
           numStep,
           guidanceScale: 2.0,
           tShift: 0.1,
@@ -467,9 +487,21 @@ export class EngineManager {
         chainedRateTokens = res.rateTokens;
       }
 
+      let gapMs = pauseMs;
+      let crossfadeMs = 0;
+      if (chunk.pauseAfter) {
+        gapMs = Math.round(chunk.pauseAfter * 1000);
+      } else if (chunk.boundary === 'continuation') {
+        gapMs = 60;
+        crossfadeMs = 14;
+      } else if (chunk.boundary === 'paragraph') {
+        gapMs = Math.max(pauseMs, 480);
+      }
+
       audioPieces.push({
         pcm: res.pcm,
-        pauseAfterMs: chunk.pauseAfter ? Math.round(chunk.pauseAfter * 1000) : pauseMs,
+        pauseAfterMs: gapMs,
+        crossfadeMs,
       });
 
       // Give iOS WebKit/Metal a brief cooldown between chunks on long texts to reclaim transient GPU allocations
