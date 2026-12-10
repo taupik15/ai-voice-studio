@@ -406,9 +406,6 @@ async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layer
   for (let step = 0; step < numStep; step++) {
     // Let a pending 'cancel' message land, then honor it between steps
     await yieldMacrotask();
-    if (lowMemory && step > 0 && step % 4 === 0) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
     if (isCancelRequested()) throw new CancelledError('cancelled');
     const k = sched[step];
     if (k <= 0) continue;
@@ -484,6 +481,15 @@ function postProcessAudio(pcm, sr, normalize = true, edges = {}) {
     peak = 0.5;
   }
   return { pcm: out, peak };
+}
+
+function float32ToInt16(f32) {
+  const out = new Int16Array(f32.length);
+  for (let i = 0; i < f32.length; i++) {
+    const s = Math.max(-1, Math.min(1, f32[i]));
+    out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+  }
+  return out;
 }
 
 // ─── Init ───────────────────────────────────────────────────────────────────
@@ -587,10 +593,10 @@ async function loadEngine(adapter, man, source, decMan, decSource) {
   });
   engine = await OmniVoiceEngine.load(engineDevice, man, source, {
     act: 'f16',
-    // On iPhone/mobile: 12 smaller command buffers + segWait prevents Metal GPU watchdog & heap pile-up on 20/32 steps;
-    // skipTune avoids ~180 MB shader/buffer tuning spike that triggers iOS Jetsam tab reload.
-    segments: lowMemory ? 12 : 8,
-    segWait: lowMemory,
+    // V3 speedup: segments=4 on mobile / 6 on desktop with segWait=false eliminates 240-384 CPU-GPU stalls per chunk;
+    // each diffusion step already synchronizes naturally on p.rb.mapAsync(GPUMapMode.READ).
+    segments: lowMemory ? 4 : 6,
+    segWait: false,
     skipTune: lowMemory,
     onProgress: (f) => postMessage({ type: 'progress', stage: 'loading', phase: 'session-main', detail: `Memuat model ${Math.round(f * 100)}%` }),
   });
@@ -1019,17 +1025,43 @@ async function synthesize(params) {
     }
 
     if (isCancelRequested()) throw new CancelledError('cancelled');
+
+    // V3 Micro-Batch mode: skip AudioDecoder when `tokensOnly: true` so main model runs multiple
+    // chunks back-to-back and AudioDecoder (85 MB) is uploaded ONCE per batch!
+    if (params.tokensOnly) {
+      const flat = new Int32Array(tokens.length);
+      for (let i = 0; i < tokens.length; i++) flat[i] = Number(tokens[i]);
+      postMessage(
+        {
+          type: 'tokens-ready',
+          jobId,
+          tokens: flat,
+          tokenCount: numTargetTokens,
+          rateTokens: numTargetTokens - headroom,
+          sampleRate: config.sampling_rate,
+        },
+        [flat.buffer]
+      );
+      return;
+    }
+
     const rawPcm = await decodeTokens(tokens, C, numTargetTokens);
 
     postMessage({ type: 'progress', stage: 'postprocessing', detail: 'Processing audio...' });
     const stretched = timeStretch(rawPcm, config.sampling_rate, tempo);
     const { pcm, peak } = postProcessAudio(stretched, config.sampling_rate, normalize, { leadMs, trailMs });
 
-    const reply = { type: 'audio', jobId, pcm, sampleRate: config.sampling_rate, peak };
-    const transfers = [pcm.buffer];
+    const transfers = [];
+    const reply = { type: 'audio', jobId, sampleRate: config.sampling_rate, peak };
+    if (params.outputInt16) {
+      const pcm16 = float32ToInt16(pcm);
+      reply.pcm16 = pcm16;
+      transfers.push(pcm16.buffer);
+    } else {
+      reply.pcm = pcm;
+      transfers.push(pcm.buffer);
+    }
     if (returnTokens) {
-      // Generated tokens are already valid reference-audio tokens — expose them
-      // flat so the app can chain them as the voice reference for later chunks.
       const flat = new Int32Array(tokens.length);
       for (let i = 0; i < tokens.length; i++) flat[i] = Number(tokens[i]);
       reply.tokens = flat;
@@ -1054,6 +1086,43 @@ async function synthesize(params) {
 
 let jobQueue = Promise.resolve();
 
+async function decodeBatchMessage(msg) {
+  const { batchId, items = [] } = msg;
+  try {
+    const C = config.num_audio_codebook;
+    const sr = config.sampling_rate;
+    postMessage({ type: 'progress', stage: 'decoding', detail: `Mendekode batch ${items.length} bagian audio...` });
+    let rawList;
+    if (audioDecoder) {
+      rawList = await audioDecoder.decodeBatch(
+        items.map((it) => ({ codes: it.tokens, T: it.tokenCount }))
+      );
+    } else {
+      rawList = [];
+      for (const it of items) {
+        const big = BigInt64Array.from(it.tokens, BigInt);
+        rawList.push(await decodeTokens(big, C, it.tokenCount, { quiet: true }));
+      }
+    }
+    const outItems = [];
+    const transfers = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const stretched = timeStretch(rawList[i], sr, it.tempo ?? 1.0);
+      const { pcm, peak } = postProcessAudio(stretched, sr, it.normalize ?? true, {
+        leadMs: it.leadMs ?? 120,
+        trailMs: it.trailMs ?? 180,
+      });
+      const pcm16 = float32ToInt16(pcm);
+      outItems.push({ jobId: it.jobId, chunkIndex: it.chunkIndex, pcm16, peak, sampleRate: sr });
+      transfers.push(pcm16.buffer);
+    }
+    postMessage({ type: 'batch-decoded', batchId, items: outItems }, transfers);
+  } catch (err) {
+    postMessage({ type: 'error', batchId, code: errorCode(err), message: `Batch decode failed: ${err.message}` });
+  }
+}
+
 async function handleMessage(msg) {
   if (msg.type === 'init') {
     await init(msg);
@@ -1062,6 +1131,8 @@ async function handleMessage(msg) {
     activeCancelBaseline = msg._cancelBaseline ?? cancelCounter;
     await synthesize(msg);
     activeJobId = null;
+  } else if (msg.type === 'decode-batch') {
+    await decodeBatchMessage(msg);
   } else if (msg.type === 'encode-reference') {
     await encodeReference(msg);
   } else if (msg.type === 'release-model') { // phones: the jobs before are done, app.js ends this worker
