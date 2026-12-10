@@ -465,7 +465,9 @@ export class OmniVoiceEngine {
   static async load(device, manifest, source, { act = 'f32', onProgress = () => {}, chunk = 32 << 20, segments = 1, segWait = false, skipTune = false } = {}) {
     if (manifest.version !== 1) throw new Error(`engine: weights in format ${manifest.version}, this code reads format 1`);
     const e = new OmniVoiceEngine(device, manifest, source, act);
-    Object.assign(e, { segments, segWait, chunk, skipTune });
+    const uploadBatch = skipTune ? (32 << 20) : UPLOAD_BATCH;
+    const effChunk = skipTune ? Math.min(chunk, 16 << 20) : chunk;
+    Object.assign(e, { segments, segWait, chunk: effChunk, uploadBatch, skipTune });
     await e.loadWeights(onProgress);
     if (manifest.tensors['text_emb.s']) { // int8 rows: per-row scales, 4 bytes per row, kept on the CPU
       const s = manifest.tensors['text_emb.s'];
@@ -484,15 +486,15 @@ export class OmniVoiceEngine {
     for (const [name, t] of gpuTensors) {
       const buf = device.createBuffer({ size: ceil(t.bytes, 16), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, label: name });
       const gateUp = /\.gate_up(\.s)?$/.test(name);
-      if (gateUp && t.bytes > chunk) throw new Error(`engine: ${name} must load in one chunk`);
-      for (let off = 0; off < t.bytes; off += chunk) {
-        const n = Math.min(chunk, t.bytes - off);
+      const stepChunk = gateUp ? Math.max(chunk, t.bytes) : chunk;
+      for (let off = 0; off < t.bytes; off += stepChunk) {
+        const n = Math.min(stepChunk, t.bytes - off);
         const data = await source.read(t.offset + off, n);
         device.queue.writeBuffer(buf, off, gateUp ? interleaveGateUp(data, t.shape[0], manifest.config.FF) : data);
         if (name === 'inv_freq') this.invFreq = new Float32Array(data.slice(0));
         done += n;
         onProgress(done / total, name);
-        if ((pending += n) >= UPLOAD_BATCH) { await device.queue.onSubmittedWorkDone(); pending = 0; }
+        if ((pending += n) >= (this.uploadBatch || UPLOAD_BATCH)) { await device.queue.onSubmittedWorkDone(); pending = 0; }
       }
       this.w[name] = buf;
     }
@@ -722,16 +724,30 @@ export class OmniVoiceEngine {
 }
 
 class Plan {
-  constructor(e, L, T) {
+  // Allocates GPU buffers & BindGroups ONCE for capacity (Lmax, Tmax).
+  // Call reconfigure(L, T) for any subsequent chunk with L <= Lmax && T <= Tmax
+  // with ZERO new GPUBuffer or GPUBindGroup allocations (prevents WebKit Metal GC buildup!).
+  constructor(e, Lmax, Tmax) {
     const { H, NH, NKV, HD, FF, NL, C, HEAD_N } = e.cfg;
     const d = e.device;
-    this.e = e; this.L = L; this.T = T;
-    const { Ls, Mr, Th, segs, M } = layout(L, T);
-    Object.assign(this, { Ls, Mr, Th, M });
+    this.e = e;
+    this.Lmax = Lmax;
+    this.Tmax = Tmax;
+    this.L = Lmax;
+    this.T = Tmax;
+    const { Ls, Mr, Th, segs, M } = layout(Lmax, Tmax);
+    this.Ls = Ls;
+    this.MrMax = Mr;
+    this.Mr = Mr;
+    this.ThMax = Th;
+    this.Th = Th;
+    this.M = M;
     const QKV = (NH + 2 * NKV) * HD;
     const S = Math.max(...segs.map((s) => s.n));
-    const att = dims(e.att.score.cfg), pv = dims(e.att.pv.cfg); // tiles as tuned when the plan is built
-    const ab = e.act === 'f16' ? 2 : 4; // bytes per matmul-input element
+    this.S = S;
+    const att = dims(e.att.score.cfg), pv = dims(e.att.pv.cfg);
+    this._att = att; this._pv = pv;
+    const ab = e.act === 'f16' ? 2 : 4;
     const mk = (bytes, label) => d.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC, label });
     const b = this.b = {
       ids: mk(C * M * 4, 'ids'), rowinfo: mk(M * 4, 'rowinfo'), rowmap: mk(2 * Th * 4, 'rowmap'), trows: mk(M * H * 4, 'text rows'),
@@ -742,79 +758,166 @@ class Plan {
       act: mk(M * FF * ab, 'act'),
       hT: mk(2 * Th * H * ab, 'head_in'), logits: mk(2 * Th * HEAD_N * 4, 'logits'),
     };
-    // RoPE table for positions 0..M-1 (cos, sin), angles as torch computes them in fp32
+    // Reusable CPU staging buffers (zero per-chunk TypedArray churn)
+    this._idsBuf = new Int32Array(C * M);
+    this._infoBuf = new Uint32Array(M);
+    this._trowsBuf = new Float32Array(M * H);
+    this._rowmapBuf = new Uint32Array(2 * Th);
+    this.ids = this._idsBuf;
+
+    // RoPE table for positions 0..M-1 (cos, sin), computed ONCE
     const cs = new Float32Array(M * HD);
     for (let p = 0; p < M; p++) for (let j = 0; j < HD / 2; j++) {
       const a = Math.fround(p * e.invFreq[j]);
       cs[(p * HD / 2 + j) * 2] = Math.cos(a); cs[(p * HD / 2 + j) * 2 + 1] = Math.sin(a);
     }
     d.queue.writeBuffer(b.cs, 0, cs);
-    // head rows: cond targets are cond rows L-T..L-1, uncond targets are rows Ls..Ls+T-1
-    const rowmap = new Uint32Array(2 * Th).fill(0xffffffff);
-    for (let r = 0; r < T; r++) { rowmap[r] = L - T + r; rowmap[Th + r] = Ls + r; }
-    d.queue.writeBuffer(b.rowmap, 0, rowmap);
 
-    // uniforms: one 256-byte slot per dispatch that needs one
+    // Build steps & uniform slot templates ONCE; dynamic fields are updated in reconfigure(L, T)
     const slots = [];
     const uni = (u32s) => { slots.push(u32s); return slots.length - 1; };
     const steps = [];
     const res = (buffer) => ({ buffer });
     const gemmU = (o) => uni(new Uint32Array([o.M, o.N, o.K, o.lda, o.ldw, o.ldc, o.aOff || 0, o.wOff || 0, o.cOff || 0, o.aZ || 0, o.wZ || 0, o.cZ || 0, o.wDiv || 1, o.p0 || 0, o.p1 || 0, o.p2 || 0]));
-    // linear layer: out[rows][..] = in[rows][K] · W[K][N] (+ int8 scales), rows rounded up to the tile
-    const linear = (kind, A, wname, Cb, real, N, K, ldc = N / 4) => {
+    const linear = (kind, A, wname, Cb, real, N, K, ldc = N / 4, dynKind = 'mr') => {
       const { pipe, cfg } = e.lin[kind], { MT, NT } = dims(cfg), rows = ceil(real, MT);
       const ent = [res(A), res(e.w[wname]), res(Cb)];
       if (e.w[`${wname}.s`]) ent.push(res(e.w[`${wname}.s`]));
-      steps.push({ pipe, label: wname.replace(/^L[0-9]+\./, 'gemm '), entries: ent, u: gemmU({ M: rows, N, K, lda: K / 4, ldw: N / 4, ldc }), grid: [N / NT, rows / MT, 1] });
+      const uIdx = gemmU({ M: rows, N, K, lda: K / 4, ldw: N / 4, ldc });
+      steps.push({ pipe, label: wname.replace(/^L[0-9]+\./, 'gemm '), entries: ent, u: uIdx, grid: [N / NT, rows / MT, 1], dyn: { type: dynKind, MT, NT, N } });
     };
 
-    steps.push({ pipe: e.p.embed, entries: [res(b.ids), res(b.rowinfo), res(b.trows), res(e.w.audio_emb), res(b.x)], u: uni(new Uint32Array([M, 0, 0, 0])), grid: [Mr, 1, 1] });
+    steps.push({ pipe: e.p.embed, entries: [res(b.ids), res(b.rowinfo), res(b.trows), res(e.w.audio_emb), res(b.x)], u: uni(new Uint32Array([M, 0, 0, 0])), grid: [Mr, 1, 1], dyn: { type: 'mr1' } });
     const scale = new Uint32Array(new Float32Array([1 / Math.sqrt(HD)]).buffer)[0];
+    this._scaleBits = scale;
     for (let i = 0; i < NL; i++) {
       const W = (n) => e.w[`L${i}.${n}`];
-      if (i === 0) steps.push({ pipe: e.p.norm, entries: [res(b.x), res(W('ln_in')), res(b.h)], grid: [Mr, 1, 1] });
-      else steps.push({ pipe: e.p.normAdd, entries: [res(b.x), res(W('ln_in')), res(b.h), res(b.dlt)], grid: [Mr, 1, 1] });
+      if (i === 0) steps.push({ pipe: e.p.norm, entries: [res(b.x), res(W('ln_in')), res(b.h)], grid: [Mr, 1, 1], dyn: { type: 'mr1' } });
+      else steps.push({ pipe: e.p.normAdd, entries: [res(b.x), res(W('ln_in')), res(b.h), res(b.dlt)], grid: [Mr, 1, 1], dyn: { type: 'mr1' } });
       linear('qkv', b.h, `L${i}.qkv`, b.qkv, Mr, QKV, H);
       steps.push({ pipe: e.p.qkrope, entries: [res(b.qkv), res(b.rowinfo), res(W('q_norm')), res(W('k_norm')), res(b.cs), res(b.q), res(b.kt), res(b.v)],
-        u: uni(new Uint32Array([M, 0, 0, 0])), grid: [Mr, NH + 2 * NKV, 1] });
-      for (const { s0, n, valid } of segs) {
-        // scores[h] = scale · Q[h][s0..s0+n) · Kt[h/2][:, s0..s0+n)    [n][n], + row stats per NT columns
+        u: uni(new Uint32Array([M, 0, 0, 0])), grid: [Mr, NH + 2 * NKV, 1], dyn: { type: 'qkrope', y: NH + 2 * NKV } });
+      segs.forEach(({ s0, n, valid }, segIdx) => {
         const tiles = n / att.NT;
+        const uScore = gemmU({ M: n, N: n, K: HD, lda: HD / 4, ldw: M / 4, ldc: n / 4, aOff: s0 * HD / 4, wOff: s0 / 4, aZ: M * HD / 4, wZ: HD * M / 4, cZ: n * n / 4, wDiv: NH / NKV, p0: valid, p1: scale, p2: tiles });
         steps.push({ pipe: e.att.score.pipe, label: 'attn scores', entries: [res(b.q), res(b.kt), res(b.s), res(b.st)],
-          u: gemmU({ M: n, N: n, K: HD, lda: HD / 4, ldw: M / 4, ldc: n / 4, aOff: s0 * HD / 4, wOff: s0 / 4, aZ: M * HD / 4, wZ: HD * M / 4, cZ: n * n / 4, wDiv: NH / NKV, p0: valid, p1: scale, p2: tiles }),
-          grid: [tiles, n / att.MT, NH] });
-        // attn[s0.., h·HD..] = softmax(scores[h]) · V[h/2][s0..s0+n)    [n][HD]
+          u: uScore, grid: [tiles, n / att.MT, NH], dyn: { type: 'score', segIdx, s0 } });
+        const uPv = gemmU({ M: n, N: HD, K: n, lda: n / 4, ldw: HD / 4, ldc: NH * HD / 4, wOff: s0 * HD / 4, cOff: s0 * NH * HD / 4, aZ: n * n / 4, wZ: M * HD / 4, cZ: HD / 4, wDiv: NH / NKV, p0: valid, p2: tiles });
         steps.push({ pipe: e.att.pv.pipe, label: 'attn P·V', entries: [res(b.s), res(b.v), res(b.attn), res(b.st)],
-          u: gemmU({ M: n, N: HD, K: n, lda: n / 4, ldw: HD / 4, ldc: NH * HD / 4, wOff: s0 * HD / 4, cOff: s0 * NH * HD / 4, aZ: n * n / 4, wZ: M * HD / 4, cZ: HD / 4, wDiv: NH / NKV, p0: valid, p2: tiles }),
-          grid: [HD / pv.NT, n / pv.MT, NH] });
-      }
+          u: uPv, grid: [HD / pv.NT, n / pv.MT, NH], dyn: { type: 'pv', segIdx, s0 } });
+      });
       linear('o', b.attn, `L${i}.o`, b.dlt, Mr, H, NH * HD);
-      steps.push({ pipe: e.p.normAdd, entries: [res(b.x), res(W('ln_post')), res(b.h), res(b.dlt)], grid: [Mr, 1, 1] });
-      linear('gate_up', b.h, `L${i}.gate_up`, b.act, Mr, 2 * FF, H, FF / 4); // SiLU(gate) · up
+      steps.push({ pipe: e.p.normAdd, entries: [res(b.x), res(W('ln_post')), res(b.h), res(b.dlt)], grid: [Mr, 1, 1], dyn: { type: 'mr1' } });
+      linear('gate_up', b.h, `L${i}.gate_up`, b.act, Mr, 2 * FF, H, FF / 4);
       linear('down', b.act, `L${i}.down`, b.dlt, Mr, H, FF);
     }
-    steps.push({ pipe: e.p.final, entries: [res(b.x), res(b.dlt), res(e.w.norm), res(b.rowmap), res(b.hT)], grid: [2 * Th, 1, 1] });
-    linear('head', b.hT, 'head', b.logits, 2 * Th, HEAD_N, H);
+    steps.push({ pipe: e.p.final, entries: [res(b.x), res(b.dlt), res(e.w.norm), res(b.rowmap), res(b.hT)], grid: [2 * Th, 1, 1], dyn: { type: 'final' } });
+    linear('head', b.hT, 'head', b.logits, 2 * Th, HEAD_N, H, HEAD_N / 4, 'head');
 
+    this._slots = slots;
+    this._uniformBytes = new Uint8Array(slots.length * UNI);
     this.uniform = d.createBuffer({ size: Math.max(1, slots.length) * UNI, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, label: 'uniforms' });
-    const all = new Uint8Array(slots.length * UNI);
-    slots.forEach((s, k) => all.set(new Uint8Array(s.buffer), k * UNI));
-    d.queue.writeBuffer(this.uniform, 0, all);
     this.steps = steps.map((s) => {
       const entries = [];
       let k = 0;
       if (s.u !== undefined) entries.push({ binding: k++, resource: { buffer: this.uniform, offset: s.u * UNI, size: 64 } });
       for (const r of s.entries) entries.push({ binding: k++, resource: r });
-      return { pipe: s.pipe, label: s.label || s.pipe.label, grid: s.grid, bg: d.createBindGroup({ layout: s.pipe.getBindGroupLayout(0), entries }) };
+      return { pipe: s.pipe, label: s.label || s.pipe.label, grid: s.grid, u: s.u, dyn: s.dyn, bg: d.createBindGroup({ layout: s.pipe.getBindGroupLayout(0), entries }) };
     });
+
+    // Pre-allocate post-processing buffers ONCE for capacity C * Tmax
+    const nMax = C * Tmax;
+    const mkP = (usage, bytes) => d.createBuffer({ size: bytes, usage });
+    this.post = {
+      u: mkP(GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 32),
+      pred: mkP(GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, nMax * 4),
+      score: mkP(GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, nMax * 4),
+      rb: mkP(GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, nMax * 8),
+    };
+    this.post.bg = d.createBindGroup({ layout: e.p.post.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: this.post.u } }, { binding: 1, resource: { buffer: b.logits } },
+      { binding: 2, resource: { buffer: this.post.pred } }, { binding: 3, resource: { buffer: this.post.score } }] });
+
+    this.reconfigure(Lmax, Tmax);
+  }
+
+  canFit(L, T) {
+    return L <= this.Lmax && T <= this.Tmax;
+  }
+
+  // Updates only the uniform buffer, rowmap, and JS dispatch grids for (L, T) <= (Lmax, Tmax).
+  // Allocates ZERO GPUBuffers and ZERO GPUBindGroups!
+  reconfigure(L, T) {
+    if (L > this.Lmax || T > this.Tmax) {
+      throw new Error(`Plan.reconfigure(${L}, ${T}) exceeds capacity (${this.Lmax}, ${this.Tmax})`);
+    }
+    const { NH, HD } = this.e.cfg;
+    const d = this.e.device;
+    const Ls = this.Ls;
+    const Mr = Ls + T;
+    const Th = ceil(T, 32);
+    const segs = [
+      { s0: 0, valid: L, n: ceil(L, PAD) },
+      { s0: Ls, valid: T, n: ceil(T, PAD) },
+    ];
+    this.L = L;
+    this.T = T;
+    this.Mr = Mr;
+    this.Th = Th;
+
+    // Update rowmap for head rows
+    const rowmap = this._rowmapBuf;
+    rowmap.fill(0xffffffff);
+    for (let r = 0; r < T; r++) { rowmap[r] = L - T + r; rowmap[Th + r] = Ls + r; }
+    d.queue.writeBuffer(this.b.rowmap, 0, rowmap);
+
+    // Update uniform slots & dispatch grids in place
+    const att = this._att, pv = this._pv;
+    for (const s of this.steps) {
+      const dyn = s.dyn;
+      if (!dyn) continue;
+      if (dyn.type === 'mr1') {
+        s.grid[0] = Mr;
+      } else if (dyn.type === 'qkrope') {
+        s.grid[0] = Mr;
+      } else if (dyn.type === 'mr') {
+        const rows = ceil(Mr, dyn.MT);
+        this._slots[s.u][0] = rows;
+        s.grid[1] = rows / dyn.MT;
+      } else if (dyn.type === 'final') {
+        s.grid[0] = 2 * Th;
+      } else if (dyn.type === 'head') {
+        const rows = ceil(2 * Th, dyn.MT);
+        this._slots[s.u][0] = rows;
+        s.grid[1] = rows / dyn.MT;
+      } else if (dyn.type === 'score') {
+        const seg = segs[dyn.segIdx];
+        const tiles = seg.n / att.NT;
+        const u = this._slots[s.u];
+        u[0] = seg.n; u[1] = seg.n; u[5] = seg.n / 4; u[11] = (seg.n * seg.n) / 4; u[13] = seg.valid; u[15] = tiles;
+        s.grid[0] = tiles; s.grid[1] = seg.n / att.MT; s.grid[2] = NH;
+      } else if (dyn.type === 'pv') {
+        const seg = segs[dyn.segIdx];
+        const tiles = seg.n / att.NT;
+        const u = this._slots[s.u];
+        u[0] = seg.n; u[2] = seg.n; u[3] = seg.n / 4; u[9] = (seg.n * seg.n) / 4; u[13] = seg.valid; u[15] = tiles;
+        s.grid[0] = HD / pv.NT; s.grid[1] = seg.n / pv.MT; s.grid[2] = NH;
+      }
+    }
+
+    const all = this._uniformBytes;
+    this._slots.forEach((slot, k) => all.set(new Uint8Array(slot.buffer), k * UNI));
+    d.queue.writeBuffer(this.uniform, 0, all);
   }
 
   // condIds: Int32Array [C][L] (the full cond sequence), audioStart: first audio position.
-  // Uploads ids, row info and the text embedding rows (read from the weights file).
   async setInputs(condIds, audioStart) {
     const { C, H } = this.e.cfg;
     const { L, T, Ls, M } = this;
-    const ids = new Int32Array(C * M), info = new Uint32Array(M);
+    const ids = this._idsBuf;
+    const info = this._infoBuf;
+    const trows = this._trowsBuf;
+    info.fill(0);
     for (let c = 0; c < C; c++) {
       ids.set(condIds.subarray(c * L, (c + 1) * L), c * M);
       ids.set(condIds.subarray(c * L + L - T, (c + 1) * L), c * M + Ls);
@@ -823,10 +926,11 @@ class Plan {
     for (let r = 0; r < T; r++) info[Ls + r] = (r << 8) | 3;
     const textIds = Array.from(condIds.subarray(0, audioStart));
     const rows = await this.e.textRows(textIds);
-    const trows = new Float32Array(M * H);
     textIds.forEach((id, p) => trows.set(rows.get(id), p * H));
     const q = this.e.device.queue;
-    q.writeBuffer(this.b.ids, 0, ids); q.writeBuffer(this.b.rowinfo, 0, info); q.writeBuffer(this.b.trows, 0, trows);
+    q.writeBuffer(this.b.ids, 0, ids);
+    q.writeBuffer(this.b.rowinfo, 0, info);
+    q.writeBuffer(this.b.trows, 0, trows, 0, Math.min(trows.length, Math.max(1, audioStart) * H));
     this.ids = ids;
   }
 
@@ -841,30 +945,14 @@ class Plan {
     this.e.device.queue.writeBuffer(this.b.ids, 0, ids);
   }
 
-  // One diffusion step: forward pass + CFG post-processing on the GPU; fills pred (Int32Array
-  // [C·T]) and scores (Float32Array [C·T]) like cpuPostProcess.
+  // One diffusion step: forward pass + CFG post-processing on the GPU; fills pred & scores.
   async step(pred, scores, { guidanceScale, layerPenalty }) {
     const { C, V, HEAD_N, MASK_ID } = this.e.cfg;
     const d = this.e.device, n = C * this.T;
-    if (!this.post) {
-      const mk = (usage, bytes) => d.createBuffer({ size: bytes, usage });
-      this.post = {
-        u: mk(GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 32),
-        pred: mk(GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, n * 4),
-        score: mk(GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, n * 4),
-        rb: mk(GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, n * 8),
-      };
-      this.post.bg = d.createBindGroup({ layout: this.e.p.post.getBindGroupLayout(0), entries: [
-        { binding: 0, resource: { buffer: this.post.u } }, { binding: 1, resource: { buffer: this.b.logits } },
-        { binding: 2, resource: { buffer: this.post.pred } }, { binding: 3, resource: { buffer: this.post.score } }] });
-    }
     const p = this.post;
     const uv = new ArrayBuffer(32), u32 = new Uint32Array(uv), f32 = new Float32Array(uv);
     u32.set([this.T, this.Th, HEAD_N, V, MASK_ID]); f32[5] = guidanceScale; f32[6] = layerPenalty;
     d.queue.writeBuffer(p.u, 0, uv);
-    // The pass goes to the GPU in `segments` command buffers: one ~100 ms buffer (~700 ms on an
-    // iPhone) left the browser no GPU time to draw, the page stalled until the step was done.
-    // Same dispatches in the same order, so the same results.
     const st = this.steps, per = Math.ceil(st.length / Math.max(1, Math.min(this.e.segments, st.length)));
     for (let a = 0; a < st.length; a += per) {
       const enc = d.createCommandEncoder(), last = a + per >= st.length;
@@ -878,8 +966,8 @@ class Plan {
       d.queue.submit([enc.finish()]);
       if (!last && this.e.segWait) await d.queue.onSubmittedWorkDone();
     }
-    await p.rb.mapAsync(GPUMapMode.READ);
-    const m = p.rb.getMappedRange();
+    await p.rb.mapAsync(GPUMapMode.READ, 0, n * 8);
+    const m = p.rb.getMappedRange(0, n * 8);
     pred.set(new Int32Array(m, 0, n)); scores.set(new Float32Array(m, n * 4, n));
     p.rb.unmap();
   }
