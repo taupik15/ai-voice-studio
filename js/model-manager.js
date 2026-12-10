@@ -323,6 +323,7 @@ export function classifyModelError(err) {
 
 const activeArboControllers = new Map();
 const activeDownloads = new Map();
+const lastReports = new Map();
 const downloadQueue = [];
 let isQueueProcessing = false;
 const stateListeners = new Set();
@@ -637,7 +638,7 @@ async function runArboDownloadOnly(onProgress) {
 
     await saveModelMeta(spec.id, {
       packageKey: 'idb',
-      fileSizes,
+      serverSizes: fileSizes,
       verifiedAt: Date.now(),
       lastError: null,
     });
@@ -675,7 +676,7 @@ async function inspectArboLocal({ deepVerify = false } = {}) {
 
   for (const f of spec.files) {
     const buf = await idbGet(IDB_FILE_STORE, f.id);
-    const exp = meta?.fileSizes?.[f.id] || f.expectedBytes || f.expectedMinBytes;
+    const exp = meta?.serverSizes?.[f.id] || meta?.fileSizes?.[f.id] || f.expectedBytes || f.expectedMinBytes;
     totalExpected += exp;
 
     if (buf && buf.byteLength >= (f.expectedMinBytes || 100)) {
@@ -871,10 +872,11 @@ async function processDownloadQueue() {
           await saveModelMeta(modelId, {
             packageKey: res.packageKey,
             onnxShards: res.onnxShards || [],
-            fileSizes: res.fileSizes || {},
+            serverSizes: res.serverSizes || {},
             verifiedAt: Date.now(),
             lastError: null,
           });
+          if (res.report) lastReports.set(modelId, res.report);
 
           activeDownloads.delete(modelId);
           notifyStateChange(modelId, { status: MODEL_STATUS.READY });
@@ -910,6 +912,31 @@ export async function inspectModel(modelId, { capabilities = null, runtimeState 
   let report;
   if (modelId === 'arbo-paradee-8m') {
     report = await inspectArboLocal({ deepVerify: false });
+  } else if (activeDl) {
+    // While OPFS SyncAccessHandle is exclusively locked for downloading on WebKit/Safari,
+    // use the last cached snapshot + live byte counter instead of opening locked OPFS files.
+    const prev = lastReports.get(modelId);
+    report = prev
+      ? {
+          ...prev,
+          verifiedBytes: Math.max(prev.verifiedBytes || 0, activeDl.loadedBytes || 0),
+          expectedBytes: activeDl.totalBytes || prev.expectedBytes || spec.estimatedBytes,
+        }
+      : {
+          modelId,
+          packageKey: compat.packageKey,
+          allComplete: false,
+          verified: false,
+          anyStored: (activeDl.loadedBytes || 0) > 0,
+          anyCorrupted: false,
+          expectedBytes: activeDl.totalBytes || spec.estimatedBytes,
+          verifiedBytes: activeDl.loadedBytes || 0,
+          fileCount: 0,
+          completeFiles: 0,
+          storages: [],
+          files: [],
+          reason: null,
+        };
   } else {
     try {
       const res = await callDownloadWorker({
@@ -919,6 +946,7 @@ export async function inspectModel(modelId, { capabilities = null, runtimeState 
         storedMeta: meta,
       });
       report = res.report;
+      if (report) lastReports.set(modelId, report);
     } catch {
       report = {
         modelId,
@@ -1029,10 +1057,16 @@ export async function verifyModel(modelId, { capabilities = null } = {}) {
     report = res.report;
   }
 
+  if (report) lastReports.set(modelId, report);
   if (report.verified) {
+    const serverSizes = { ...(storedMeta?.serverSizes || {}) };
+    for (const f of report.files || []) {
+      if (f.actualBytes > 0) serverSizes[f.id] = f.actualBytes;
+    }
     await saveModelMeta(modelId, {
       packageKey: report.packageKey,
       onnxShards: report.onnxShards || storedMeta?.onnxShards || [],
+      serverSizes,
       verifiedAt: Date.now(),
       lastError: null,
     });
@@ -1068,52 +1102,69 @@ export async function deleteModel(modelId) {
     modelId,
     storedMeta,
   });
+  lastReports.delete(modelId);
   await deleteModelMeta(modelId);
   notifyStateChange(modelId, { status: MODEL_STATUS.NOT_DOWNLOADED });
   return true;
 }
 
 export async function migrateLegacyStorage(capabilities) {
-  const migrationKey = 'migration_v2_done';
+  const migrationKey = 'migration_v2_1_done';
   const already = await idbGet(IDB_META_STORE, migrationKey);
-  if (already?.version === 2) return false;
+  if (already?.version === 21) return false;
 
   try {
     const arboRep = await verifyArboLocal();
     if (arboRep.verified) {
-      const fileSizes = {};
-      for (const f of arboRep.files) fileSizes[f.id] = f.verifiedBytes;
+      const serverSizes = {};
+      for (const f of arboRep.files) serverSizes[f.id] = f.verifiedBytes;
       await saveModelMeta('arbo-paradee-8m', {
         packageKey: 'idb',
-        fileSizes,
+        serverSizes,
         verifiedAt: Date.now(),
-        migratedFromV1: true,
+        lastError: null,
+        migratedAt: Date.now(),
       });
     }
 
+    // Re-verify OPFS/Cache models cleanly without legacy manifest-derived fileSizes constraints
+    // so valid padded files (e.g. decoder-f32.bin 89,344,256 bytes) recover immediately!
     for (const id of ['omnivoice-core', 'higgs-audio-encoder', 'whisper-large-v3-turbo']) {
       const compat = resolveComponentBackend(id, capabilities);
+      const prevMeta = await getModelMeta(id);
+      const cleanMeta = prevMeta ? { ...prevMeta, fileSizes: undefined, serverSizes: {}, lastError: null } : null;
       const res = await callDownloadWorker({
-        type: 'inspect-component',
+        type: 'verify-component',
         modelId: id,
         packageKey: compat.packageKey,
-        storedMeta: null,
+        storedMeta: cleanMeta,
       }).catch(() => null);
+
       if (res?.report?.anyStored) {
-        const fileSizes = {};
-        for (const f of res.report.files) {
-          if (f.verifiedBytes > 0) fileSizes[f.id] = f.verifiedBytes;
+        const serverSizes = {};
+        for (const f of res.report.files || []) {
+          if (f.complete && f.actualBytes > 0) serverSizes[f.id] = f.actualBytes;
         }
+        lastReports.set(id, res.report);
         await saveModelMeta(id, {
           packageKey: compat.packageKey,
-          fileSizes,
-          verifiedAt: res.report.allComplete ? Date.now() : null,
-          migratedFromV1: true,
+          onnxShards: res.report.onnxShards || prevMeta?.onnxShards || [],
+          fileSizes: undefined,
+          serverSizes,
+          verifiedAt: res.report.verified ? Date.now() : null,
+          lastError: null,
+          migratedAt: Date.now(),
+        });
+      } else if (prevMeta) {
+        await saveModelMeta(id, {
+          fileSizes: undefined,
+          serverSizes: {},
+          lastError: null,
         });
       }
     }
 
-    await idbPut(IDB_META_STORE, migrationKey, { version: 2, migratedAt: Date.now() });
+    await idbPut(IDB_META_STORE, migrationKey, { version: 21, migratedAt: Date.now() });
     return true;
   } catch (err) {
     console.warn('[model-manager] migration warning:', err);

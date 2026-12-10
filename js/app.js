@@ -180,15 +180,29 @@ function updateNetworkStatusUI() {
 
 // ─── Unified Model Inspection & Live Progress Sync ──────────────────────────
 
+let _refreshRunning = false;
+let _refreshPending = false;
 async function refreshAllModelUI() {
-  modelStates = await inspectModels({
-    capabilities,
-    runtimeStates: engineManager ? engineManager.getRuntimeStates() : {},
-  });
-  updateEngineStatusUI();
-  renderCloneReadiness();
-  await renderModelManagerView();
-  updateActiveRamBadge();
+  if (_refreshRunning) {
+    _refreshPending = true;
+    return;
+  }
+  _refreshRunning = true;
+  try {
+    do {
+      _refreshPending = false;
+      modelStates = await inspectModels({
+        capabilities,
+        runtimeStates: engineManager ? engineManager.getRuntimeStates() : {},
+      });
+      updateEngineStatusUI();
+      renderCloneReadiness();
+      await renderModelManagerView();
+      updateActiveRamBadge();
+    } while (_refreshPending);
+  } finally {
+    _refreshRunning = false;
+  }
 }
 
 function updateActiveRamBadge() {
@@ -1985,11 +1999,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v2';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v2.1';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v2';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v2.1';
     }
 
     await refreshAllModelUI();
