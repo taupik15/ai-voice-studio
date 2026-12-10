@@ -1,69 +1,90 @@
 /**
- * The voice encoder on phones and tablets: turns a reference recording into the audio tokens a
- * cloned voice is made of (engine/audio-encoder.js), in a worker of its own that the app ends
- * right after. WebKit gives a worker's GPU memory back only when the worker ends (freed buffers
- * stay held while bind groups that used them wait for garbage collection), so on a phone the
- * speech model's worker is stopped while this one runs, and the other way round (app.js,
- * parkSpeech). Elsewhere tts-worker.js encodes next to the speech model.
- *
- * In:  { type: 'encode', id, pcm, base }   24 kHz mono Float32Array; base = the models' URL
- * Out: { type: 'progress', stage: 'encoder-download', loadedBytes, totalBytes, detail, done }
- *      { type: 'encoded', id, tokens, tokenCount, numCodebooks, duration }   tokens: Int32Array [C*T]
- *      { type: 'error', id, code, message }
+ * Isolated HiggsAudioV2 Voice Encoder Worker (Phase 5 & 12)
  */
 
-import { inspectFile, openDiskFile } from './model-files.js';
+import { inspectFile, openDiskFile, openCacheSource, fetchAndCacheManifestJson } from './model-files.js';
 import { httpSource } from './engine/omnivoice-engine.js';
 import { AudioEncoder } from './engine/audio-encoder.js';
 
-const FILES = 'engine/encoder-f32'; // .json manifest and .bin weights
-const CACHE_NAME = 'omnivoice-models-v1'; // as tts-worker.js: only consulted where there is no disk store
-const HOP = 960; // samples per frame at 24 kHz
+const FILES = 'engine/encoder-f32';
+const CACHE_NAME = 'omnivoice-models-v1';
+const HOP = 960;
 
-// The weights on disk (downloaded first if needed, with progress), or read from the network
-// where there is no disk store
-async function weights(url) {
-  const info = await inspectFile(await caches.open(CACHE_NAME), url);
-  let loaded = info.cachedBytes, lastPost = 0;
+async function resolveWeights(url, localOnly = false) {
+  const diskLocal = await openDiskFile(url, { localOnly: true });
+  if (diskLocal) return diskLocal;
+
+  const cacheLocal = await openCacheSource(CACHE_NAME, url);
+  if (cacheLocal) return cacheLocal;
+
+  if (localOnly) {
+    throw Object.assign(
+      new Error('HiggsAudioV2 Voice Encoder belum terunduh atau file lokal hilang. Unduh Encoder terlebih dahulu.'),
+      { code: 'models-gone' }
+    );
+  }
+
+  const info = await inspectFile(await caches.open(CACHE_NAME), url, { allowNetwork: true });
+  let loaded = info.cachedBytes;
+  let lastPost = 0;
   const post = (force = false) => {
     const now = performance.now();
     if (!force && now - lastPost < 250) return;
     lastPost = now;
     const amount = info.size ? `${Math.min(100, Math.floor((loaded / info.size) * 100))}%` : `${(loaded / 1e6).toFixed(0)} MB`;
-    postMessage({ type: 'progress', stage: 'encoder-download', loadedBytes: loaded, totalBytes: info.size || null, detail: `Downloading voice encoder ${amount}` });
+    postMessage({ type: 'progress', stage: 'encoder-download', loadedBytes: loaded, totalBytes: info.size || null, detail: `Mengunduh voice encoder ${amount}` });
   };
   if (!info.complete) post(true);
-  const source = await openDiskFile(url, { size: info.size, onBytes: (n) => { loaded += n; post(); } }) ?? httpSource(url);
-  if (!info.complete) postMessage({ type: 'progress', stage: 'encoder-download', done: true, detail: 'Voice encoder ready' });
+  const source = (await openDiskFile(url, { size: info.size, onBytes: (n) => { loaded += n; post(); } })) ?? httpSource(url);
+  if (!info.complete) postMessage({ type: 'progress', stage: 'encoder-download', done: true, detail: 'Voice encoder siap' });
   return source;
 }
 
 let encoder = null;
+let gpuDevice = null;
 
-async function load(base) {
+async function load(base, localOnly = false) {
   const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null);
-  if (!adapter?.features.has('shader-f16')) throw Object.assign(new Error('The voice encoder needs WebGPU'), { code: 'encoder-unavailable' });
+  if (!adapter?.features.has('shader-f16')) {
+    throw Object.assign(new Error('Voice encoder membutuhkan WebGPU dengan fitur shader-f16.'), { code: 'encoder-unavailable' });
+  }
   const url = `${base}/${FILES}`;
-  const r = await fetch(`${url}.json`, { cache: 'no-store' });
-  if (!r.ok) throw new Error(`${FILES}.json: ${r.status}`);
-  const manifest = await r.json();
-  const source = await weights(`${url}.bin`);
+  postMessage({ type: 'progress', stage: 'loading', detail: 'Memuat manifest HiggsAudioV2 Encoder...' });
+  const manifest = await fetchAndCacheManifestJson(`${url}.json`, { localOnly });
+  const source = await resolveWeights(`${url}.bin`, localOnly);
+
+  postMessage({ type: 'progress', stage: 'loading', detail: 'Menyiapkan shader WebGPU Encoder...' });
   const lim = adapter.limits;
-  const device = await adapter.requestDevice({
+  gpuDevice = await adapter.requestDevice({
     requiredFeatures: ['shader-f16'],
     requiredLimits: { maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize, maxBufferSize: lim.maxBufferSize },
   });
-  // All weights at once: this worker ends after the voice, uploading per stage would hold them anyway
-  return AudioEncoder.load(device, manifest, source, { resident: true });
+  gpuDevice.lost.then((info) => {
+    if (info.reason !== 'destroyed') {
+      encoder = null;
+      postMessage({ type: 'error', code: 'gpu-lost', message: `Perangkat GPU terputus saat menjalankan encoder (${info.message || 'device lost'})` });
+    }
+  });
+  return AudioEncoder.load(gpuDevice, manifest, source, { resident: true });
 }
 
 let queue = Promise.resolve();
 
 self.onmessage = ({ data: msg }) => {
+  if (!msg) return;
+  if (msg.type === 'unload') {
+    try { encoder?.destroy?.(); } catch { /* ignore */ }
+    try { gpuDevice?.destroy?.(); } catch { /* ignore */ }
+    encoder = null;
+    gpuDevice = null;
+    postMessage({ type: 'unloaded' });
+    return;
+  }
   if (msg.type !== 'encode') return;
   queue = queue.then(async () => {
     try {
-      encoder ??= await load(msg.base);
+      encoder ??= await load(msg.base, !!msg.localOnly);
+      postMessage({ type: 'progress', stage: 'encoding', detail: 'Mengekstrak voice tokens dari audio referensi...' });
       const pcm = msg.pcm.subarray(0, msg.pcm.length - (msg.pcm.length % HOP));
       const { codes, T } = await encoder.encode(pcm);
       postMessage({ type: 'encoded', id: msg.id, tokens: codes, tokenCount: T, numCodebooks: codes.length / T, duration: pcm.length / 24000 }, [codes.buffer]);

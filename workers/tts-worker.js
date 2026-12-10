@@ -10,7 +10,7 @@ import { trimAndFade, peakAbs } from '../vendor/audio-postprocess.js';
 import { timeStretch } from '../vendor/time-stretch.js';
 import { GpuPostProcessor } from './gpu-postprocess.js';
 import { unmaskSchedule } from './unmask-schedule.js';
-import { inspectFile, loadFile, openDiskFile, diskHasFiles } from './model-files.js';
+import { inspectFile, loadFile, openDiskFile, openCacheSource, fetchAndCacheManifestJson, diskHasFiles } from './model-files.js';
 import { voicePitch, refInfoKey, genderInstruct } from './voice-pitch.js';
 import { OmniVoiceEngine, httpSource } from './engine/omnivoice-engine.js';
 import { AudioDecoder } from './engine/audio-decoder.js';
@@ -31,15 +31,28 @@ let audioEncoder = null; // the engine's voice encoder (replaces ORT's encoderSe
 // is more. There this worker is ended while those run (app.js, parkSpeech) and the voice
 // encoder has a worker of its own (encoder-worker.js).
 let lowMemory = false;
+let initLocalOnly = false;
 
 // onnxruntime-web/webgpu: the native WebGPU EP (the default/`all` bundles use
 // the deprecated JSEP backend); its WASM EP serves the CPU fallback too.
 // Only loaded where the engine can't run.
-const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/';
+const ORT_CDNS = [
+  'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/',
+  'https://unpkg.com/onnxruntime-web@1.30.0/dist/',
+];
 let ort = null;
 async function loadOrt() {
-  ort ??= await import(`${ORT_CDN}ort.webgpu.min.mjs`);
-  ort.env.wasm.wasmPaths = ORT_CDN;
+  if (!ort) {
+    let lastErr = null;
+    for (const base of ORT_CDNS) {
+      try {
+        ort = await import(`${base}ort.webgpu.min.mjs`);
+        ort.env.wasm.wasmPaths = base;
+        break;
+      } catch (e) { lastErr = e; }
+    }
+    if (!ort) throw new Error(`Gagal memuat ONNX Runtime Web: ${lastErr?.message || ''}`);
+  }
   // Maximize performance — multi-threading requires cross-origin isolation (COOP/COEP headers)
   ort.env.wasm.numThreads = self.crossOriginIsolated ? (navigator.hardwareConcurrency || 4) : 1;
   ort.env.wasm.simd = true;
@@ -477,7 +490,7 @@ function postProcessAudio(pcm, sr, normalize = true, edges = {}) {
 // load(cache, url, { size, onBytes }), reporting the download's progress
 async function downloadFiles(urls, confirmDownload, load) {
   const cache = await caches.open(CACHE_NAME);
-  const files = await Promise.all(urls.map(u => inspectFile(cache, u)));
+  const files = await Promise.all(urls.map(u => inspectFile(cache, u, { allowNetwork: !initLocalOnly })));
   const pending = files.filter(f => !f.complete).length;
   const cachedBytes = files.reduce((s, f) => s + f.cachedBytes, 0);
   const totalBytes = files.every(f => f.size > 0) ? files.reduce((s, f) => s + f.size, 0) : null;
@@ -508,6 +521,7 @@ async function downloadFiles(urls, confirmDownload, load) {
   else postMessage({ type: 'progress', stage: 'loading', phase: 'cache-load', detail: 'Loading from cache...' });
   const out = await Promise.all(urls.map((u, i) => load(cache, u, {
     size: files[i].size,
+    localOnly: initLocalOnly,
     onBytes: (n) => { loadedBytes += n; postDownload(); },
   })));
   if (pending) postDownload(true);
@@ -524,14 +538,21 @@ function errorCode(err, otherwise = undefined) {
 // The engine's weights live in the app's disk store (OPFS) and are read from there
 // (the main model's file stays open: its text embedding rows are read per generation),
 // or straight from the network where there is no disk store
-async function engineSource(cache, url, opts) {
-  return await openDiskFile(url, opts) ?? httpSource(url);
+async function engineSource(cache, url, opts = {}) {
+  const disk = await openDiskFile(url, { ...opts, localOnly: opts.localOnly || initLocalOnly });
+  if (disk) return disk;
+  const cached = await openCacheSource(CACHE_NAME, url);
+  if (cached) return cached;
+  if (opts.localOnly || initLocalOnly) {
+    throw Object.assign(new Error(`Bobot model lokal tidak ditemukan: ${url}`), { code: 'models-gone' });
+  }
+  return httpSource(url);
 }
 
 // The text tokenizer (engine/qwen2-tokenizer.js) from the model repo's tokenizer.json (11 MB), kept
 // in its own cache (a compressed response has no size up front, which the disk store needs)
 async function loadTokenizer(url) {
-  const bytes = await loadFile(await caches.open(TOKENIZER_CACHE), url);
+  const bytes = await loadFile(await caches.open(TOKENIZER_CACHE), url, { localOnly: initLocalOnly });
   const tok = new Qwen2Tokenizer(JSON.parse(new TextDecoder().decode(bytes)));
   await caches.delete('transformers-cache').catch(() => {}); // where earlier versions kept it
   return tok;
@@ -607,8 +628,9 @@ async function probeMemory(bytes) {
 // so there is no fallback. probeBytes: the memory check before the download (probeMemory).
 // confirmDownload: ask before downloading. Where no model was ever stored, before anything at
 // all goes over the network (storedBefore); otherwise in downloadFiles, when a file is missing
-async function init({ modelBaseUrl, forceCPU = false, confirmDownload = false, lowMemory: lm = false, probeBytes = 0 }) {
+async function init({ modelBaseUrl, forceCPU = false, confirmDownload = false, lowMemory: lm = false, probeBytes = 0, localOnly = false }) {
   lowMemory = lm;
+  initLocalOnly = !!localOnly;
   try {
     // forceCPU: ?cpu on the page URL runs the WebAssembly fallback
     const adapter = forceCPU ? null : await engineAdapter();
@@ -631,18 +653,18 @@ async function init({ modelBaseUrl, forceCPU = false, confirmDownload = false, l
       await downloadApproved();
     }
 
-    postMessage({ type: 'progress', stage: 'loading', phase: 'config', detail: 'Loading config...' });
-    config = await withTimeout(fetch(`${modelBaseUrl}/omnivoice-config.json`).then((r) => r.json()), 60e3, 'Loading the model config');
+    postMessage({ type: 'progress', stage: 'loading', phase: 'config', detail: 'Memuat konfigurasi OmniVoice...' });
+    config = await withTimeout(
+      fetchAndCacheManifestJson(`${modelBaseUrl}/omnivoice-config.json`, { localOnly: initLocalOnly }),
+      60e3,
+      'Loading the model config'
+    );
 
-    postMessage({ type: 'progress', stage: 'loading', phase: 'tokenizer', detail: 'Loading tokenizer...' });
+    postMessage({ type: 'progress', stage: 'loading', phase: 'tokenizer', detail: 'Memuat tokenizer Qwen2...' });
     tokenizer = await withTimeout(loadTokenizer(`${modelBaseUrl}/tokenizer.json`), 120e3, 'Loading the tokenizer');
 
     const url = (f) => `${modelBaseUrl}/${f}`;
-    const manifest = async (f) => {
-      const r = await fetch(`${url(f)}.json`, { cache: 'no-store' });
-      if (!r.ok) throw new Error(`${f}.json: ${r.status}`);
-      return r.json();
-    };
+    const manifest = async (f) => fetchAndCacheManifestJson(`${url(f)}.json`, { localOnly: initLocalOnly });
     const manifests = adapter && await Promise.all([manifest(ENGINE_FILES.main), manifest(ENGINE_FILES.decoder)])
       .catch((e) => {
         if (lowMemory) throw e;
@@ -664,8 +686,7 @@ async function init({ modelBaseUrl, forceCPU = false, confirmDownload = false, l
     }
     if (engine) {
       onGpu = true;
-      // The ONNX models of earlier versions aren't needed where the engine runs
-      await caches.delete(CACHE_NAME).catch(() => {});
+      // Keep shared cache intact so independent components (e.g. HiggsAudioV2 Encoder) are never wiped.
       await postReady(modelBaseUrl, 'engine', `${url(ENGINE_FILES.encoder)}.bin`);
       return;
     }
@@ -688,21 +709,25 @@ async function initOrt(modelBaseUrl, forceCPU, confirmDownload) {
   }
   await loadOrt();
 
-  // ── Load model data ────────────────────────────────────────────────────
-  const dataFiles = await (await fetch(`${modelBaseUrl}/omnivoice-main-manifest.json`)).json();
-  const urls = [...dataFiles.map(f => `${modelBaseUrl}/${f}`), `${modelBaseUrl}/omnivoice-decoder.onnx`];
+  // ── Load model data (offline-first from local cache) ───────────────────
+  const dataFiles = await fetchAndCacheManifestJson(`${modelBaseUrl}/omnivoice-main-manifest.json`, { localOnly: initLocalOnly });
+  const urls = [
+    ...dataFiles.map(f => `${modelBaseUrl}/${f}`),
+    `${modelBaseUrl}/omnivoice-main-split.onnx`,
+    `${modelBaseUrl}/omnivoice-decoder.onnx`,
+  ];
   const bufs = await downloadFiles(urls, confirmDownload, loadFile);
   const decBuf = bufs.pop();
+  const mainModelBuf = new Uint8Array(bufs.pop());
   const externalData = dataFiles.map((fname, i) => ({ path: fname, data: bufs[i] }));
 
   // ── Create ONNX sessions ─────────────────────────────────────────────
   let actualBackend = 'cpu';
-  postMessage({ type: 'progress', stage: 'loading', phase: 'session-main', detail: 'Creating model session...' });
+  postMessage({ type: 'progress', stage: 'loading', phase: 'session-main', detail: 'Membuat sesi ONNX OmniVoice...' });
   if (hasWorkingGPU) {
     try {
-      mainSession = await ort.InferenceSession.create(`${modelBaseUrl}/omnivoice-main-split.onnx`, {
+      mainSession = await ort.InferenceSession.create(mainModelBuf, {
         executionProviders: ['webgpu'], externalData, graphOptimizationLevel: 'all', enableCpuMemArena: true,
-        // logits stay on the GPU, post-processing reads them there
         preferredOutputLocation: { audio_logits: 'gpu-buffer' },
       });
       actualBackend = 'webgpu';
@@ -713,7 +738,7 @@ async function initOrt(modelBaseUrl, forceCPU, confirmDownload) {
   }
   if (!mainSession) {
     mainSession = await ort.InferenceSession.create(
-      `${modelBaseUrl}/omnivoice-main-split.onnx`,
+      mainModelBuf,
       { executionProviders: ['wasm'], externalData, graphOptimizationLevel: 'all', enableCpuMemArena: true }
     );
     actualBackend = 'cpu';
@@ -758,7 +783,7 @@ async function initOrt(modelBaseUrl, forceCPU, confirmDownload) {
 
 // Ready, with whether cloning a voice will need the encoder download first
 async function postReady(modelBaseUrl, backend, encoderUrl) {
-  const encoderInfo = await inspectFile(await caches.open(CACHE_NAME), encoderUrl).catch(() => null);
+  const encoderInfo = await inspectFile(await caches.open(CACHE_NAME), encoderUrl, { allowNetwork: false }).catch(() => null);
   modelBase = modelBaseUrl; // from here on the encoder can be fetched (fetchEncoder)
   postMessage({
     type: 'ready', backend, encoderAvailable: true,
@@ -777,7 +802,7 @@ let encoderFailed = false;   // ONNX Runtime: the session can't be created on th
 // The encoder's weights, downloaded once with load(cache, url, opts)
 async function downloadEncoder(url, load) {
   const cache = await caches.open(CACHE_NAME);
-  const info = await inspectFile(cache, url);
+  const info = await inspectFile(cache, url, { allowNetwork: !initLocalOnly });
   let loaded = info.cachedBytes, lastPost = 0;
   const post = (force = false) => {
     const now = performance.now();
@@ -790,7 +815,7 @@ async function downloadEncoder(url, load) {
     });
   };
   if (!info.complete) post(true);
-  const out = await load(cache, url, { size: info.size, onBytes: (n) => { loaded += n; post(); } });
+  const out = await load(cache, url, { size: info.size, localOnly: initLocalOnly, onBytes: (n) => { loaded += n; post(); } });
   if (!info.complete) postMessage({ type: 'progress', stage: 'encoder-download', done: true, detail: 'Voice encoder ready' });
   return out;
 }
@@ -802,7 +827,7 @@ function fetchEncoder() {
     const base = `${modelBase}/${ENGINE_FILES.encoder}`;
     encoderFiles = engine
       ? Promise.all([
-        fetch(`${base}.json`, { cache: 'no-store' }).then((r) => r.json()),
+        fetchAndCacheManifestJson(`${base}.json`, { localOnly: initLocalOnly }),
         downloadEncoder(`${base}.bin`, engineSource),
       ])
       : downloadEncoder(`${modelBase}/omnivoice-encoder-fixed.onnx`, loadFile);

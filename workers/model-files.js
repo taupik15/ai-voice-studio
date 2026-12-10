@@ -1,80 +1,644 @@
 /**
- * Model file loading for the workers: parallel ranged downloads + Cache API,
- * or straight to disk for the engine's weights (openDiskFile, at the end).
+ * Model File Storage, Chunked Ranged Download, Integrity Verification & Per-File Cleanup (V2)
  *
- * Hugging Face's CDN serves a single connection at a few MB/s, so a file is
- * fetched as 32 MB ranges over several connections. Each range is cached as
- * its own entry as soon as it arrives: an interrupted download resumes where
- * it stopped, and no cache entry gets large enough to fail storing (very
- * large entries can). Files cached whole by earlier versions are read as-is.
- *
- * Cache layout per file URL:
- *   <url>                         whole file (earlier versions)
- *   <url>?vl-size=N&vl-part=i     part i of a file of N bytes
- *   <url>?vl-parts                {"size": N} — written once all parts are stored
+ * Supports:
+ *  - OPFS (`vl-models/`) for zero-copy streaming weight reads (`openDiskFile`)
+ *  - Cache API chunked & whole storage (`downloadFileToStorage`, `loadFile`, `openCacheSource`)
+ *  - Dedicated Manifest Cache (`ai-voice-studio-manifests-v2`) for offline JSON manifests
+ *  - Per-file integrity inspection (chunk bitmap verification — never trusts truncated file.size!)
+ *  - Per-file deletion (`deleteDiskUrls`, `deleteCacheUrls`, `deleteManifestUrls`)
+ *  - AbortSignal cancellation, adaptive concurrency for mobile RAM safety, and retry with backoff
  */
 
 export const PART_BYTES = 32 * 1024 * 1024;
-const MAX_CONNECTIONS = 8;
+export const MANIFEST_CACHE = 'ai-voice-studio-manifests-v2';
+
+const DEFAULT_MAX_CONNECTIONS = 6;
 const MAX_ATTEMPTS = 5;
+const DISK_DIR = 'vl-models';
 
 const partKey = (url, size, i) => `${url}${url.includes('?') ? '&' : '?'}vl-size=${size}&vl-part=${i}`;
 const indexKey = (url) => `${url}${url.includes('?') ? '&' : '?'}vl-parts`;
-const partCount = (size) => Math.ceil(size / PART_BYTES);
-const partLen = (size, i) => Math.min(PART_BYTES, size - i * PART_BYTES);
+export const partCount = (size) => (size > 0 ? Math.ceil(size / PART_BYTES) : 0);
+export const partLen = (size, i) => Math.min(PART_BYTES, size - i * PART_BYTES);
 
-// Connection limit shared by every download in this worker
 let openConns = 0;
 const connQueue = [];
-async function withConnection(fn) {
-  while (openConns >= MAX_CONNECTIONS) await new Promise((r) => connQueue.push(r));
+async function withConnection(fn, maxConns = DEFAULT_MAX_CONNECTIONS, signal = null) {
+  if (signal?.aborted) throw createAbortError();
+  while (openConns >= Math.max(1, maxConns)) {
+    await new Promise((resolve, reject) => {
+      const entry = { resolve, reject, onAbort: null };
+      if (signal) {
+        entry.onAbort = () => {
+          const idx = connQueue.indexOf(entry);
+          if (idx >= 0) connQueue.splice(idx, 1);
+          reject(createAbortError());
+        };
+        signal.addEventListener('abort', entry.onAbort, { once: true });
+      }
+      connQueue.push(entry);
+    });
+  }
+  if (signal?.aborted) throw createAbortError();
   openConns++;
-  try { return await fn(); } finally {
+  try {
+    return await fn();
+  } finally {
     openConns--;
     const next = connQueue.shift();
-    if (next) next();
+    if (next) {
+      if (signal && next.onAbort) signal.removeEventListener('abort', next.onAbort);
+      next.resolve();
+    }
   }
 }
 
-class NoRangeSupport extends Error {}
+function createAbortError() {
+  return Object.assign(new Error('Unduhan dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' });
+}
 
-/** Size in bytes from a HEAD request (0 if unknown). */
-export async function headSize(url) {
-  const r = await fetch(url, { method: 'HEAD' });
+class NoRangeSupport extends Error {}
+class DownloadError extends Error {}
+
+function httpError(status, url) {
+  const err = new Error(`HTTP ${status} (${url})`);
+  err.status = status;
+  err.code = status === 429 ? 'http-429' : status >= 500 ? 'http-5xx' : `http-${status}`;
+  return err;
+}
+
+function isRetryableError(err) {
+  if (!err) return false;
+  if (err.name === 'AbortError' || err.code === 'aborted') return false;
+  if (err instanceof NoRangeSupport) return false;
+  if (err.code === 'disk-full' || err.name === 'QuotaExceededError') return false;
+  if (err.status && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429) {
+    return false;
+  }
+  return true;
+}
+
+function sleepAbortable(ms, signal) {
+  if (!signal) return new Promise((r) => setTimeout(r, ms));
+  if (signal.aborted) return Promise.reject(createAbortError());
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export async function headSize(url, { signal = null } = {}) {
+  const r = await fetch(url, { method: 'HEAD', signal });
   if (!r.ok) return 0;
   return parseInt(r.headers.get('Content-Length') || r.headers.get('X-Linked-Size') || '0', 10);
 }
 
-/**
- * What the cache holds for `url`: { complete, size, cachedBytes }.
- * For files that aren't complete, `size` comes from a HEAD request and
- * `cachedBytes` counts the parts stored by an interrupted download.
- */
-export async function inspectFile(cache, url) {
-  const disk = diskSupported() ? await diskState(url) : null; // see openDiskFile
-  if (disk) {
-    const cachedBytes = disk.done.reduce((s, d, i) => s + (d ? partLen(disk.size, i) : 0), 0);
-    return { complete: cachedBytes === disk.size, size: disk.size, cachedBytes };
+// ─── Manifest / JSON Cache Helpers (Offline-First) ──────────────────────────
+
+export async function saveManifestJson(url, data) {
+  if (typeof caches === 'undefined') return false;
+  try {
+    const text = typeof data === 'string' ? data : JSON.stringify(data);
+    const cache = await caches.open(MANIFEST_CACHE);
+    const bytes = new TextEncoder().encode(text);
+    await cache.put(
+      url,
+      new Response(bytes, {
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': String(bytes.byteLength),
+        },
+      })
+    );
+    return true;
+  } catch (e) {
+    console.warn('[model-files] manifest cache save failed:', e.message);
+    return false;
   }
-  const whole = await cache.match(url);
-  if (whole) {
-    const size = parseInt(whole.headers.get('Content-Length') || '0', 10);
-    return { complete: true, size, cachedBytes: size };
-  }
-  const idx = await cache.match(indexKey(url));
-  if (idx) {
-    const { size } = await idx.json();
-    return { complete: true, size, cachedBytes: size };
-  }
-  const size = await headSize(url).catch(() => 0);
-  if (!size) return { complete: false, size: 0, cachedBytes: 0 };
-  const hits = await Promise.all(Array.from({ length: partCount(size) }, (_, i) => cache.match(partKey(url, size, i))));
-  const cachedBytes = hits.reduce((s, h, i) => s + (h ? partLen(size, i) : 0), 0);
-  return { complete: false, size, cachedBytes };
 }
 
-/** The cached file, or null when it isn't (completely) cached. */
-async function readCached(cache, url) {
+export async function readCachedManifestJson(url) {
+  if (typeof caches === 'undefined') return null;
+  try {
+    const cache = await caches.open(MANIFEST_CACHE);
+    const resp = await cache.match(url);
+    if (!resp) return null;
+    const text = await resp.text();
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+export async function inspectManifestCacheFile(url) {
+  if (typeof caches === 'undefined') {
+    return {
+      url,
+      storage: 'manifest-cache',
+      complete: false,
+      expectedBytes: 0,
+      actualBytes: 0,
+      verifiedBytes: 0,
+      totalParts: 1,
+      doneParts: 0,
+      missingParts: 1,
+      corrupted: false,
+      reason: 'Cache API tidak tersedia',
+    };
+  }
+  try {
+    const cache = await caches.open(MANIFEST_CACHE);
+    const resp = await cache.match(url);
+    if (!resp) {
+      return {
+        url,
+        storage: 'manifest-cache',
+        complete: false,
+        expectedBytes: 0,
+        actualBytes: 0,
+        verifiedBytes: 0,
+        totalParts: 1,
+        doneParts: 0,
+        missingParts: 1,
+        corrupted: false,
+        reason: null,
+      };
+    }
+    const buf = await resp.clone().arrayBuffer();
+    const len = buf.byteLength;
+    return {
+      url,
+      storage: 'manifest-cache',
+      complete: len > 2,
+      expectedBytes: len,
+      actualBytes: len,
+      verifiedBytes: len,
+      totalParts: 1,
+      doneParts: len > 2 ? 1 : 0,
+      missingParts: len > 2 ? 0 : 1,
+      corrupted: len <= 2,
+      reason: len <= 2 ? 'File manifest kosong' : null,
+    };
+  } catch (e) {
+    return {
+      url,
+      storage: 'manifest-cache',
+      complete: false,
+      expectedBytes: 0,
+      actualBytes: 0,
+      verifiedBytes: 0,
+      totalParts: 1,
+      doneParts: 0,
+      missingParts: 1,
+      corrupted: true,
+      reason: e.message,
+    };
+  }
+}
+
+export async function fetchAndCacheManifestJson(url, { signal = null, localOnly = false, forceRefresh = false } = {}) {
+  if (!forceRefresh) {
+    const cached = await readCachedManifestJson(url);
+    if (cached) return cached;
+  }
+  if (localOnly) {
+    throw Object.assign(new Error(`Manifest lokal tidak ditemukan: ${url}`), { code: 'models-gone' });
+  }
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const resp = await fetch(url, { signal, cache: 'no-store' });
+      if (!resp.ok) throw httpError(resp.status, url);
+      const text = await resp.text();
+      const parsed = JSON.parse(text);
+      await saveManifestJson(url, text);
+      return parsed;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableError(err) || attempt >= 3) throw err;
+      await sleepAbortable(700 * attempt, signal);
+    }
+  }
+  throw lastErr;
+}
+
+export async function deleteManifestUrls(urls) {
+  if (typeof caches === 'undefined' || !urls?.length) return 0;
+  let removed = 0;
+  try {
+    const cache = await caches.open(MANIFEST_CACHE);
+    for (const u of urls) {
+      if (await cache.delete(u)) removed++;
+    }
+  } catch { /* ignore */ }
+  return removed;
+}
+
+// ─── OPFS Helpers ───────────────────────────────────────────────────────────
+
+export function opfsAvailable() {
+  return !!(globalThis.navigator?.storage && typeof globalThis.navigator.storage.getDirectory === 'function');
+}
+
+export function diskSupported() {
+  return (
+    typeof FileSystemFileHandle !== 'undefined' &&
+    'createSyncAccessHandle' in FileSystemFileHandle.prototype &&
+    opfsAvailable()
+  );
+}
+
+export function diskName(url) {
+  let h = 0;
+  for (let i = 0; i < url.length; i++) h = (Math.imul(h, 31) + url.charCodeAt(i)) | 0;
+  return `${new URL(url).pathname.split('/').pop().replace(/[^\w.-]/g, '_')}-${(h >>> 0).toString(16)}`;
+}
+
+const diskDir = async (create = false) =>
+  (await navigator.storage.getDirectory()).getDirectoryHandle(DISK_DIR, { create });
+
+export async function inspectDiskFileReadOnly(url) {
+  if (!opfsAvailable()) return null;
+  try {
+    const dir = await diskDir(false);
+    const name = diskName(url);
+    let file = null;
+    try {
+      file = await (await dir.getFileHandle(name)).getFile();
+    } catch {
+      return null;
+    }
+    let done = null;
+    try {
+      const partsFile = await (await dir.getFileHandle(`${name}.parts`)).getFile();
+      done = new Uint8Array(await partsFile.arrayBuffer());
+    } catch {
+      return {
+        exists: true,
+        size: file.size,
+        verifiedBytes: 0,
+        totalParts: partCount(file.size),
+        doneParts: 0,
+        missingParts: partCount(file.size),
+        complete: false,
+        corrupted: true,
+        reason: 'Metadata chunk (.parts) tidak ditemukan',
+      };
+    }
+
+    const totalParts = partCount(file.size);
+    if (file.size <= 0 || done.length !== totalParts) {
+      return {
+        exists: true,
+        size: file.size,
+        verifiedBytes: 0,
+        totalParts,
+        doneParts: 0,
+        missingParts: totalParts,
+        complete: false,
+        corrupted: true,
+        reason: `Jumlah chunk tidak cocok (${done.length} vs ${totalParts})`,
+      };
+    }
+
+    let doneParts = 0;
+    let verifiedBytes = 0;
+    for (let i = 0; i < totalParts; i++) {
+      if (done[i] === 1) {
+        doneParts++;
+        verifiedBytes += partLen(file.size, i);
+      }
+    }
+
+    return {
+      exists: true,
+      size: file.size,
+      done,
+      verifiedBytes,
+      totalParts,
+      doneParts,
+      missingParts: totalParts - doneParts,
+      complete: totalParts > 0 && doneParts === totalParts && verifiedBytes === file.size,
+      corrupted: false,
+      reason: null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// ─── Inspection & Deep Integrity Verification (Phase 10) ────────────────────
+
+export async function inspectFile(cache, url, { allowNetwork = true } = {}) {
+  const d = await inspectFileDetailed(cache, url, { allowNetwork });
+  return {
+    complete: d.complete,
+    size: d.expectedBytes || d.actualBytes || 0,
+    cachedBytes: d.verifiedBytes,
+  };
+}
+
+export async function inspectFileDetailed(cache, url, { allowNetwork = false, expectedSize = 0 } = {}) {
+  const disk = await inspectDiskFileReadOnly(url);
+  if (disk && disk.exists) {
+    const sizeMismatch = expectedSize > 0 && disk.size > 0 && disk.size !== expectedSize;
+    return {
+      url,
+      storage: 'opfs',
+      complete: disk.complete && !sizeMismatch,
+      expectedBytes: expectedSize || disk.size,
+      actualBytes: disk.size,
+      verifiedBytes: sizeMismatch ? 0 : disk.verifiedBytes,
+      totalParts: disk.totalParts,
+      doneParts: sizeMismatch ? 0 : disk.doneParts,
+      missingParts: sizeMismatch ? disk.totalParts : disk.missingParts,
+      corrupted: disk.corrupted || sizeMismatch,
+      reason: sizeMismatch ? `Ukuran file tidak sesuai (${disk.size} vs ${expectedSize})` : disk.reason,
+    };
+  }
+
+  if (cache) {
+    try {
+      const whole = await cache.match(url);
+      if (whole) {
+        let len = parseInt(whole.headers.get('Content-Length') || '0', 10);
+        if (!len) {
+          const blob = await whole.clone().blob();
+          len = blob.size;
+        }
+        const mismatch = expectedSize > 0 && len > 0 && len !== expectedSize;
+        return {
+          url,
+          storage: 'cache-api',
+          complete: len > 0 && !mismatch,
+          expectedBytes: expectedSize || len,
+          actualBytes: len,
+          verifiedBytes: mismatch ? 0 : len,
+          totalParts: 1,
+          doneParts: len > 0 && !mismatch ? 1 : 0,
+          missingParts: len > 0 && !mismatch ? 0 : 1,
+          corrupted: len <= 0 || mismatch,
+          reason: mismatch ? `Ukuran cache tidak sesuai (${len} vs ${expectedSize})` : null,
+        };
+      }
+
+      const idx = await cache.match(indexKey(url));
+      if (idx) {
+        const meta = await idx.json().catch(() => null);
+        const size = meta?.size || 0;
+        if (size > 0) {
+          const n = partCount(size);
+          let doneParts = 0;
+          let verifiedBytes = 0;
+          for (let i = 0; i < n; i++) {
+            const h = await cache.match(partKey(url, size, i));
+            if (h) {
+              const pLen = parseInt(h.headers.get('Content-Length') || '0', 10);
+              const expPart = partLen(size, i);
+              if (pLen === expPart || pLen === 0) {
+                doneParts++;
+                verifiedBytes += expPart;
+              }
+            }
+          }
+          const complete = doneParts === n && (expectedSize <= 0 || size === expectedSize);
+          return {
+            url,
+            storage: 'cache-api',
+            complete,
+            expectedBytes: expectedSize || size,
+            actualBytes: verifiedBytes,
+            verifiedBytes,
+            totalParts: n,
+            doneParts,
+            missingParts: n - doneParts,
+            corrupted: !complete,
+            reason: complete ? null : `Chunk cache hilang (${doneParts}/${n} bagian)`,
+          };
+        }
+      }
+
+      let size = expectedSize || 0;
+      if (!size && allowNetwork) {
+        size = await headSize(url).catch(() => 0);
+      }
+      if (!size) {
+        const keys = await cache.keys();
+        const prefix = `${url}${url.includes('?') ? '&' : '?'}vl-size=`;
+        for (const req of keys) {
+          if (req.url.startsWith(prefix)) {
+            const m = req.url.match(/vl-size=(\d+)&vl-part=(\d+)/);
+            if (m) {
+              size = parseInt(m[1], 10);
+              break;
+            }
+          }
+        }
+      }
+
+      if (size > 0) {
+        const n = partCount(size);
+        let doneParts = 0;
+        let verifiedBytes = 0;
+        for (let i = 0; i < n; i++) {
+          const h = await cache.match(partKey(url, size, i));
+          if (h) {
+            doneParts++;
+            verifiedBytes += partLen(size, i);
+          }
+        }
+        if (doneParts > 0) {
+          return {
+            url,
+            storage: 'cache-api',
+            complete: false,
+            expectedBytes: size,
+            actualBytes: verifiedBytes,
+            verifiedBytes,
+            totalParts: n,
+            doneParts,
+            missingParts: n - doneParts,
+            corrupted: false,
+            reason: `Unduhan parsial (${doneParts}/${n} bagian)`,
+          };
+        }
+      }
+    } catch (e) {
+      return {
+        url,
+        storage: 'cache-api',
+        complete: false,
+        expectedBytes: expectedSize,
+        actualBytes: 0,
+        verifiedBytes: 0,
+        totalParts: partCount(expectedSize),
+        doneParts: 0,
+        missingParts: partCount(expectedSize),
+        corrupted: true,
+        reason: e.message,
+      };
+    }
+  }
+
+  let netSize = expectedSize || 0;
+  if (!netSize && allowNetwork) {
+    netSize = await headSize(url).catch(() => 0);
+  }
+  return {
+    url,
+    storage: 'none',
+    complete: false,
+    expectedBytes: netSize,
+    actualBytes: 0,
+    verifiedBytes: 0,
+    totalParts: partCount(netSize),
+    doneParts: 0,
+    missingParts: partCount(netSize),
+    corrupted: false,
+    reason: null,
+  };
+}
+
+export function validateJsonStructure(obj, jsonType) {
+  if (!obj || typeof obj !== 'object') return { ok: false, reason: 'Format JSON tidak valid' };
+  if (jsonType === 'arbo-vocab') {
+    if (Object.keys(obj).length < 20) return { ok: false, reason: 'Vocab ArboTTS tidak lengkap' };
+    return { ok: true };
+  }
+  if (jsonType === 'omnivoice-config') {
+    if (!obj.num_audio_codebook || !obj.sampling_rate) {
+      return { ok: false, reason: 'Konfigurasi OmniVoice tidak memiliki field wajib' };
+    }
+    return { ok: true };
+  }
+  if (jsonType === 'qwen2-tokenizer') {
+    if (obj.model?.type !== 'BPE' || !obj.model?.vocab || !Array.isArray(obj.model?.merges)) {
+      return { ok: false, reason: 'Struktur tokenizer Qwen2 BPE tidak valid' };
+    }
+    return { ok: true };
+  }
+  if (jsonType === 'engine-manifest') {
+    if (obj.version !== 1 || !obj.tensors || typeof obj.tensors !== 'object' || Object.keys(obj.tensors).length < 5) {
+      return { ok: false, reason: 'Struktur manifest tensor WebGPU tidak valid' };
+    }
+    return { ok: true };
+  }
+  if (jsonType === 'onnx-shard-list') {
+    if (!Array.isArray(obj) || obj.length === 0) {
+      return { ok: false, reason: 'Daftar shard ONNX kosong atau tidak valid' };
+    }
+    return { ok: true };
+  }
+  return { ok: true };
+}
+
+export function expectedBinSizeFromManifest(manifest) {
+  if (!manifest?.tensors) return 0;
+  let maxEnd = 0;
+  for (const t of Object.values(manifest.tensors)) {
+    if (typeof t?.offset === 'number' && typeof t?.bytes === 'number') {
+      const end = t.offset + t.bytes;
+      if (end > maxEnd) maxEnd = end;
+    }
+  }
+  return maxEnd;
+}
+
+export async function verifyStoredFile(cache, url, { kind = 'binary', jsonType = null, expectedMinBytes = 1, expectedSize = 0 } = {}) {
+  if (kind === 'json' && !cache) {
+    const info = await inspectManifestCacheFile(url);
+    if (!info.complete) return { ...info, verified: false, reason: info.reason || 'Manifest belum tersimpan' };
+    const parsed = await readCachedManifestJson(url);
+    if (!parsed) return { ...info, verified: false, corrupted: true, reason: 'Manifest gagal diparse sebagai JSON' };
+    const check = validateJsonStructure(parsed, jsonType);
+    return { ...info, verified: check.ok, corrupted: !check.ok, reason: check.reason || null };
+  }
+
+  const info = await inspectFileDetailed(cache, url, { allowNetwork: false, expectedSize });
+  if (!info.complete) {
+    return { ...info, verified: false, reason: info.reason || 'File belum lengkap' };
+  }
+  if (expectedMinBytes > 0 && info.verifiedBytes < expectedMinBytes) {
+    return {
+      ...info,
+      verified: false,
+      corrupted: true,
+      reason: `Ukuran file terlalu kecil (${info.verifiedBytes} < ${expectedMinBytes} bytes)`,
+    };
+  }
+
+  try {
+    if (info.storage === 'opfs') {
+      const dir = await diskDir(false);
+      const file = await (await dir.getFileHandle(diskName(url))).getFile();
+      if (file.size !== info.actualBytes) {
+        return { ...info, verified: false, corrupted: true, reason: 'Ukuran OPFS berubah tak terduga' };
+      }
+      const head = await file.slice(0, Math.min(64, file.size)).arrayBuffer();
+      const tailStart = Math.max(0, file.size - 64);
+      const tail = await file.slice(tailStart, file.size).arrayBuffer();
+      if (head.byteLength === 0 || tail.byteLength === 0) {
+        return { ...info, verified: false, corrupted: true, reason: 'File OPFS tidak dapat dibaca' };
+      }
+      return { ...info, verified: true, corrupted: false, reason: null };
+    }
+
+    if (info.storage === 'cache-api' && cache) {
+      if (kind === 'json') {
+        const buf = await readCached(cache, url);
+        if (!buf || buf.byteLength < expectedMinBytes) {
+          return { ...info, verified: false, corrupted: true, reason: 'File JSON di Cache API rusak' };
+        }
+        const parsed = JSON.parse(new TextDecoder().decode(buf));
+        const check = validateJsonStructure(parsed, jsonType);
+        return { ...info, verified: check.ok, corrupted: !check.ok, reason: check.reason || null };
+      }
+
+      const whole = await cache.match(url);
+      if (whole) {
+        const blob = await whole.blob();
+        if (blob.size < expectedMinBytes || (expectedSize > 0 && blob.size !== expectedSize)) {
+          return { ...info, verified: false, corrupted: true, reason: 'Ukuran file Cache API tidak sesuai' };
+        }
+        const slice = await blob.slice(0, Math.min(64, blob.size)).arrayBuffer();
+        if (slice.byteLength === 0) {
+          return { ...info, verified: false, corrupted: true, reason: 'Data Cache API tidak dapat dibaca' };
+        }
+        return { ...info, actualBytes: blob.size, verifiedBytes: blob.size, verified: true, corrupted: false, reason: null };
+      }
+
+      const idx = await cache.match(indexKey(url));
+      if (!idx) return { ...info, verified: false, corrupted: true, reason: 'Index part Cache API hilang' };
+      const { size } = await idx.json();
+      const n = partCount(size);
+      for (let i = 0; i < n; i++) {
+        const r = await cache.match(partKey(url, size, i));
+        if (!r) return { ...info, verified: false, corrupted: true, reason: `Bagian ${i + 1}/${n} hilang di Cache API` };
+        const blob = await r.blob();
+        if (blob.size !== partLen(size, i)) {
+          return { ...info, verified: false, corrupted: true, reason: `Ukuran bagian ${i + 1}/${n} tidak cocok` };
+        }
+      }
+      return { ...info, verified: true, corrupted: false, reason: null };
+    }
+  } catch (err) {
+    return { ...info, verified: false, corrupted: true, reason: `Verifikasi gagal dibaca: ${err.message}` };
+  }
+
+  return { ...info, verified: false, reason: 'Penyimpanan tidak dikenali' };
+}
+
+// ─── Cache API Reading & Streaming Source ───────────────────────────────────
+
+export async function readCached(cache, url) {
   const whole = await cache.match(url);
   if (whole) return whole.arrayBuffer();
   const idx = await cache.match(indexKey(url));
@@ -82,8 +646,6 @@ async function readCached(cache, url) {
   const { size } = await idx.json();
   const out = new Uint8Array(size);
   try {
-    // One part at a time: reading all at once held the file twice in memory,
-    // which on phones is enough to get the tab killed
     for (let i = 0; i < partCount(size); i++) {
       const r = await cache.match(partKey(url, size, i));
       const b = r ? new Uint8Array(await r.arrayBuffer()) : null;
@@ -91,28 +653,111 @@ async function readCached(cache, url) {
       out.set(b, i * PART_BYTES);
     }
   } catch (e) {
-    console.warn(`[model-files] ${url}: ${e.message}, downloading again`);
+    console.warn(`[model-files] ${url}: ${e.message}`);
     await cache.delete(indexKey(url));
     return null;
   }
   return out.buffer;
 }
 
-// out: the whole file's buffer, or write(chunk, position) for a file on disk
-async function fetchRange(url, off, len, out, onBytes) {
+export async function openCacheSource(cacheName, url) {
+  if (typeof caches === 'undefined') return null;
+  try {
+    const cache = await caches.open(cacheName);
+    const whole = await cache.match(url);
+    if (whole) {
+      const blob = await whole.blob();
+      return {
+        size: blob.size,
+        async read(offset, bytes) {
+          const buf = await blob.slice(offset, offset + bytes).arrayBuffer();
+          if (buf.byteLength !== bytes) throw new Error('short read from cache');
+          return buf;
+        },
+      };
+    }
+
+    const idx = await cache.match(indexKey(url));
+    if (!idx) return null;
+    const { size } = await idx.json();
+    if (!size) return null;
+
+    let lastPartIdx = -1;
+    let lastPartBlob = null;
+
+    const getPartBlob = async (i) => {
+      if (i === lastPartIdx && lastPartBlob) return lastPartBlob;
+      const r = await cache.match(partKey(url, size, i));
+      if (!r) throw Object.assign(new Error(`cached part ${i} missing`), { name: 'NotFoundError' });
+      const blob = await r.blob();
+      lastPartIdx = i;
+      lastPartBlob = blob;
+      return blob;
+    };
+
+    return {
+      size,
+      async read(offset, bytes) {
+        const startPart = Math.floor(offset / PART_BYTES);
+        const endPart = Math.floor((offset + bytes - 1) / PART_BYTES);
+        if (startPart === endPart) {
+          const blob = await getPartBlob(startPart);
+          const localOff = offset - startPart * PART_BYTES;
+          const buf = await blob.slice(localOff, localOff + bytes).arrayBuffer();
+          if (buf.byteLength !== bytes) throw new Error('short read from cache part');
+          return buf;
+        }
+        const out = new Uint8Array(bytes);
+        let written = 0;
+        let cur = offset;
+        while (written < bytes) {
+          const pIdx = Math.floor(cur / PART_BYTES);
+          const pOff = cur - pIdx * PART_BYTES;
+          const take = Math.min(bytes - written, partLen(size, pIdx) - pOff);
+          const blob = await getPartBlob(pIdx);
+          const slice = new Uint8Array(await blob.slice(pOff, pOff + take).arrayBuffer());
+          if (slice.byteLength !== take) throw new Error('short cross-part read from cache');
+          out.set(slice, written);
+          written += take;
+          cur += take;
+        }
+        return out.buffer;
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+// ─── Range & Stream Fetchers ────────────────────────────────────────────────
+
+async function fetchRange(url, off, len, out, onBytes, { signal = null } = {}) {
   const write = typeof out === 'function' ? out : (chunk, pos) => out.set(chunk, pos);
   for (let attempt = 1; ; attempt++) {
+    if (signal?.aborted) throw createAbortError();
     let got = 0;
     try {
-      const resp = await fetch(url, { headers: { Range: `bytes=${off}-${off + len - 1}` } });
-      if (resp.status === 200) { resp.body?.cancel(); throw new NoRangeSupport(); }
-      if (resp.status !== 206) throw new Error(`HTTP ${resp.status}`);
+      const resp = await fetch(url, {
+        headers: { Range: `bytes=${off}-${off + len - 1}` },
+        signal,
+      });
+      if (resp.status === 200) {
+        resp.body?.cancel();
+        throw new NoRangeSupport();
+      }
+      if (resp.status !== 206) throw httpError(resp.status, url);
       const reader = resp.body.getReader();
       while (true) {
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => {});
+          throw createAbortError();
+        }
         const { done, value } = await reader.read();
         if (done) break;
-        // A compressed response (CDN): its HEAD size isn't the file size, so ranges can't work
-        if (got + value.byteLength > len) { reader.cancel(); throw new NoRangeSupport(); }
+        if (got + value.byteLength > len) {
+          await reader.cancel().catch(() => {});
+          throw new NoRangeSupport();
+        }
         write(value, off + got);
         got += value.byteLength;
         onBytes(value.byteLength);
@@ -121,116 +766,144 @@ async function fetchRange(url, off, len, out, onBytes) {
       return;
     } catch (e) {
       if (got) onBytes(-got);
-      if (e instanceof NoRangeSupport || e.code === 'disk-full' || attempt >= MAX_ATTEMPTS) throw e;
+      if (!isRetryableError(e) || attempt >= MAX_ATTEMPTS) throw e;
       console.warn(`[model-files] range ${off}+${len} failed (${e.message}), retry ${attempt}/${MAX_ATTEMPTS - 1}`);
-      await new Promise((r) => setTimeout(r, 1000 * attempt));
+      await sleepAbortable(1000 * attempt, signal);
     }
   }
 }
 
-// Plain single-connection download (unknown size, or no range support)
-async function downloadWhole(cache, url, onBytes) {
-  const resp = await withConnection(() => fetch(url));
-  if (!resp.ok) throw new Error(`Fetch failed: ${resp.status} for ${url}`);
-  const reader = resp.body.getReader();
-  const chunks = [];
-  let loaded = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    loaded += value.byteLength;
-    onBytes(value.byteLength);
+async function downloadWhole(cache, url, onBytes, { signal = null, maxConnections = DEFAULT_MAX_CONNECTIONS } = {}) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    let loaded = 0;
+    try {
+      const buf = await withConnection(async () => {
+        const resp = await fetch(url, { signal });
+        if (!resp.ok) throw httpError(resp.status, url);
+        if (!resp.body) {
+          const ab = await resp.arrayBuffer();
+          loaded = ab.byteLength;
+          onBytes(loaded);
+          return new Uint8Array(ab);
+        }
+        const reader = resp.body.getReader();
+        const chunks = [];
+        while (true) {
+          if (signal?.aborted) {
+            await reader.cancel().catch(() => {});
+            throw createAbortError();
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          loaded += value.byteLength;
+          onBytes(value.byteLength);
+        }
+        const out = new Uint8Array(loaded);
+        let o = 0;
+        for (const c of chunks) {
+          out.set(c, o);
+          o += c.byteLength;
+        }
+        return out;
+      }, maxConnections, signal);
+
+      try {
+        await cache.put(url, new Response(buf, { headers: { 'Content-Length': String(buf.byteLength) } }));
+      } catch (e) {
+        throw diskError(e);
+      }
+      return buf.buffer;
+    } catch (e) {
+      if (loaded) onBytes(-loaded);
+      lastErr = e;
+      if (!isRetryableError(e) || attempt >= 3) throw e;
+      await sleepAbortable(1000 * attempt, signal);
+    }
   }
-  const out = new Uint8Array(loaded);
-  let o = 0;
-  for (const c of chunks) { out.set(c, o); o += c.byteLength; }
-  try {
-    await cache.put(url, new Response(out, { headers: { 'Content-Length': String(loaded) } }));
-  } catch (e) { console.warn('[model-files] cache store failed:', e.message); }
-  return out.buffer;
+  throw lastErr;
 }
 
-async function downloadParts(cache, url, size, onBytes) {
-  const out = new Uint8Array(size);
+async function downloadPartsToCacheOnly(cache, url, size, onBytes, { signal = null, maxConnections = DEFAULT_MAX_CONNECTIONS } = {}) {
+  const n = partCount(size);
   let rangeCount = 0;
   try {
-    await Promise.all(Array.from({ length: partCount(size) }, async (_, i) => {
-      const key = partKey(url, size, i), off = i * PART_BYTES, len = partLen(size, i);
-      const hit = await cache.match(key);
-      if (hit) {
-        const b = new Uint8Array(await hit.arrayBuffer());
-        if (b.byteLength === len) { out.set(b, off); return; }
-      }
-      await withConnection(() => fetchRange(url, off, len, out, onBytes));
-      rangeCount++;
-      try {
-        await cache.put(key, new Response(out.subarray(off, off + len), { headers: { 'Content-Length': String(len) } }));
-      } catch (e) { console.warn('[model-files] cache store failed:', e.message); }
-    }));
+    await Promise.all(
+      Array.from({ length: n }, async (_, i) => {
+        const key = partKey(url, size, i);
+        const off = i * PART_BYTES;
+        const len = partLen(size, i);
+        const hit = await cache.match(key);
+        if (hit) {
+          const blob = await hit.blob();
+          if (blob.size === len) return;
+        }
+        await withConnection(async () => {
+          const partBuf = new Uint8Array(len);
+          await fetchRange(
+            url,
+            off,
+            len,
+            (chunk, pos) => partBuf.set(chunk, pos - off),
+            onBytes,
+            { signal }
+          );
+          rangeCount++;
+          try {
+            await cache.put(key, new Response(partBuf, { headers: { 'Content-Length': String(len) } }));
+          } catch (e) {
+            throw diskError(e);
+          }
+        }, maxConnections, signal);
+      })
+    );
   } catch (e) {
-    if (e instanceof NoRangeSupport && rangeCount === 0) return downloadWhole(cache, url, onBytes);
+    if (e instanceof NoRangeSupport && rangeCount === 0) {
+      await downloadWhole(cache, url, onBytes, { signal, maxConnections });
+      return;
+    }
     throw e;
   }
+
   try {
     await cache.put(indexKey(url), new Response(JSON.stringify({ size }), { headers: { 'Content-Type': 'application/json' } }));
-  } catch (e) { console.warn('[model-files] cache store failed:', e.message); }
-  return out.buffer;
+  } catch (e) {
+    throw diskError(e);
+  }
 }
 
-/**
- * The file as an ArrayBuffer — from the cache, or downloaded (and cached).
- * `size` (from inspectFile) enables the parallel download; `onBytes(delta)`
- * reports newly downloaded bytes (negative when a failed range is retried).
- */
-export async function loadFile(cache, url, { size = 0, onBytes = () => {} } = {}) {
+async function downloadParts(cache, url, size, onBytes, { signal = null, maxConnections = DEFAULT_MAX_CONNECTIONS } = {}) {
+  await downloadPartsToCacheOnly(cache, url, size, onBytes, { signal, maxConnections });
+  const buf = await readCached(cache, url);
+  if (!buf) throw new Error(`Gagal membaca ulang file cache: ${url}`);
+  return buf;
+}
+
+export async function loadFile(
+  cache,
+  url,
+  { size = 0, onBytes = () => {}, signal = null, maxConnections = DEFAULT_MAX_CONNECTIONS, localOnly = false } = {}
+) {
   const cached = await readCached(cache, url);
   if (cached) return cached;
-  if (!size) size = await headSize(url).catch(() => 0);
-  return size ? downloadParts(cache, url, size, onBytes) : downloadWhole(cache, url, onBytes);
+  if (localOnly) {
+    throw Object.assign(new Error(`File model lokal tidak ditemukan: ${url}`), { code: 'models-gone' });
+  }
+  if (!size) size = await headSize(url, { signal }).catch(() => 0);
+  return size
+    ? downloadParts(cache, url, size, onBytes, { signal, maxConnections })
+    : downloadWhole(cache, url, onBytes, { signal, maxConnections });
 }
 
-// ─── Files on disk (origin private file system) ─────────────────────────────
-// The engine's weight files live in OPFS instead of the Cache API and are read
-// one tensor at a time, so no copy of the weights is in memory (phones kill
-// tabs that hold the weights twice). Downloads go straight to disk as well.
-//
-// OPFS directory vl-models/, per file:
-//   <name>         the file, written part by part at its offset
-//   <name>.parts   one byte per PART_BYTES part, 1 once the part is on disk
+// ─── OPFS Disk File Access & Download ───────────────────────────────────────
 
-const DISK_DIR = 'vl-models';
-
-export function diskSupported() {
-  return typeof FileSystemFileHandle !== 'undefined' && 'createSyncAccessHandle' in FileSystemFileHandle.prototype
-    && !!globalThis.navigator?.storage?.getDirectory;
-}
-
-function diskName(url) {
-  let h = 0;
-  for (let i = 0; i < url.length; i++) h = (Math.imul(h, 31) + url.charCodeAt(i)) | 0;
-  return `${new URL(url).pathname.split('/').pop().replace(/[^\w.-]/g, '_')}-${(h >>> 0).toString(16)}`;
-}
-
-const diskDir = async (create = false) => (await navigator.storage.getDirectory()).getDirectoryHandle(DISK_DIR, { create });
-
-// { size, done } of a file on disk (done: a 0/1 byte per part), or null
-async function diskState(url) {
-  try {
-    const dir = await diskDir();
-    const name = diskName(url);
-    const file = await (await dir.getFileHandle(name)).getFile();
-    const done = new Uint8Array(await (await (await dir.getFileHandle(`${name}.parts`)).getFile()).arrayBuffer());
-    return done.length === partCount(file.size) ? { size: file.size, done } : null;
-  } catch { return null; }
-}
-
-// A file on disk as the engine's weights source: read(offset, bytes) → ArrayBuffer.
-// Reads go through a File, which needs no lock: other tabs can read it at the same time.
-// iOS can stop reading a File it handed out earlier although the file is still there
-// (NotFoundError, seen under memory pressure): the file is then opened again from the directory.
 class DiskFile {
-  constructor(name, file) { this.name = name; this.file = file; this.size = file.size; }
+  constructor(name, file) {
+    this.name = name;
+    this.file = file;
+    this.size = file.size;
+  }
   async read(offset, bytes) {
     let buf;
     try {
@@ -244,50 +917,49 @@ class DiskFile {
   }
 }
 
-/**
- * A file complete on disk, as a weights source (DiskFile): what an interrupted
- * download left is kept, the rest is downloaded. null when OPFS isn't usable
- * here (e.g. another tab is downloading the file): read from the network then.
- */
-export async function openDiskFile(url, { size = 0, onBytes = () => {} } = {}) {
-  if (!diskSupported()) return null;
-  try {
-    const dir = await diskDir(true);
-    const name = diskName(url);
-    const state = await diskState(url);
-    if (!state || !state.done.every(Boolean)) await downloadToDisk(dir, name, url, size || state?.size, onBytes);
-    return new DiskFile(name, await (await dir.getFileHandle(name)).getFile());
-  } catch (e) {
-    if (e instanceof DownloadError) throw e.cause;
-    console.warn(`[model-files] ${url}: no disk access (${e.message})`);
-    return null;
-  }
-}
-
-class DownloadError extends Error {}
-
-// A write that fails or comes up short mid-download: almost always a full disk. code 'disk-full'
-// lets the app say so instead of a generic error
 function diskError(e) {
-  return Object.assign(new Error(`couldn't write to this device's storage (${e.message})`), { code: 'disk-full', cause: e });
+  const msg = e?.message || String(e);
+  return Object.assign(new Error(`Penyimpanan perangkat penuh atau gagal menulis (${msg})`), {
+    code: 'disk-full',
+    cause: e,
+  });
 }
 
-// Writes the missing parts of `url` to dir/name, marking each in name.parts once it is on disk
-async function downloadToDisk(dir, name, url, size, onBytes) {
-  const data = await (await dir.getFileHandle(name, { create: true })).createSyncAccessHandle();
+async function openSyncHandleWithRetry(dir, fileName) {
+  let lastErr = null;
+  for (let i = 0; i < 4; i++) {
+    try {
+      return await (await dir.getFileHandle(fileName, { create: true })).createSyncAccessHandle();
+    } catch (e) {
+      lastErr = e;
+      if (e?.name !== 'NoModificationAllowedError' || i === 3) throw e;
+      await new Promise((r) => setTimeout(r, 150 * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
+async function downloadToDisk(dir, name, url, size, onBytes, { signal = null, maxConnections = DEFAULT_MAX_CONNECTIONS } = {}) {
+  const data = await openSyncHandleWithRetry(dir, name);
   let marks = null;
   try {
-    marks = await (await dir.getFileHandle(`${name}.parts`, { create: true })).createSyncAccessHandle();
+    marks = await openSyncHandleWithRetry(dir, `${name}.parts`);
   } catch (e) {
     await data.close();
     throw e;
   }
   try {
-    size ||= await headSize(url).catch(() => 0);
-    if (!size) throw new Error(`size of ${url} unknown`);
+    size ||= await headSize(url, { signal }).catch(() => 0);
+    if (!size) throw new Error(`Ukuran file ${url} tidak diketahui dari server`);
     const n = partCount(size);
-    const disk = async (op) => { try { return await op(); } catch (e) { throw diskError(e); } };
-    if (await marks.getSize() !== n || await data.getSize() !== size) {
+    const disk = async (op) => {
+      try {
+        return await op();
+      } catch (e) {
+        throw diskError(e);
+      }
+    };
+    if ((await marks.getSize()) !== n || (await data.getSize()) !== size) {
       await disk(async () => {
         await marks.truncate(0);
         await marks.truncate(n);
@@ -296,44 +968,61 @@ async function downloadToDisk(dir, name, url, size, onBytes) {
     }
     const done = new Uint8Array(n);
     marks.read(done, { at: 0 });
-    const markDone = (i) => disk(async () => {
-      await data.flush();
-      marks.write(Uint8Array.of(1), { at: i });
-      await marks.flush();
-      done[i] = 1;
-    });
+    const markDone = (i) =>
+      disk(async () => {
+        await data.flush();
+        marks.write(Uint8Array.of(1), { at: i });
+        await marks.flush();
+        done[i] = 1;
+      });
     const write = (chunk, pos) => {
       let written;
-      try { written = data.write(chunk, { at: pos }); } catch (e) { throw diskError(e); }
-      if (written !== chunk.byteLength) throw diskError(new Error(`${written} of ${chunk.byteLength} bytes written`));
+      try {
+        written = data.write(chunk, { at: pos });
+      } catch (e) {
+        throw diskError(e);
+      }
+      if (written !== chunk.byteLength) {
+        throw diskError(new Error(`${written} of ${chunk.byteLength} bytes written`));
+      }
     };
 
-    // Written to disk as it arrives
     const missing = Array.from({ length: n }, (_, i) => i).filter((i) => !done[i]);
     try {
-      await Promise.all(missing.map(async (i) => {
-        await withConnection(() => fetchRange(url, i * PART_BYTES, partLen(size, i), write, onBytes));
-        await markDone(i);
-      }));
+      await Promise.all(
+        missing.map(async (i) => {
+          await withConnection(
+            () => fetchRange(url, i * PART_BYTES, partLen(size, i), write, onBytes, { signal }),
+            maxConnections,
+            signal
+          );
+          await markDone(i);
+        })
+      );
     } catch (e) {
       if (!(e instanceof NoRangeSupport)) throw e;
-      const resp = await withConnection(() => fetch(url));
-      if (!resp.ok) throw new Error(`Fetch failed: ${resp.status} for ${url}`);
-      await streamTo(resp, write, size, onBytes);
+      const resp = await withConnection(() => fetch(url, { signal }), maxConnections, signal);
+      if (!resp.ok) throw httpError(resp.status, url);
+      await streamTo(resp, write, size, onBytes, signal);
       for (let i = 0; i < n; i++) if (!done[i]) await markDone(i);
     }
+    return size;
   } catch (e) {
-    throw new DownloadError(e.message, { cause: e }); // a failed download is an error, not "no disk"
+    throw new DownloadError(e.message, { cause: e });
   } finally {
-    await marks.close();
-    await data.close();
+    await marks.close().catch(() => {});
+    await data.close().catch(() => {});
   }
 }
 
-async function streamTo(resp, write, size, onBytes) {
+async function streamTo(resp, write, size, onBytes, signal = null) {
   const reader = resp.body.getReader();
   let pos = 0;
   for (;;) {
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => {});
+      throw createAbortError();
+    }
     const { done, value } = await reader.read();
     if (done) break;
     write(value, pos);
@@ -343,27 +1032,169 @@ async function streamTo(resp, write, size, onBytes) {
   if (pos !== size) throw new Error(`got ${pos} of ${size} bytes`);
 }
 
-/** Bytes of model files on disk (for the storage overview). */
-export async function diskUsage() {
-  let total = 0;
+export async function downloadFileToStorage(
+  cacheName,
+  url,
+  {
+    preferDisk = true,
+    expectedSize = 0,
+    onBytes = () => {},
+    signal = null,
+    maxConnections = DEFAULT_MAX_CONNECTIONS,
+  } = {}
+) {
+  if (signal?.aborted) throw createAbortError();
+
+  if (preferDisk && diskSupported()) {
+    try {
+      const dir = await diskDir(true);
+      const name = diskName(url);
+      const st = await inspectDiskFileReadOnly(url);
+      if (st?.complete && (expectedSize <= 0 || st.size === expectedSize)) {
+        return { storage: 'opfs', size: st.size, alreadyComplete: true };
+      }
+      const size = await downloadToDisk(dir, name, url, expectedSize || st?.size || 0, onBytes, {
+        signal,
+        maxConnections,
+      });
+      return { storage: 'opfs', size, alreadyComplete: false };
+    } catch (e) {
+      if (e instanceof DownloadError) throw e.cause;
+      if (e?.name === 'AbortError' || e?.code === 'aborted' || e?.code === 'disk-full') throw e;
+      console.warn(`[model-files] OPFS unavailable for ${url}, falling back to Cache API:`, e.message);
+    }
+  }
+
+  if (typeof caches === 'undefined') {
+    throw Object.assign(new Error('OPFS dan Cache API tidak tersedia di browser ini.'), { code: 'storage-unavailable' });
+  }
+  const cache = await caches.open(cacheName);
+  const existing = await inspectFileDetailed(cache, url, { allowNetwork: false, expectedSize });
+  if (existing.complete) {
+    return { storage: 'cache-api', size: existing.verifiedBytes, alreadyComplete: true };
+  }
+
+  let size = expectedSize || existing.expectedBytes || 0;
+  if (!size) size = await headSize(url, { signal }).catch(() => 0);
+
+  if (size > PART_BYTES) {
+    await downloadPartsToCacheOnly(cache, url, size, onBytes, { signal, maxConnections });
+    return { storage: 'cache-api', size, alreadyComplete: false };
+  } else {
+    const ab = await downloadWhole(cache, url, onBytes, { signal, maxConnections });
+    return { storage: 'cache-api', size: ab.byteLength, alreadyComplete: false };
+  }
+}
+
+export async function openDiskFile(
+  url,
+  { size = 0, onBytes = () => {}, signal = null, maxConnections = DEFAULT_MAX_CONNECTIONS, localOnly = false } = {}
+) {
+  if (!opfsAvailable()) return null;
   try {
-    for await (const handle of (await diskDir()).values()) {
-      if (handle.kind !== 'file') continue;
-      try { total += (await handle.getFile()).size; } catch { /* can't be opened right now */ }
+    const st = await inspectDiskFileReadOnly(url);
+    if (st?.complete) {
+      const dir = await diskDir(false);
+      const name = diskName(url);
+      return new DiskFile(name, await (await dir.getFileHandle(name)).getFile());
+    }
+    if (localOnly || !diskSupported()) return null;
+
+    const dir = await diskDir(true);
+    const name = diskName(url);
+    await downloadToDisk(dir, name, url, size || st?.size || 0, onBytes, { signal, maxConnections });
+    return new DiskFile(name, await (await dir.getFileHandle(name)).getFile());
+  } catch (e) {
+    if (e instanceof DownloadError) throw e.cause;
+    console.warn(`[model-files] ${url}: no disk access (${e.message})`);
+    return null;
+  }
+}
+
+// ─── Storage Usage & Per-File Deletion (Phase 10) ───────────────────────────
+
+export async function diskVerifiedUsage() {
+  let total = 0;
+  if (!opfsAvailable()) return 0;
+  try {
+    const dir = await diskDir(false);
+    const entries = new Map();
+    for await (const handle of dir.values()) {
+      if (handle.kind === 'file') entries.set(handle.name, handle);
+    }
+    for (const [name, handle] of entries.entries()) {
+      if (name.endsWith('.parts')) continue;
+      const partsHandle = entries.get(`${name}.parts`);
+      if (!partsHandle) continue;
+      try {
+        const file = await handle.getFile();
+        const done = new Uint8Array(await (await partsHandle.getFile()).arrayBuffer());
+        const n = partCount(file.size);
+        if (done.length !== n) continue;
+        for (let i = 0; i < n; i++) {
+          if (done[i] === 1) total += partLen(file.size, i);
+        }
+      } catch { /* ignore */ }
     }
   } catch { /* nothing on disk */ }
   return total;
 }
 
-/** Whether any model file is on disk: names only, so a file that can't be opened still counts. */
+export async function diskUsage() {
+  return diskVerifiedUsage();
+}
+
 export async function diskHasFiles() {
+  if (!opfsAvailable()) return false;
   try {
     for await (const handle of (await diskDir()).values()) if (handle.kind === 'file') return true;
   } catch { /* nothing on disk */ }
   return false;
 }
 
-/** Removes every model file on disk. */
+export async function deleteDiskUrls(urls) {
+  if (!opfsAvailable() || !urls?.length) return 0;
+  let removed = 0;
+  try {
+    const dir = await diskDir(false);
+    for (const url of urls) {
+      const name = diskName(url);
+      let hit = false;
+      try {
+        await dir.removeEntry(name);
+        hit = true;
+      } catch { /* not present */ }
+      try {
+        await dir.removeEntry(`${name}.parts`);
+        hit = true;
+      } catch { /* not present */ }
+      if (hit) removed++;
+    }
+  } catch { /* dir absent */ }
+  return removed;
+}
+
+export async function deleteCacheUrls(cacheName, urls) {
+  if (typeof caches === 'undefined' || !urls?.length) return 0;
+  let removed = 0;
+  try {
+    const cache = await caches.open(cacheName);
+    const keys = await cache.keys();
+    for (const url of urls) {
+      const partPrefix = `${url}${url.includes('?') ? '&' : '?'}vl-`;
+      for (const req of keys) {
+        if (req.url === url || req.url.startsWith(partPrefix)) {
+          if (await cache.delete(req)) removed++;
+        }
+      }
+    }
+  } catch { /* ignore */ }
+  return removed;
+}
+
 export async function clearDisk() {
-  try { await (await navigator.storage.getDirectory()).removeEntry(DISK_DIR, { recursive: true }); } catch { /* nothing there */ }
+  if (!opfsAvailable()) return;
+  try {
+    await (await navigator.storage.getDirectory()).removeEntry(DISK_DIR, { recursive: true });
+  } catch { /* nothing there */ }
 }
