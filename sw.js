@@ -7,7 +7,7 @@
  *   without ever intercepting Hugging Face weights.
  */
 
-const SHELL_CACHE = 'ai-voice-studio-shell-v8';
+const SHELL_CACHE = 'ai-voice-studio-shell-v9';
 const RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
 
 const SHELL_ASSETS = [
@@ -25,6 +25,8 @@ const SHELL_ASSETS = [
   './js/engine-manager.js',
   './js/audio-utils.js',
   './js/storage-db.js',
+  './js/job-store.js',
+  './js/stream-player.js',
   './js/trim-editor.js',
   './js/arbo/g2p.js',
   './js/arbo/en_dict.js',
@@ -35,6 +37,7 @@ const SHELL_ASSETS = [
   './workers/tts-worker.js',
   './workers/encoder-worker.js',
   './workers/asr-worker.js',
+  './workers/export-worker.js',
   './workers/gpu-postprocess.js',
   './workers/unmask-schedule.js',
   './workers/voice-pitch.js',

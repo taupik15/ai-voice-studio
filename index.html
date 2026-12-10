@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Voice Studio" />
-  <meta name="description" content="AI Voice Studio v2.4 lokal di browser: Model Manager V2, TTS multilingual, Neural Zero-Shot Voice Cloning, Voice Studio, dan Audio Production Studio tanpa server." />
+  <meta name="description" content="AI Voice Studio v3.0 lokal di browser: Model Manager V2, TTS multilingual, Neural Zero-Shot Voice Cloning, Voice Studio, dan Audio Production Studio tanpa server." />
   <title>AI Voice Studio — Local Browser AI</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
@@ -22,7 +22,7 @@
         <img class="brand-icon" src="./icons/icon.svg" alt="AI Voice Studio" />
         <div>
           <div class="brand-title">AI Voice Studio</div>
-          <div class="brand-sub">v2.4 • Model Manager V2</div>
+          <div class="brand-sub">v3.0 • High-Speed Studio</div>
         </div>
       </div>
 
@@ -57,7 +57,7 @@
           <img class="brand-icon" src="./icons/icon.svg" alt="AI Voice Studio" />
           <div>
             <div class="brand-title">AI Voice Studio</div>
-            <div class="brand-sub" id="mobile-engine-badge">Local Browser AI v2.4</div>
+            <div class="brand-sub" id="mobile-engine-badge">Local Browser AI v3.0</div>
           </div>
         </div>
         <div class="btn-row" style="gap:6px;">
@@ -144,6 +144,7 @@
               <div class="field">
                 <label class="field-label" for="tts-quality">Kualitas Diffusion (Steps)</label>
                 <select id="tts-quality" class="select">
+                  <option value="12">Turbo — Teks Ribuan Kata (12 steps)</option>
                   <option value="16">Cepat (16 steps)</option>
                   <option value="20" selected>Seimbang — Direkomendasikan (20 steps)</option>
                   <option value="32">Maksimal (32 steps)</option>
@@ -208,6 +209,9 @@
               <button id="btn-cancel-gen" class="btn btn-danger hidden">Batalkan</button>
             </div>
 
+            <!-- Resumable Interrupted Long-Form Render Banner (V3) -->
+            <div id="resume-job-banner" class="notice amber hidden" style="margin-top: 12px; margin-bottom: 0;"></div>
+
             <div id="tts-error-box" class="notice red hidden" style="margin-top: 12px; margin-bottom: 0;"></div>
 
             <div id="tts-progress" class="progress-wrap hidden">
@@ -217,6 +221,10 @@
               </div>
               <div class="progress-track">
                 <div class="progress-fill" id="tts-progress-bar"></div>
+              </div>
+              <div id="stream-play-row" class="btn-row hidden" style="margin-top: 9px; justify-content: space-between;">
+                <span id="stream-play-info" style="font-size: 12px; color: var(--text-muted);">Bagian 1 siap diputar sambil render berjalan</span>
+                <button type="button" id="btn-stream-toggle" class="btn btn-secondary btn-xs">▶ Putar Sambil Render</button>
               </div>
             </div>
           </div>
@@ -252,6 +260,16 @@
               <div class="btn-row">
                 <button id="btn-dl-wav" class="btn btn-secondary btn-sm">Download WAV</button>
                 <button id="btn-dl-mp3" class="btn btn-primary btn-sm">Download MP3</button>
+                <button id="btn-dl-zip" class="btn btn-secondary btn-sm hidden">Export ZIP (Per Bagian)</button>
+              </div>
+            </div>
+            <div id="export-progress" class="progress-wrap hidden" style="margin-top: 10px;">
+              <div class="progress-head">
+                <span id="export-progress-detail">Mengekspor audio di latar belakang...</span>
+                <span id="export-progress-pct">0%</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="export-progress-bar"></div>
               </div>
             </div>
           </div>
@@ -552,6 +570,13 @@
               </div>
               <input type="checkbox" id="pref-auto-unload" />
             </label>
+            <label class="toggle-row">
+              <div>
+                <div style="font-weight: 600; font-size: 13.5px;">Notifikasi &amp; bunyi saat render selesai</div>
+                <div style="font-size: 12px; color: var(--text-muted);">Memberi bunyi lembut, getar (Android), dan notifikasi browser saat naskah panjang selesai diproduksi.</div>
+              </div>
+              <input type="checkbox" id="pref-notify-complete" />
+            </label>
             <button id="btn-unload-ram" class="btn btn-secondary btn-sm">Unload Semua Model dari RAM/GPU Sekarang</button>
           </div>
 
@@ -569,7 +594,7 @@
               <h2 class="card-title">Lisensi &amp; Privasi</h2>
             </div>
             <p style="font-size: 13px; color: var(--text-muted); margin: 0;">
-              AI Voice Studio v2.4 berjalan 100% statis di GitHub Pages tanpa backend. Kode engine WebGPU berlisensi <strong>Apache 2.0</strong> (VocoLoco). Bobot <strong>OmniVoice</strong> berlisensi <strong>CC BY-NC</strong> (non-komersial), <strong>Higgs Audio v2 Tokenizer</strong> mengikuti <strong>Boson Higgs Audio 2 Community License</strong>, dan <strong>Whisper</strong> berlisensi <strong>MIT</strong>. Lihat <code>LICENSES.md</code>.
+              AI Voice Studio v3.0 berjalan 100% statis di GitHub Pages tanpa backend. Kode engine WebGPU berlisensi <strong>Apache 2.0</strong> (VocoLoco). Bobot <strong>OmniVoice</strong> berlisensi <strong>CC BY-NC</strong> (non-komersial), <strong>Higgs Audio v2 Tokenizer</strong> mengikuti <strong>Boson Higgs Audio 2 Community License</strong>, dan <strong>Whisper</strong> berlisensi <strong>MIT</strong>. Lihat <code>LICENSES.md</code>.
             </p>
           </div>
         </section>
