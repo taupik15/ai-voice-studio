@@ -32,6 +32,7 @@ let audioEncoder = null; // the engine's voice encoder (replaces ORT's encoderSe
 // encoder has a worker of its own (encoder-worker.js).
 let lowMemory = false;
 let initLocalOnly = false;
+let initSkipDecoder = false;
 
 // onnxruntime-web/webgpu: the native WebGPU EP (the default/`all` bundles use
 // the deprecated JSEP backend); its WASM EP serves the CPU fallback too.
@@ -378,6 +379,8 @@ async function referenceInfo(refAudioTokens, C, known = null) {
   const key = refInfoKey(tokens, C);
   if (!refInfos.has(key) && known?.key === key) refInfos.set(key, { pitch: known.pitch });
   if (!refInfos.has(key)) {
+    // In isolated mobile diffusion-only mode (skipDecoder=true), pitch is measured externally by decoder-worker.js
+    if (!audioDecoder && !decoderSession) return known || null;
     const pcm = await decodeTokens(BigInt64Array.from(tokens, BigInt), C, T, { quiet: true });
     if (refInfos.size >= 8) refInfos.clear();
     refInfos.set(key, { pitch: voicePitch(pcm, config.sampling_rate) });
@@ -401,11 +404,26 @@ async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layer
   const scores = new Float32Array(nPos);
   const bigMaskId = BigInt(maskId);
 
+  // V3.1 Dynamic Metal Pacing: keeps 12/16/20 steps fast (6 segments, no stall) while giving
+  // Maksimal (32 steps) on mobile safe 10-segment sync + micro-yield so Apple Metal watchdog never resets!
+  if (engine) {
+    if (lowMemory && numStep >= 28) {
+      engine.segments = 10;
+      engine.segWait = true;
+    } else {
+      engine.segments = 6;
+      engine.segWait = false;
+    }
+  }
+
   const sched = unmaskSchedule(nPos, numStep, tShift);
 
   for (let step = 0; step < numStep; step++) {
     // Let a pending 'cancel' message land, then honor it between steps
     await yieldMacrotask();
+    if (lowMemory && numStep >= 28 && step > 0 && step % 4 === 0) {
+      await new Promise((r) => setTimeout(r, 8));
+    }
     if (isCancelRequested()) throw new CancelledError('cancelled');
     const k = sched[step];
     if (k <= 0) continue;
@@ -575,8 +593,8 @@ async function engineAdapter() {
   } catch { return null; }
 }
 
-async function loadEngine(adapter, man, source, decMan, decSource) {
-  postMessage({ type: 'progress', stage: 'loading', phase: 'session-main', detail: 'Loading the model...' });
+async function loadEngine(adapter, man, source, decMan = null, decSource = null) {
+  postMessage({ type: 'progress', stage: 'loading', phase: 'session-main', detail: 'Memuat OmniVoice ke WebGPU...' });
   const lim = adapter.limits;
   engineDevice = await adapter.requestDevice({
     requiredFeatures: ['shader-f16', 'timestamp-query'].filter((f) => adapter.features.has(f)),
@@ -600,12 +618,15 @@ async function loadEngine(adapter, man, source, decMan, decSource) {
     skipTune: lowMemory,
     onProgress: (f) => postMessage({ type: 'progress', stage: 'loading', phase: 'session-main', detail: `Memuat model ${Math.round(f * 100)}%` }),
   });
-  postMessage({ type: 'progress', stage: 'loading', phase: 'session-decoder', detail: 'Menyiapkan decoder audio...' });
-  // On lowMemory mobile: resident=false saves 85 MB GPU VRAM during diffusion, window=48 cuts decoder buffers in half!
-  audioDecoder = await AudioDecoder.load(engineDevice, decMan, decSource, {
-    resident: !lowMemory,
-    window: lowMemory ? 48 : 128,
-  });
+  if (decMan && decSource && !initSkipDecoder) {
+    postMessage({ type: 'progress', stage: 'loading', phase: 'session-decoder', detail: 'Menyiapkan decoder audio...' });
+    audioDecoder = await AudioDecoder.load(engineDevice, decMan, decSource, {
+      resident: !lowMemory,
+      window: lowMemory ? 48 : 128,
+    });
+  } else {
+    audioDecoder = null;
+  }
 }
 
 function releaseEngine() {
@@ -645,9 +666,10 @@ async function probeMemory(bytes) {
 // so there is no fallback. probeBytes: the memory check before the download (probeMemory).
 // confirmDownload: ask before downloading. Where no model was ever stored, before anything at
 // all goes over the network (storedBefore); otherwise in downloadFiles, when a file is missing
-async function init({ modelBaseUrl, forceCPU = false, confirmDownload = false, lowMemory: lm = false, probeBytes = 0, localOnly = false }) {
+async function init({ modelBaseUrl, forceCPU = false, confirmDownload = false, lowMemory: lm = false, probeBytes = 0, localOnly = false, skipDecoder = false }) {
   lowMemory = lm;
   initLocalOnly = !!localOnly;
+  initSkipDecoder = !!skipDecoder;
   try {
     // forceCPU: ?cpu on the page URL runs the WebAssembly fallback
     const adapter = forceCPU ? null : await engineAdapter();
@@ -682,17 +704,24 @@ async function init({ modelBaseUrl, forceCPU = false, confirmDownload = false, l
 
     const url = (f) => `${modelBaseUrl}/${f}`;
     const manifest = async (f) => fetchAndCacheManifestJson(`${url(f)}.json`, { localOnly: initLocalOnly });
-    const manifests = adapter && await Promise.all([manifest(ENGINE_FILES.main), manifest(ENGINE_FILES.decoder)])
+    const manifestTasks = initSkipDecoder
+      ? [manifest(ENGINE_FILES.main)]
+      : [manifest(ENGINE_FILES.main), manifest(ENGINE_FILES.decoder)];
+    const manifests = adapter && await Promise.all(manifestTasks)
       .catch((e) => {
         if (lowMemory) throw e;
         console.warn('[init] No engine files, using ONNX Runtime:', e.message);
         return null;
       });
     if (manifests) {
-      // The voice encoder is not part of this: it's only needed to clone a new
-      // voice and is loaded on first use (ensureEncoder)
-      const [man, decMan] = manifests;
-      const [source, decSource] = await downloadFiles([`${url(ENGINE_FILES.main)}.bin`, `${url(ENGINE_FILES.decoder)}.bin`], confirmDownload, engineSource);
+      const man = manifests[0];
+      const decMan = manifests[1] || null;
+      const binUrls = initSkipDecoder
+        ? [`${url(ENGINE_FILES.main)}.bin`]
+        : [`${url(ENGINE_FILES.main)}.bin`, `${url(ENGINE_FILES.decoder)}.bin`];
+      const sources = await downloadFiles(binUrls, confirmDownload, engineSource);
+      const source = sources[0];
+      const decSource = sources[1] || null;
       try {
         await loadEngine(adapter, man, source, decMan, decSource);
       } catch (e) {
