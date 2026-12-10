@@ -406,6 +406,9 @@ async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layer
   for (let step = 0; step < numStep; step++) {
     // Let a pending 'cancel' message land, then honor it between steps
     await yieldMacrotask();
+    if (lowMemory && step > 0 && step % 4 === 0) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
     if (isCancelRequested()) throw new CancelledError('cancelled');
     const k = sched[step];
     if (k <= 0) continue;
@@ -473,7 +476,7 @@ async function decodeTokens(tokens, C, T, { quiet = false } = {}) {
 }
 
 function postProcessAudio(pcm, sr, normalize = true, edges = {}) {
-  const out = trimAndFade(pcm, sr, edges).pcm;
+  const out = trimAndFade(pcm, sr, { smartTrim: true, minRunMs: 60, ...edges }).pcm;
   let peak = peakAbs(out);
   if (normalize && peak > 1e-6) {
     const s = 0.5 / peak;
@@ -584,11 +587,19 @@ async function loadEngine(adapter, man, source, decMan, decSource) {
   });
   engine = await OmniVoiceEngine.load(engineDevice, man, source, {
     act: 'f16',
-    segments: 8, // command buffers per step: fewer, longer ones made the page stutter on the Mac
-    onProgress: (f) => postMessage({ type: 'progress', stage: 'loading', phase: 'session-main', detail: `Loading the model ${Math.round(f * 100)}%` }),
+    // On iPhone/mobile: 12 smaller command buffers + segWait prevents Metal GPU watchdog & heap pile-up on 20/32 steps;
+    // skipTune avoids ~180 MB shader/buffer tuning spike that triggers iOS Jetsam tab reload.
+    segments: lowMemory ? 12 : 8,
+    segWait: lowMemory,
+    skipTune: lowMemory,
+    onProgress: (f) => postMessage({ type: 'progress', stage: 'loading', phase: 'session-main', detail: `Memuat model ${Math.round(f * 100)}%` }),
   });
-  postMessage({ type: 'progress', stage: 'loading', phase: 'session-decoder', detail: 'Loading the decoder...' });
-  audioDecoder = await AudioDecoder.load(engineDevice, decMan, decSource);
+  postMessage({ type: 'progress', stage: 'loading', phase: 'session-decoder', detail: 'Menyiapkan decoder audio...' });
+  // On lowMemory mobile: resident=false saves 85 MB GPU VRAM during diffusion, window=48 cuts decoder buffers in half!
+  audioDecoder = await AudioDecoder.load(engineDevice, decMan, decSource, {
+    resident: !lowMemory,
+    window: lowMemory ? 48 : 128,
+  });
 }
 
 function releaseEngine() {
@@ -974,7 +985,8 @@ async function synthesize(params) {
     // slowdown at the end of a sentence doesn't, and short outputs ran out of
     // time mid-word. Unused time ends as trailing silence, which gets trimmed.
     const headroom = estimate < SHORT_TEXT_TOKENS ? HEADROOM_TOKENS : 0;
-    let numTargetTokens = Math.min(estimate + headroom, 700);
+    const maxTokens = lowMemory ? 260 : 700;
+    let numTargetTokens = Math.min(estimate + headroom, maxTokens);
 
     postMessage({ type: 'progress', stage: 'preparing', detail: `Target: ${numTargetTokens} tokens` });
 
@@ -990,6 +1002,9 @@ async function synthesize(params) {
     } finally {
       enginePlan?.destroy(); // see enginePasses
       enginePlan = null;
+      if (lowMemory && engineDevice) {
+        await engineDevice.queue.onSubmittedWorkDone().catch(() => {});
+      }
     }
 
     if (isCancelRequested()) throw new CancelledError('cancelled');
