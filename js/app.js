@@ -52,6 +52,7 @@ import {
 } from './storage-db.js';
 import { TrimEditor } from './trim-editor.js';
 import { analyzeReferenceAudio } from './arbo/dsp.js';
+import { prepareReference } from '../vendor/audio-postprocess.js';
 
 // ─── App State ──────────────────────────────────────────────────────────────
 
@@ -76,7 +77,7 @@ async function acquireDownloadWakeLock() {
 
 async function releaseDownloadWakeLockIfIdle() {
   const q = getDownloadQueueState();
-  if (q.active.length === 0 && q.queued.length === 0 && screenWakeLock) {
+  if (!isGenerating && !isCloningBusy && q.active.length === 0 && q.queued.length === 0 && screenWakeLock) {
     try { await screenWakeLock.release(); } catch { /* ignore */ }
     screenWakeLock = null;
   }
@@ -784,6 +785,7 @@ async function handleGenerate(overrides = {}) {
   }
 
   isGenerating = true;
+  acquireDownloadWakeLock();
   $('btn-generate').disabled = true;
   $('btn-add-queue').disabled = true;
   $('btn-cancel-gen').classList.remove('hidden');
@@ -809,6 +811,7 @@ async function handleGenerate(overrides = {}) {
     $('btn-add-queue').disabled = false;
     $('btn-cancel-gen').classList.add('hidden');
     setProgress(false);
+    releaseDownloadWakeLockIfIdle();
   }
 }
 
@@ -849,6 +852,7 @@ async function runProductionQueue() {
   showErrorBox('tts-error-box', null);
 
   isGenerating = true;
+  acquireDownloadWakeLock();
   $('btn-generate').disabled = true;
   $('btn-run-queue').disabled = true;
   $('btn-cancel-gen').classList.remove('hidden');
@@ -884,6 +888,7 @@ async function runProductionQueue() {
     $('btn-run-queue').disabled = false;
     $('btn-cancel-gen').classList.add('hidden');
     setProgress(false);
+    releaseDownloadWakeLockIfIdle();
   }
 }
 
@@ -1301,7 +1306,9 @@ async function handleCreateCloneProfile() {
   setCloneProgress(true, 'Menyiapkan potongan audio 24 kHz & memuat Encoder lokal...', 10);
 
   try {
-    const pcm24k = await trimEditor.getTrimmedPcm(24000);
+    const rawPcm24k = await trimEditor.getTrimmedPcm(24000);
+    // Trim leading/trailing silence and normalize quiet mic recordings like upstream OmniVoice
+    const pcm24k = prepareReference(rawPcm24k, 24000, { hop: 960 });
     const enc = await engineManager.encodeVoiceReference(
       pcm24k,
       (p) => setCloneProgress(true, p.detail, p.percent),
@@ -2031,11 +2038,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v2.2';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v2.3';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v2.2';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v2.3';
     }
 
     await refreshAllModelUI();

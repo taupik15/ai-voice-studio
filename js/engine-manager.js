@@ -371,7 +371,14 @@ export class EngineManager {
     this.activeSynthesisAbort = false;
     await this.ensureOmniVoiceReady({ localOnly: true, onStatus: onProgress });
 
-    const chunks = chunkText(text, refTokens && refText ? { refText, refTokens: Math.floor(refTokens.length / 8) } : {});
+    // On mobile/iPhone (lowMemory), use compact chunk budgets so Plan attention buffers stay ~50-65 MB
+    // instead of ~196 MB, keeping both Seimbang (20 steps) & Maksimal (32 steps) safely under iOS Jetsam limit!
+    const mobileBudget = numStep >= 28 ? 145 : 180;
+    const chunkOpts = {
+      ...(refTokens && refText ? { refText, refTokens: Math.floor(refTokens.length / 8) } : {}),
+      ...(this.capabilities.lowMemory ? { budget: mobileBudget, minTail: 60, mergeStretch: 1.15 } : {}),
+    };
+    const chunks = chunkText(text, chunkOpts);
     const items = chunks.length > 0 ? chunks : [{ text: text.trim(), pauseAfter: 0 }];
     const audioPieces = [];
     const t0 = performance.now();
@@ -441,7 +448,9 @@ export class EngineManager {
           refTokens: refCopy,
           refText: refCopy ? chainedText : null,
           refRateTokens: chainedRateTokens,
-          denoise: !refCopy,
+          // Upstream OmniVoice applies <|denoise|> when a cloned reference is supplied so mic hiss isn't copied;
+          // disable only when chaining already-clean generated chunk-0 tokens.
+          denoise: !!refTokens || !refCopy,
           numStep,
           guidanceScale: 2.0,
           tShift: 0.1,
@@ -462,6 +471,11 @@ export class EngineManager {
         pcm: res.pcm,
         pauseAfterMs: chunk.pauseAfter ? Math.round(chunk.pauseAfter * 1000) : pauseMs,
       });
+
+      // Give iOS WebKit/Metal a brief cooldown between chunks on long texts to reclaim transient GPU allocations
+      if (this.capabilities.lowMemory && i < items.length - 1) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
     }
 
     const finalPcm = concatPcmWithGaps(audioPieces, 24000, pauseMs);
