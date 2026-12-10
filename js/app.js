@@ -34,7 +34,6 @@ import {
 } from './engine-manager.js';
 import {
   encodeWav,
-  encodeMp3,
   computeWaveformPeaks,
   drawWaveform,
 } from './audio-utils.js';
@@ -43,6 +42,7 @@ import {
   saveVoiceProfile,
   deleteVoiceProfile,
   listAudioHistory,
+  getAudioHistoryPayload,
   saveAudioHistoryItem,
   renameAudioHistoryItem,
   deleteAudioHistoryItem,
@@ -50,6 +50,17 @@ import {
   loadPrefs,
   savePrefs,
 } from './storage-db.js';
+import {
+  getLatestIncompleteJob,
+  deleteJobData,
+  pruneStaleJobStores,
+} from './job-store.js';
+import {
+  StreamAudioPlayer,
+  setupMediaSession,
+  notifyRenderComplete,
+  restoreDocumentTitle,
+} from './stream-player.js';
 import { TrimEditor } from './trim-editor.js';
 import { analyzeReferenceAudio } from './arbo/dsp.js';
 import { prepareReference } from '../vendor/audio-postprocess.js';
@@ -88,6 +99,9 @@ let savedVoices = [];
 let audioHistory = [];
 let productionQueue = [];
 let currentAudio = null;
+let pendingResumableJob = null;
+let streamPlayer = null;
+let isExporting = false;
 let voiceFilter = 'all';
 
 let cloneMode = 'neural';
@@ -675,7 +689,14 @@ function buildCurrentJobSpec(overrides = {}) {
   let savedProfileId = null;
   const denoiseRef = !!$('tts-denoise-ref')?.checked;
 
-  if (overrides.savedProfile) {
+  if (overrides.resumeJob) {
+    speakerId = overrides.speakerId ?? 'arbo';
+    customDsp = overrides.customDsp ?? null;
+    instruct = overrides.instruct ?? 'female, moderate pitch';
+    refTokens = overrides.refTokens ?? null;
+    refText = overrides.refText ?? null;
+    refInfo = overrides.refInfo ?? null;
+  } else if (overrides.savedProfile) {
     const p = overrides.savedProfile;
     voiceLabel = p.name;
     speakerId = p.baseSpeaker || 'arbo';
@@ -701,7 +722,7 @@ function buildCurrentJobSpec(overrides = {}) {
   }
 
   return {
-    id: `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: overrides.resumeJob?.id || `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     text,
     engine,
     lang,
@@ -715,7 +736,8 @@ function buildCurrentJobSpec(overrides = {}) {
     refText,
     refInfo,
     savedProfileId,
-    denoiseRef,
+    denoiseRef: overrides.denoiseRef ?? denoiseRef,
+    resumeJob: overrides.resumeJob || null,
     title: overrides.title || `${voiceLabel} • ${engine === 'arbo' ? 'ArboTTS' : 'OmniVoice'}`,
     status: 'pending',
   };
@@ -746,19 +768,33 @@ async function executeJob(job, { autoPlay = true } = {}) {
     if (!ok) throw new Error(`Unduhan ${spec.shortName} belum selesai.`);
   }
 
+  streamPlayer?.reset(24000);
+  $('stream-play-row')?.classList.add('hidden');
+
+  const handleChunkReady = ({ totalChunks, pcm16, pauseAfterMs }) => {
+    if (totalChunks > 1 && streamPlayer) {
+      streamPlayer.pushChunk(pcm16, pauseAfterMs);
+      $('stream-play-row')?.classList.remove('hidden');
+    }
+  };
+
   let result;
   if (job.engine === 'arbo') {
     result = await engineManager.synthesizeArbo({
+      title: job.title,
       text: job.text,
       lang: job.lang,
       speakerId: job.speakerId,
       customDsp: job.customDsp,
       speed: job.speed,
       pauseMs: job.pauseMs,
+      resumeJob: job.resumeJob || null,
+      onChunkReady: handleChunkReady,
       onProgress: (p) => setProgress(true, p.detail, p.percent),
     });
   } else {
     result = await engineManager.synthesizeOmniVoice({
+      title: job.title,
       text: job.text,
       lang: job.lang,
       instruct: job.instruct,
@@ -769,6 +805,8 @@ async function executeJob(job, { autoPlay = true } = {}) {
       speed: job.speed,
       pauseMs: job.pauseMs,
       numStep: job.numStep,
+      resumeJob: job.resumeJob || null,
+      onChunkReady: handleChunkReady,
       onRefInfo: async (measured) => {
         if (!job.savedProfileId || !measured) return;
         const existing = savedVoices.find((v) => v.id === job.savedProfileId);
@@ -781,21 +819,32 @@ async function executeJob(job, { autoPlay = true } = {}) {
     });
   }
 
-  const peaks = computeWaveformPeaks(result.pcm, 72);
-  const duration = result.pcm.length / result.sampleRate;
+  streamPlayer?.markStreamComplete();
+  streamPlayer?.stop();
+  $('stream-play-row')?.classList.add('hidden');
 
   const savedItem = await saveAudioHistoryItem({
     title: job.title,
     text: job.text,
     engine: result.engine,
-    duration,
+    duration: result.duration,
     sampleRate: result.sampleRate,
-    pcm: result.pcm,
-    peaks,
+    wavBlob: result.wavBlob,
+    peaks: result.peaks,
+    chunkCount: result.chunksMeta?.length || 1,
   });
 
   await refreshHistoryFromDb();
-  loadAudioIntoPlayer({ ...savedItem, latencyMs: result.latencyMs, autoPlay });
+  loadAudioIntoPlayer({
+    ...savedItem,
+    jobId: result.jobId,
+    chunksMeta: result.chunksMeta,
+    wavBlob: result.wavBlob,
+    latencyMs: result.latencyMs,
+    autoPlay,
+  });
+  await refreshResumableJobBanner();
+  pruneStaleJobStores(result.jobId).catch(() => {});
   await refreshAllModelUI();
   return savedItem;
 }
@@ -818,19 +867,24 @@ async function handleGenerate(overrides = {}) {
   setProgress(true, 'Memeriksa kesiapan model...', 5);
 
   try {
-    await executeJob(job, { autoPlay: true });
+    const saved = await executeJob(job, { autoPlay: true });
     showToast('Audio selesai dibuat & tersimpan di riwayat!');
+    notifyRenderComplete({ ok: true, enabled: !!prefs.notifyComplete, label: `${saved.title} (${Number(saved.duration || 0).toFixed(1)} dtk) selesai.` });
     if (prefs.autoUnloadRam) {
       engineManager.unload('all');
       await refreshAllModelUI();
     }
   } catch (err) {
     console.error('[TTS]', err);
+    streamPlayer?.stop();
+    $('stream-play-row')?.classList.add('hidden');
     const info = classifyModelError(err);
     if (info.code !== 'aborted') {
       showErrorBox('tts-error-box', `${info.title}: ${info.message}`, info.recovery);
     }
+    notifyRenderComplete({ ok: false, enabled: !!prefs.notifyComplete, label: info.title });
     showToast(info.title);
+    await refreshResumableJobBanner();
   } finally {
     isGenerating = false;
     $('btn-generate').disabled = false;
@@ -920,14 +974,46 @@ async function runProductionQueue() {
 
 // ─── Studio Waveform Player & Persistent History ────────────────────────────
 
-function loadAudioIntoPlayer({ pcm, sampleRate = 24000, peaks, title, duration, latencyMs, engine, autoPlay = true }) {
-  if (currentAudio?.wavUrl) URL.revokeObjectURL(currentAudio.wavUrl);
-  const wavBlob = encodeWav(pcm, sampleRate);
-  const wavUrl = URL.createObjectURL(wavBlob);
-  const finalPeaks = peaks || computeWaveformPeaks(pcm, 72);
-  const dur = duration || pcm.length / sampleRate;
+function setExportProgress(visible, detail = '', percent = 0) {
+  const wrap = $('export-progress');
+  if (!wrap) return;
+  wrap.classList.toggle('hidden', !visible);
+  if (!visible) return;
+  $('export-progress-detail').textContent = detail;
+  $('export-progress-pct').textContent = `${percent}%`;
+  $('export-progress-bar').style.width = `${Math.max(4, percent)}%`;
+}
 
-  currentAudio = { pcm, sampleRate, wavBlob, wavUrl, peaks: finalPeaks, title, duration: dur, engine };
+function loadAudioIntoPlayer({
+  pcm = null,
+  pcm16 = null,
+  wavBlob = null,
+  jobId = null,
+  chunksMeta = null,
+  sampleRate = 24000,
+  peaks = null,
+  title = 'Hasil Audio',
+  duration = 0,
+  latencyMs = 0,
+  engine = 'arbo',
+  autoPlay = true,
+}) {
+  if (currentAudio?.wavUrl) URL.revokeObjectURL(currentAudio.wavUrl);
+  let finalWav = wavBlob;
+  if (!finalWav && pcm) {
+    finalWav = encodeWav(pcm, sampleRate);
+  } else if (!finalWav && pcm16) {
+    const f32 = new Float32Array(pcm16.length);
+    for (let i = 0; i < pcm16.length; i++) f32[i] = pcm16[i] / 32768;
+    finalWav = encodeWav(f32, sampleRate);
+  }
+  if (!finalWav) return;
+
+  const wavUrl = URL.createObjectURL(finalWav);
+  const finalPeaks = peaks || (pcm ? computeWaveformPeaks(pcm, 72) : new Float32Array(72).fill(0.35));
+  const dur = duration || Math.max(0.1, (finalWav.size - 44) / (sampleRate * 2));
+
+  currentAudio = { jobId, chunksMeta, pcm16, sampleRate, wavBlob: finalWav, wavUrl, peaks: finalPeaks, title, duration: dur, engine };
 
   const audioEl = $('audio-el');
   audioEl.src = wavUrl;
@@ -935,11 +1021,68 @@ function loadAudioIntoPlayer({ pcm, sampleRate = 24000, peaks, title, duration, 
 
   $('player-card').classList.remove('hidden');
   $('player-title').textContent = title;
-  $('player-metrics').textContent = `${dur.toFixed(1)}s${latencyMs ? ` • ${latencyMs} ms` : ''}`;
+  const speedHint = latencyMs > 0 && dur > 0 ? ` • ${(dur / (latencyMs / 1000)).toFixed(1)}x RT` : '';
+  $('player-metrics').textContent = `${fmtTime(dur)}${latencyMs ? ` • ${(latencyMs / 1000).toFixed(1)} dtk` : ''}${speedHint}`;
   $('player-time').textContent = `0:00 / ${fmtTime(dur)}`;
+
+  const zipBtn = $('btn-dl-zip');
+  if (zipBtn) {
+    const showZip = !!(jobId && chunksMeta && chunksMeta.length >= 4);
+    zipBtn.classList.toggle('hidden', !showZip);
+  }
 
   drawWaveform($('waveform-canvas'), finalPeaks, 0);
   if (autoPlay) audioEl.play().catch(() => {});
+}
+
+async function refreshResumableJobBanner() {
+  const banner = $('resume-job-banner');
+  if (!banner) return;
+  pendingResumableJob = await getLatestIncompleteJob();
+  if (!pendingResumableJob) {
+    banner.classList.add('hidden');
+    banner.innerHTML = '';
+    return;
+  }
+  const done = pendingResumableJob.completedChunks?.length || 0;
+  const total = pendingResumableJob.totalChunks || 0;
+  const engLabel = pendingResumableJob.engine === 'omnivoice' ? 'OmniVoice Pro' : 'ArboTTS Fast';
+  banner.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+      <div>
+        <strong>Render naskah panjang tersimpan (${done}/${total} bagian selesai • ${escapeHtml(engLabel)})</strong>
+        <div style="font-size:12px;margin-top:2px;opacity:0.9;">"${escapeHtml((pendingResumableJob.text || '').slice(0, 70))}…"</div>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-primary btn-xs" id="btn-resume-saved-job">Lanjutkan Render</button>
+        <button type="button" class="btn btn-danger btn-xs" id="btn-discard-saved-job">Buang</button>
+      </div>
+    </div>
+  `;
+  banner.classList.remove('hidden');
+}
+
+async function handleResumeSavedJob() {
+  if (!pendingResumableJob || isGenerating) return;
+  const rj = pendingResumableJob;
+  selectEngine(rj.engine);
+  await handleGenerate({
+    engine: rj.engine,
+    title: rj.title,
+    text: rj.text,
+    lang: rj.lang || 'id',
+    speed: rj.speed || 1.0,
+    pauseMs: rj.pauseMs ?? 300,
+    numStep: rj.numStep || 20,
+    speakerId: rj.speakerId || 'arbo',
+    customDsp: rj.customDsp || null,
+    instruct: rj.instruct || 'female, moderate pitch',
+    refTokens: rj.refTokens || null,
+    refText: rj.refText || null,
+    refInfo: rj.knownRefInfo || null,
+    denoiseRef: !!rj.denoiseRef,
+    resumeJob: rj,
+  });
 }
 
 async function refreshHistoryFromDb() {
@@ -1656,7 +1799,37 @@ async function init() {
   });
 
   $('pref-auto-unload').checked = !!prefs.autoUnloadRam;
+  if ($('pref-notify-complete')) $('pref-notify-complete').checked = !!prefs.notifyComplete;
   $('tts-quality').value = String(prefs.omniQuality || 20);
+
+  streamPlayer = new StreamAudioPlayer({
+    sampleRate: 24000,
+    onStateChange: (st) => {
+      const btn = $('btn-stream-toggle');
+      const info = $('stream-play-info');
+      if (btn) btn.textContent = st.playing ? '⏸ Jeda Preview Live' : '▶ Putar Sambil Render';
+      if (info && st.bufferedChunks > 0) {
+        info.textContent = `${st.bufferedChunks} bagian siap (${st.bufferedSec.toFixed(1)} dtk ter-buffer)`;
+      }
+    },
+  });
+  $('btn-stream-toggle')?.addEventListener('click', () => {
+    if (streamPlayer.playing) streamPlayer.pause();
+    else streamPlayer.play();
+  });
+  setupMediaSession($('audio-el'), () => currentAudio?.title || 'AI Voice Studio');
+
+  $('resume-job-banner')?.addEventListener('click', async (e) => {
+    if (e.target.id === 'btn-resume-saved-job') {
+      handleResumeSavedJob();
+    } else if (e.target.id === 'btn-discard-saved-job') {
+      if (pendingResumableJob) {
+        await deleteJobData(pendingResumableJob.id);
+        await refreshResumableJobBanner();
+        showToast('Sisa render lama dibersihkan.');
+      }
+    }
+  });
 
   updateNetworkStatusUI();
   window.addEventListener('online', () => {
@@ -1671,8 +1844,9 @@ async function init() {
   });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
+      restoreDocumentTitle();
       const q = getDownloadQueueState();
-      if (q.active.length > 0 || q.queued.length > 0) {
+      if (isGenerating || isCloningBusy || q.active.length > 0 || q.queued.length > 0) {
         acquireDownloadWakeLock();
       }
       refreshAllModelUI().catch(() => {});
@@ -1835,17 +2009,67 @@ async function init() {
     const safeName = currentAudio.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32);
     triggerDownload(currentAudio.wavBlob, `${safeName || 'ai-voice'}-${Date.now()}.wav`);
   });
-  $('btn-dl-mp3').addEventListener('click', () => {
-    if (!currentAudio) return;
+  $('btn-dl-mp3').addEventListener('click', async () => {
+    if (!currentAudio || isExporting) return;
+    isExporting = true;
+    $('btn-dl-mp3').disabled = true;
+    setExportProgress(true, 'Mengkodekan MP3 di background worker...', 5);
     try {
-      const mp3Blob = encodeMp3(currentAudio.pcm, currentAudio.sampleRate, {
-        title: currentAudio.title,
-        artist: 'AI Voice Studio',
-      });
+      let mp3Blob;
+      if (currentAudio.jobId && currentAudio.chunksMeta?.length) {
+        mp3Blob = await engineManager.exportMp3FromJob({
+          jobId: currentAudio.jobId,
+          chunksMeta: currentAudio.chunksMeta,
+          sampleRate: currentAudio.sampleRate,
+          meta: { title: currentAudio.title, artist: 'AI Voice Studio' },
+          onProgress: (pct, det) => setExportProgress(true, det, pct),
+        });
+      } else {
+        mp3Blob = await engineManager.exportMp3FromAudio({
+          pcm16: currentAudio.pcm16 || null,
+          wavBlob: currentAudio.wavBlob || null,
+          sampleRate: currentAudio.sampleRate,
+          meta: { title: currentAudio.title, artist: 'AI Voice Studio' },
+          onProgress: (pct, det) => setExportProgress(true, det, pct),
+        });
+      }
       const safeName = currentAudio.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32);
       triggerDownload(mp3Blob, `${safeName || 'ai-voice'}-${Date.now()}.mp3`);
+      showToast('Export MP3 selesai!');
     } catch (err) {
       showToast(`Export MP3 gagal: ${err.message}`);
+    } finally {
+      isExporting = false;
+      $('btn-dl-mp3').disabled = false;
+      setExportProgress(false);
+    }
+  });
+
+  $('btn-dl-zip').addEventListener('click', async () => {
+    if (!currentAudio?.jobId || !currentAudio?.chunksMeta?.length || isExporting) return;
+    isExporting = true;
+    $('btn-dl-zip').disabled = true;
+    setExportProgress(true, 'Mengemas bagian MP3 ke arsip ZIP...', 5);
+    try {
+      const safeName = currentAudio.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28) || 'ai-voice';
+      const zipBlob = await engineManager.exportSplitZipFromJob({
+        jobId: currentAudio.jobId,
+        chunksMeta: currentAudio.chunksMeta,
+        sampleRate: currentAudio.sampleRate,
+        format: 'mp3',
+        partMinutes: 5,
+        baseName: safeName,
+        meta: { title: currentAudio.title, artist: 'AI Voice Studio' },
+        onProgress: (pct, det) => setExportProgress(true, det, pct),
+      });
+      triggerDownload(zipBlob, `${safeName}-parts-${Date.now()}.zip`);
+      showToast('Arsip ZIP per bagian selesai diunduh!');
+    } catch (err) {
+      showToast(`Export ZIP gagal: ${err.message}`);
+    } finally {
+      isExporting = false;
+      $('btn-dl-zip').disabled = false;
+      setExportProgress(false);
     }
   });
 
@@ -1855,7 +2079,20 @@ async function init() {
     const delId = e.target.getAttribute('data-hdel');
     if (playId) {
       const item = audioHistory.find((x) => x.id === playId);
-      if (item) loadAudioIntoPlayer({ ...item, autoPlay: true });
+      if (item) {
+        const payload = await getAudioHistoryPayload(item.id);
+        if (!payload) {
+          showToast('Data audio tidak ditemukan di penyimpanan lokal.');
+          return;
+        }
+        loadAudioIntoPlayer({
+          ...item,
+          wavBlob: payload.wavBlob || null,
+          pcm16: payload.pcm16 || null,
+          sampleRate: payload.sampleRate || item.sampleRate || 24000,
+          autoPlay: true,
+        });
+      }
     } else if (renameId) {
       const item = audioHistory.find((x) => x.id === renameId);
       if (!item) return;
@@ -2058,6 +2295,14 @@ async function init() {
     prefs = savePrefs({ autoUnloadRam: e.target.checked });
     showToast(e.target.checked ? 'Auto-unload RAM aktif.' : 'Auto-unload RAM dimatikan.');
   });
+  $('pref-notify-complete')?.addEventListener('change', async (e) => {
+    const on = e.target.checked;
+    prefs = savePrefs({ notifyComplete: on });
+    if (on && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      try { await Notification.requestPermission(); } catch { /* ignore */ }
+    }
+    showToast(on ? 'Notifikasi & bunyi selesai aktif.' : 'Notifikasi selesai dimatikan.');
+  });
   $('btn-unload-ram').addEventListener('click', () => handleUnloadModel('all'));
 
   $('model-manager-list').addEventListener('click', async (e) => {
@@ -2099,14 +2344,16 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v2.4';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.0';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v2.4';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.0';
     }
 
     await refreshAllModelUI();
+    await refreshResumableJobBanner();
+    pruneStaleJobStores().catch(() => {});
     selectEngine(activeEngine);
     renderVoiceStudioAndLibrary();
     renderHistory();
@@ -2116,8 +2363,10 @@ async function init() {
 }
 
 function updateCharCount() {
-  const len = ($('tts-text').value || '').length;
-  $('tts-char-count').textContent = `${len} karakter`;
+  const txt = ($('tts-text').value || '').trim();
+  const chars = ($('tts-text').value || '').length;
+  const words = txt ? txt.split(/\s+/).length : 0;
+  $('tts-char-count').textContent = `${words} kata • ${chars} karakter`;
 }
 
 if (document.readyState === 'loading') {

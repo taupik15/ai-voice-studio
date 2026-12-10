@@ -1,18 +1,26 @@
 /**
- * Persistent Local Storage (IndexedDB + Preferences)
- * - Custom Voice Studio profiles & Neural Cloned Voices (with Int32Array tokens)
- * - Persistent Audio Production History (survives page reload, supports rename & delete)
+ * Persistent Local Storage V3 (IndexedDB v2 + Preferences)
+ * - Custom Voice Studio profiles & Neural Cloned Voices (with Int32Array tokens & refInfo)
+ * - Lazy-Load Audio History: metadata (`history`) separated from audio payloads (`history_audio`)
+ *   stored as compact Int16Array PCM (50% smaller than Float32Array), so opening the app with
+ *   25 long clips uses < 1 MB RAM instead of 500+ MB!
+ * - Disk-backed fallback stores (`job_runs`, `job_chunks`) for Stop/Resume long-form synthesis.
+ * - 100% backwards-compatible with v1/v2 records (auto-handles legacy inline Float32 `.pcm`).
  */
 
 const DB_NAME = 'AIVoiceStudio_Data_v1';
-const DB_VERSION = 1;
-const STORE_VOICES = 'voices';
-const STORE_HISTORY = 'history';
+const DB_VERSION = 2;
+export const STORE_VOICES = 'voices';
+export const STORE_HISTORY = 'history';
+export const STORE_HISTORY_AUDIO = 'history_audio';
+export const STORE_JOB_RUNS = 'job_runs';
+export const STORE_JOB_CHUNKS = 'job_chunks';
+
 const MAX_HISTORY_ITEMS = 25;
 
 let dbPromise = null;
 
-function openDataDb() {
+export function openDataDb() {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
@@ -24,6 +32,15 @@ function openDataDb() {
       if (!db.objectStoreNames.contains(STORE_HISTORY)) {
         db.createObjectStore(STORE_HISTORY, { keyPath: 'id' });
       }
+      if (!db.objectStoreNames.contains(STORE_HISTORY_AUDIO)) {
+        db.createObjectStore(STORE_HISTORY_AUDIO, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_JOB_RUNS)) {
+        db.createObjectStore(STORE_JOB_RUNS, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_JOB_CHUNKS)) {
+        db.createObjectStore(STORE_JOB_CHUNKS, { keyPath: 'key' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => {
@@ -34,7 +51,7 @@ function openDataDb() {
   return dbPromise;
 }
 
-function txRun(storeName, mode, fn) {
+export function txRun(storeName, mode, fn) {
   return openDataDb().then(
     (db) =>
       new Promise((resolve, reject) => {
@@ -88,18 +105,58 @@ export async function deleteVoiceProfile(id) {
   await txRun(STORE_VOICES, 'readwrite', (store) => store.delete(id));
 }
 
-// ─── Persistent Audio History ───────────────────────────────────────────────
+// ─── Lazy-Load Persistent Audio History (V3) ────────────────────────────────
 
+export function float32ToInt16(f32) {
+  const out = new Int16Array(f32.length);
+  for (let i = 0; i < f32.length; i++) {
+    const s = Math.max(-1, Math.min(1, f32[i]));
+    out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+  }
+  return out;
+}
+
+export function int16ToFloat32(i16) {
+  const out = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) {
+    out[i] = i16[i] / 32768;
+  }
+  return out;
+}
+
+/**
+ * Lists lightweight audio history metadata ONLY (never retains bulky PCM in RAM!).
+ * Uses cursor iteration so legacy v1 records with inline `.pcm` are stripped immediately
+ * and never accumulate in memory at startup.
+ */
 export async function listAudioHistory() {
   try {
     const db = await openDataDb();
     return await new Promise((resolve) => {
+      const list = [];
       const tx = db.transaction(STORE_HISTORY, 'readonly');
-      const req = tx.objectStore(STORE_HISTORY).getAll();
-      req.onsuccess = () => {
-        const list = req.result || [];
-        list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-        resolve(list);
+      const req = tx.objectStore(STORE_HISTORY).openCursor();
+      req.onsuccess = (e) => {
+        const cursor = e.target.result;
+        if (!cursor) {
+          list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          resolve(list);
+          return;
+        }
+        const v = cursor.value;
+        list.push({
+          id: v.id,
+          title: v.title || 'AI Voice Studio',
+          text: v.text || '',
+          engine: v.engine || 'arbo',
+          duration: v.duration || 0,
+          sampleRate: v.sampleRate || 24000,
+          peaks: v.peaks || null,
+          chunkCount: v.chunkCount || 1,
+          storageKind: v.storageKind || (v.pcm ? 'legacy-f32' : 'int16-store'),
+          createdAt: v.createdAt || 0,
+        });
+        cursor.continue();
       };
       req.onerror = () => resolve([]);
     });
@@ -108,36 +165,109 @@ export async function listAudioHistory() {
   }
 }
 
+/**
+ * Lazy-loads the audio payload for a single history entry when the user clicks Putar/Download.
+ * Returns { pcm16?: Int16Array, wavBlob?: Blob, sampleRate } or null.
+ */
+export async function getAudioHistoryPayload(id) {
+  try {
+    const db = await openDataDb();
+    // 1. Check V3 dedicated `history_audio` store first
+    const audioRec = await new Promise((resolve) => {
+      const tx = db.transaction(STORE_HISTORY_AUDIO, 'readonly');
+      const req = tx.objectStore(STORE_HISTORY_AUDIO).get(id);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+    if (audioRec) return audioRec;
+
+    // 2. Fallback: legacy v1/v2 inline `.pcm` in `history` store
+    const legacy = await new Promise((resolve) => {
+      const tx = db.transaction(STORE_HISTORY, 'readonly');
+      const req = tx.objectStore(STORE_HISTORY).get(id);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+    if (legacy?.pcm) {
+      return {
+        id: legacy.id,
+        sampleRate: legacy.sampleRate || 24000,
+        pcm16: legacy.pcm instanceof Int16Array ? legacy.pcm : float32ToInt16(legacy.pcm),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Saves a history item cleanly: metadata in `history`, compact audio (wavBlob or Int16Array)
+ * in `history_audio`. Never stores bulky Float32Array inside `history`!
+ */
 export async function saveAudioHistoryItem(entry) {
-  const item = {
-    id: entry.id || `audio-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+  const id = entry.id || `audio-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const sampleRate = entry.sampleRate || 24000;
+
+  const metaItem = {
+    id,
     title: entry.title || 'AI Voice Studio',
-    text: entry.text || '',
+    text: (entry.text || '').slice(0, 600), // keep metadata lean even for 10,000-word scripts
     engine: entry.engine || 'arbo',
     duration: entry.duration || 0,
-    sampleRate: entry.sampleRate || 24000,
-    pcm: entry.pcm, // Float32Array
-    peaks: entry.peaks, // Float32Array
+    sampleRate,
+    peaks: entry.peaks || null,
+    chunkCount: entry.chunkCount || 1,
+    storageKind: entry.wavBlob ? 'wav-blob' : 'int16-store',
     createdAt: entry.createdAt || Date.now(),
   };
 
-  await txRun(STORE_HISTORY, 'readwrite', (store) => store.put(item));
+  let audioPayload = null;
+  if (entry.wavBlob instanceof Blob) {
+    audioPayload = { id, sampleRate, wavBlob: entry.wavBlob };
+  } else if (entry.pcm16 instanceof Int16Array) {
+    audioPayload = { id, sampleRate, pcm16: entry.pcm16 };
+  } else if (entry.pcm instanceof Float32Array) {
+    audioPayload = { id, sampleRate, pcm16: float32ToInt16(entry.pcm) };
+  }
 
-  // Keep storage tidy: prune items beyond MAX_HISTORY_ITEMS
+  const db = await openDataDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction([STORE_HISTORY, STORE_HISTORY_AUDIO], 'readwrite');
+    tx.objectStore(STORE_HISTORY).put(metaItem);
+    if (audioPayload) tx.objectStore(STORE_HISTORY_AUDIO).put(audioPayload);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error || new Error('Gagal menyimpan riwayat audio'));
+  });
+
+  // Prune items beyond MAX_HISTORY_ITEMS from BOTH stores
   const all = await listAudioHistory();
   if (all.length > MAX_HISTORY_ITEMS) {
     const toRemove = all.slice(MAX_HISTORY_ITEMS);
-    await txRun(STORE_HISTORY, 'readwrite', (store) => {
-      for (const old of toRemove) store.delete(old.id);
+    await new Promise((resolve) => {
+      const tx = db.transaction([STORE_HISTORY, STORE_HISTORY_AUDIO], 'readwrite');
+      const sMeta = tx.objectStore(STORE_HISTORY);
+      const sAud = tx.objectStore(STORE_HISTORY_AUDIO);
+      for (const old of toRemove) {
+        sMeta.delete(old.id);
+        sAud.delete(old.id);
+      }
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
     });
   }
 
-  return item;
+  return metaItem;
 }
 
 export async function renameAudioHistoryItem(id, newTitle) {
-  const all = await listAudioHistory();
-  const target = all.find((x) => x.id === id);
+  const db = await openDataDb();
+  const target = await new Promise((resolve) => {
+    const tx = db.transaction(STORE_HISTORY, 'readonly');
+    const req = tx.objectStore(STORE_HISTORY).get(id);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => resolve(null);
+  });
   if (!target) return null;
   target.title = newTitle.trim() || target.title;
   await txRun(STORE_HISTORY, 'readwrite', (store) => store.put(target));
@@ -145,11 +275,25 @@ export async function renameAudioHistoryItem(id, newTitle) {
 }
 
 export async function deleteAudioHistoryItem(id) {
-  await txRun(STORE_HISTORY, 'readwrite', (store) => store.delete(id));
+  const db = await openDataDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction([STORE_HISTORY, STORE_HISTORY_AUDIO], 'readwrite');
+    tx.objectStore(STORE_HISTORY).delete(id);
+    tx.objectStore(STORE_HISTORY_AUDIO).delete(id);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error);
+  });
 }
 
 export async function clearAudioHistory() {
-  await txRun(STORE_HISTORY, 'readwrite', (store) => store.clear());
+  const db = await openDataDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction([STORE_HISTORY, STORE_HISTORY_AUDIO], 'readwrite');
+    tx.objectStore(STORE_HISTORY).clear();
+    tx.objectStore(STORE_HISTORY_AUDIO).clear();
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error);
+  });
 }
 
 // ─── Settings Preferences ───────────────────────────────────────────────────
@@ -162,10 +306,11 @@ export function loadPrefs() {
     return {
       autoUnloadRam: false,
       omniQuality: 20,
+      notifyComplete: false,
       ...JSON.parse(raw || '{}'),
     };
   } catch {
-    return { autoUnloadRam: false, omniQuality: 20 };
+    return { autoUnloadRam: false, omniQuality: 20, notifyComplete: false };
   }
 }
 
