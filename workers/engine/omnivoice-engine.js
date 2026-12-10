@@ -509,6 +509,7 @@ export class OmniVoiceEngine {
     this.act = act;
     this.w = {};
     this.p = {};
+    this.textRowCache = new Map();
   }
 
   async compile() {
@@ -674,20 +675,34 @@ export class OmniVoiceEngine {
     return { chosen: this.tuned, ms: report, tuneMs: Math.round(performance.now() - t0) };
   }
 
-  // text embedding rows (f32) for the given token ids, read from the weights file
+  // text embedding rows (f32) for the given token ids, with bounded cache to avoid redundant OPFS reads across chunks
   async textRows(ids) {
     const { H } = this.cfg;
     const t = this.man.tensors.text_emb;
     const bpe = { f32: 4, f16: 2, i8: 1 }[t.dtype];
+    const cacheLimit = this.skipTune ? 1024 : 4096;
     const rows = new Map();
-    await Promise.all([...new Set(ids)].map(async (id) => {
-      const raw = await this.source.read(t.offset + id * H * bpe, H * bpe);
-      let row;
-      if (t.dtype === 'f32') row = new Float32Array(raw);
-      else if (t.dtype === 'f16') row = Float32Array.from(new Uint16Array(raw), (h) => f16ToF32[h]);
-      else { const s = this.textScales[id]; row = Float32Array.from(new Int8Array(raw), (q) => Math.fround(q * s)); }
-      rows.set(id, row);
-    }));
+    const missing = [];
+    for (const id of new Set(ids)) {
+      const hit = this.textRowCache.get(id);
+      if (hit) rows.set(id, hit);
+      else missing.push(id);
+    }
+    if (missing.length > 0) {
+      await Promise.all(missing.map(async (id) => {
+        const raw = await this.source.read(t.offset + id * H * bpe, H * bpe);
+        let row;
+        if (t.dtype === 'f32') row = new Float32Array(raw);
+        else if (t.dtype === 'f16') row = Float32Array.from(new Uint16Array(raw), (h) => f16ToF32[h]);
+        else { const s = this.textScales[id]; row = Float32Array.from(new Int8Array(raw), (q) => Math.fround(q * s)); }
+        rows.set(id, row);
+        if (this.textRowCache.size >= cacheLimit) {
+          const oldestKey = this.textRowCache.keys().next().value;
+          if (oldestKey !== undefined) this.textRowCache.delete(oldestKey);
+        }
+        this.textRowCache.set(id, row);
+      }));
+    }
     return rows;
   }
 
@@ -703,7 +718,7 @@ export class OmniVoiceEngine {
 
   plan(L, T) { return new Plan(this, L, T); }
 
-  destroy() { this.releaseWeights(); }
+  destroy() { this.releaseWeights(); this.textRowCache?.clear(); }
 }
 
 class Plan {
