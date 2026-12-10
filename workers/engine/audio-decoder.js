@@ -134,16 +134,12 @@ const tile = (N) => (N % 64 === 0 ? CFG_WIDE : CFG_NARROW);
 
 export class AudioDecoder {
   // manifest: parsed decoder-<dtype>.json; source: { read(offset, bytes) -> ArrayBuffer } over its .bin
-  static async load(device, manifest, source) {
+  // resident: keep 85 MB weights on GPU between decodes (false on mobile saves 85 MB during diffusion!)
+  // window: frames decoded per window (smaller on mobile bounds peak working buffer RAM)
+  static async load(device, manifest, source, { resident = true, window = WINDOW } = {}) {
     if (manifest.version !== 1) throw new Error(`decoder: weights in format ${manifest.version}, this code reads format 1`);
-    const d = new AudioDecoder(device, manifest.config);
-    let pending = 0;
-    for (const [name, t] of Object.entries(manifest.tensors)) {
-      const buf = device.createBuffer({ size: Math.ceil(t.bytes / 16) * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, label: `dec ${name}` });
-      device.queue.writeBuffer(buf, 0, await source.read(t.offset, t.bytes));
-      d.w[name] = buf;
-      if ((pending += t.bytes) >= UPLOAD_BATCH) { await device.queue.onSubmittedWorkDone(); pending = 0; }
-    }
+    const d = new AudioDecoder(device, manifest, source, { resident, window });
+    if (resident) await d.loadWeights();
     const { codebooks, codebook_size: V, hidden } = d.cfg;
     const C = d.cfg.blocks.at(-1).cout;
     const variants = { snake: { snake: true }, rawSnake: { raw: true, snake: true }, rmwSnake: { rmw: true, snake: true } };
@@ -154,27 +150,58 @@ export class AudioDecoder {
     return d;
   }
 
-  constructor(device, cfg) {
+  constructor(device, manifest, source, { resident = true, window = WINDOW } = {}) {
     this.device = device;
-    this.cfg = cfg;
+    this.man = manifest;
+    this.cfg = manifest.config;
+    this.source = source;
+    this.resident = resident;
+    this.window = Math.max(24, window || WINDOW);
     this.w = {};
     this.p = {};
     this.plans = new Map();
   }
 
+  async loadWeights() {
+    if (Object.keys(this.w).length > 0) return;
+    const { device, man, source } = this;
+    let pending = 0;
+    for (const [name, t] of Object.entries(man.tensors)) {
+      const buf = device.createBuffer({ size: Math.ceil(t.bytes / 16) * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, label: `dec ${name}` });
+      device.queue.writeBuffer(buf, 0, await source.read(t.offset, t.bytes));
+      this.w[name] = buf;
+      if ((pending += t.bytes) >= UPLOAD_BATCH) { await device.queue.onSubmittedWorkDone(); pending = 0; }
+    }
+    await device.queue.onSubmittedWorkDone();
+  }
+
+  releaseWeights() {
+    this.releasePlans();
+    for (const b of Object.values(this.w)) b.destroy();
+    this.w = {};
+  }
+
   // codes: Int32Array [8][T] -> Float32Array of T · hop samples
   async decode(codes, T) {
+    await this.loadWeights();
     const { hop } = this.cfg;
-    if (T <= WINDOW + 2 * CTX) return this.run(codes, T);
-    const out = new Float32Array(T * hop);
-    for (let a = 0; a < T; a += WINDOW) {
-      const b = Math.min(T, a + WINDOW), lo = Math.max(0, a - CTX), hi = Math.min(T, b + CTX), n = hi - lo;
-      const win = new Int32Array(8 * n);
-      for (let c = 0; c < 8; c++) win.set(codes.subarray(c * T + lo, c * T + hi), c * n);
-      const pcm = await this.run(win, n);
-      out.set(pcm.subarray((a - lo) * hop, (b - lo) * hop), a * hop);
+    const W = this.window;
+    try {
+      if (T <= W + 2 * CTX) return await this.run(codes, T);
+      const out = new Float32Array(T * hop);
+      for (let a = 0; a < T; a += W) {
+        const b = Math.min(T, a + W), lo = Math.max(0, a - CTX), hi = Math.min(T, b + CTX), n = hi - lo;
+        const win = new Int32Array(8 * n);
+        for (let c = 0; c < 8; c++) win.set(codes.subarray(c * T + lo, c * T + hi), c * n);
+        const pcm = await this.run(win, n);
+        out.set(pcm.subarray((a - lo) * hop, (b - lo) * hop), a * hop);
+        if (!this.resident) this.releasePlans();
+      }
+      return out;
+    } finally {
+      this.releasePlans();
+      if (!this.resident) this.releaseWeights();
     }
-    return out;
   }
 
   async run(codes, n) {
@@ -261,7 +288,6 @@ export class AudioDecoder {
   }
 
   destroy() {
-    this.releasePlans();
-    for (const b of Object.values(this.w)) b.destroy();
+    this.releaseWeights();
   }
 }

@@ -462,10 +462,10 @@ export async function compile(device, code, label) {
 export class OmniVoiceEngine {
   // manifest: parsed <name>.json; source: { read(offset, bytes) -> ArrayBuffer } over <name>.bin
   // segments, segWait: command buffers per step and whether each waits for the last (step())
-  static async load(device, manifest, source, { act = 'f32', onProgress = () => {}, chunk = 32 << 20, segments = 1, segWait = false } = {}) {
+  static async load(device, manifest, source, { act = 'f32', onProgress = () => {}, chunk = 32 << 20, segments = 1, segWait = false, skipTune = false } = {}) {
     if (manifest.version !== 1) throw new Error(`engine: weights in format ${manifest.version}, this code reads format 1`);
     const e = new OmniVoiceEngine(device, manifest, source, act);
-    Object.assign(e, { segments, segWait, chunk });
+    Object.assign(e, { segments, segWait, chunk, skipTune });
     await e.loadWeights(onProgress);
     if (manifest.tensors['text_emb.s']) { // int8 rows: per-row scales, 4 bytes per row, kept on the CPU
       const s = manifest.tensors['text_emb.s'];
@@ -521,11 +521,24 @@ export class OmniVoiceEngine {
     ];
     const pipes = await Promise.all(jobs.map(([k, code]) => compile(d, code, k)));
     jobs.forEach(([k], i) => { this.p[k] = pipes[i]; });
-    // matmuls: the default tiles until tune() picks per kind
+    // matmuls: on mobile/skipTune pick proven low-shared-memory fast tiles directly (avoids ~180 MB tune() spike on iOS)
     this.lin = {}; this.att = {};
+    const mobileLinPref = (k) => (k === 'gate_up'
+      ? ['16x16r4v2k32:wreg', '16x16r4v2k32', ...LIN_CANDIDATES]
+      : ['16x8r4v2k32:pfw', '8x16r4v2k32:pfw', '16x8r4v2k32:reg', ...LIN_CANDIDATES]);
+    const mobileAttPref = {
+      score: ['16x16r4v1k16:reg', '16x16r4v1k16:pfw', ...ATT_CANDIDATES.score],
+      pv: ['16x16r4v2k16:pfw', '16x16r4v2k16:wreg', ...ATT_CANDIDATES.pv],
+    };
     await Promise.all([
-      ...LIN_KINDS.map(async (k) => { this.lin[k] = await this.linPipe(k, LIN_CANDIDATES.find((c) => this.linOk(k, c))); }),
-      ...ATT_KINDS.map(async (k) => { this.att[k] = await this.attPipe(k, ATT_CANDIDATES[k].find((c) => this.attOk(k, c))); }),
+      ...LIN_KINDS.map(async (k) => {
+        const pool = this.skipTune ? mobileLinPref(k) : LIN_CANDIDATES;
+        this.lin[k] = await this.linPipe(k, pool.find((c) => this.linOk(k, c)));
+      }),
+      ...ATT_KINDS.map(async (k) => {
+        const pool = this.skipTune ? mobileAttPref[k] : ATT_CANDIDATES[k];
+        this.att[k] = await this.attPipe(k, pool.find((c) => this.attOk(k, c)));
+      }),
     ]);
   }
 
@@ -678,8 +691,12 @@ export class OmniVoiceEngine {
     return rows;
   }
 
-  // tune() once, at the row counts of the first real (L, T)
+  // tune() once, at the row counts of the first real (L, T); skipped on lowMemory mobile to prevent Jetsam OOM
   async tuneFor(L, T) {
+    if (this.skipTune) {
+      this.tuned ??= Object.fromEntries([...LIN_KINDS.map((k) => [k, this.lin[k].name]), ...ATT_KINDS.map((k) => [k, this.att[k].name])]);
+      return { chosen: this.tuned, skipped: true };
+    }
     if (!this.tuning) this.tuning = this.tune(L, T);
     return this.tuning;
   }
