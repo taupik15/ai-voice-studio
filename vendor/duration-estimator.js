@@ -127,10 +127,11 @@ export function estimateTargetTokens(text, refText = null, numRefAudioTokens = n
   const defaultEst = estimateDuration(text, DEFAULT_REF_TEXT, DEFAULT_REF_TOKENS);
   let est = hasRef ? estimateDuration(text, refText, numRefAudioTokens) : defaultEst;
 
-  // Guardrails: never inflate > 1.45x default human duration, nor compress below 0.72x
+  // Guardrails: never inflate > 1.28x default human duration (keeps long narration chunk count lean),
+  // nor compress below 0.75x
   if (hasRef && defaultEst > 0) {
-    est = Math.min(est, defaultEst * 1.45);
-    est = Math.max(est, defaultEst * 0.72);
+    est = Math.min(est, defaultEst * 1.28);
+    est = Math.max(est, defaultEst * 0.75);
   }
   if (speed > 0 && speed !== 1.0) est = est / speed;
   return Math.max(1, Math.floor(est));
