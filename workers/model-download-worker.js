@@ -40,6 +40,7 @@ function postErr(requestId, modelId, err) {
     modelId,
     code: err?.code || (err?.name === 'AbortError' ? 'aborted' : 'download-failed'),
     status: err?.status || null,
+    serverSizes: err?.serverSizes || null,
     message: err?.message || String(err),
   });
 }
@@ -115,6 +116,7 @@ async function handleDownloadComponent({ requestId, modelId, packageKey, lowMemo
   const maxConnections = lowMemory ? 2 : 6;
 
   const taskPromise = (async () => {
+    const serverSizes = { ...(storedMeta?.serverSizes || {}) };
     try {
       postMessage({
         type: 'progress',
@@ -158,7 +160,7 @@ async function handleDownloadComponent({ requestId, modelId, packageKey, lowMemo
       // Step 3: Inspect every file locally first.
       //  - If already complete & >= minBytes: DO NOT re-download! Preserve its actual size!
       //  - If incomplete/missing: fetch real HTTP HEAD Content-Length so resume/download uses exact server size!
-      const serverSizes = { ...(storedMeta?.serverSizes || {}) };
+      Object.assign(serverSizes, storedMeta?.serverSizes || {});
       const inspections = [];
 
       for (const f of files) {
@@ -322,6 +324,11 @@ async function handleDownloadComponent({ requestId, modelId, packageKey, lowMemo
         serverSizes,
         report,
       });
+    } catch (err) {
+      if (err && typeof err === 'object' && typeof serverSizes === 'object') {
+        err.serverSizes = serverSizes;
+      }
+      throw err;
     } finally {
       if (activeControllers.get(modelId) === controller) {
         activeControllers.delete(modelId);
