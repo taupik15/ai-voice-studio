@@ -1,13 +1,11 @@
 /**
- * Switchable Browser AI Engine Manager (Phase 3)
- * Coordinates:
- *  - ArboTTS Paradee-8M (WASM SIMD Worker + Acoustic DSP Personas)
- *  - OmniVoice Multilingual (WebGPU WGSL Worker / ONNX Fallback)
- * Handles memory unloading, chunked synthesis, cancellation, and safe error recovery.
+ * Switchable Browser AI Engine & Runtime Manager V2 (Phases 2–6, 8–9, 11)
+ *
+ * Strictly enforces: Download != Install Runtime != Load Model != Generate Audio.
  */
 
 import { SPEAKERS, applyAcousticDsp, peakNormalize } from './arbo/dsp.js';
-import { getArboModelData, downloadArboModel, HF_OMNIVOICE_BASE } from './model-manager.js';
+import { getArboModelData, HF_OMNIVOICE_BASE } from './model-manager.js';
 import { chunkText } from '../vendor/text-chunker.js';
 import { concatPcmWithGaps } from './audio-utils.js';
 
@@ -24,55 +22,13 @@ export const OMNIVOICE_LANGUAGES = [
 ];
 
 export const OMNIVOICE_VOICES = [
-  {
-    id: 'omni-female-mid',
-    name: 'Nadia (Natural)',
-    gender: 'female',
-    instruct: 'female, moderate pitch',
-    desc: 'Suara wanita jernih dan natural untuk narasi, konten, dan presentasi.',
-  },
-  {
-    id: 'omni-male-low',
-    name: 'Raka (Bariton)',
-    gender: 'male',
-    instruct: 'male, low pitch',
-    desc: 'Suara pria bariton tenang dan berwibawa untuk dokumenter & audiobook.',
-  },
-  {
-    id: 'omni-female-high',
-    name: 'Sora (Ceria)',
-    gender: 'female',
-    instruct: 'female, high pitch',
-    desc: 'Suara wanita muda, cerah, dan ekspresif untuk video pendek & asisten.',
-  },
-  {
-    id: 'omni-male-mid',
-    name: 'Bima (Santai)',
-    gender: 'male',
-    instruct: 'male, moderate pitch',
-    desc: 'Suara pria natural seperti percakapan sehari-hari dan podcast.',
-  },
-  {
-    id: 'omni-female-low',
-    name: 'Ayu (Hangat)',
-    gender: 'female',
-    instruct: 'female, low pitch',
-    desc: 'Suara wanita lembut, dalam, dan menenangkan untuk storytelling.',
-  },
-  {
-    id: 'omni-male-high',
-    name: 'Dimas (Muda)',
-    gender: 'male',
-    instruct: 'male, high pitch',
-    desc: 'Suara pria muda yang dinamis dan energik.',
-  },
-  {
-    id: 'omni-custom',
-    name: 'Kustom (Tag Gaya)',
-    gender: 'neutral',
-    instruct: '',
-    desc: 'Gunakan tag OmniVoice: male / female, low pitch / moderate pitch / high pitch.',
-  },
+  { id: 'omni-female-mid', name: 'Nadia (Natural)', gender: 'female', instruct: 'female, moderate pitch', desc: 'Suara wanita jernih dan natural untuk narasi, konten, dan presentasi.' },
+  { id: 'omni-male-low', name: 'Raka (Bariton)', gender: 'male', instruct: 'male, low pitch', desc: 'Suara pria bariton tenang dan berwibawa untuk dokumenter & audiobook.' },
+  { id: 'omni-female-high', name: 'Sora (Ceria)', gender: 'female', instruct: 'female, high pitch', desc: 'Suara wanita muda, cerah, dan ekspresif untuk video pendek & asisten.' },
+  { id: 'omni-male-mid', name: 'Bima (Santai)', gender: 'male', instruct: 'male, moderate pitch', desc: 'Suara pria natural seperti percakapan sehari-hari dan podcast.' },
+  { id: 'omni-female-low', name: 'Ayu (Hangat)', gender: 'female', instruct: 'female, low pitch', desc: 'Suara wanita lembut, dalam, dan menenangkan untuk storytelling.' },
+  { id: 'omni-male-high', name: 'Dimas (Muda)', gender: 'male', instruct: 'male, high pitch', desc: 'Suara pria muda yang dinamis dan energik.' },
+  { id: 'omni-custom', name: 'Kustom (Tag Gaya)', gender: 'neutral', instruct: '', desc: 'Gunakan tag OmniVoice: male / female, low pitch / moderate pitch / high pitch.' },
 ];
 
 export const ARBO_VOICES = Object.entries(SPEAKERS).map(([key, s]) => ({
@@ -85,8 +41,10 @@ export const ARBO_VOICES = Object.entries(SPEAKERS).map(([key, s]) => ({
 }));
 
 export class EngineManager {
-  constructor(capabilities) {
+  constructor(capabilities, { onRuntimeChange = null } = {}) {
     this.capabilities = capabilities;
+    this.onRuntimeChange = onRuntimeChange;
+
     this.arboWorker = null;
     this.arboReady = false;
     this.omniWorker = null;
@@ -94,31 +52,74 @@ export class EngineManager {
     this.omniBackend = null;
     this.encoderWorker = null;
     this.asrWorker = null;
+
+    this.runtimeStates = {
+      'arbo-paradee-8m': null,
+      'omnivoice-core': null,
+      'higgs-audio-encoder': null,
+      'whisper-large-v3-turbo': null,
+    };
+
     this.activeSynthesisAbort = false;
     this.jobSeq = 0;
   }
 
-  /** Unload a specific engine or all workers to free RAM/GPU memory. */
+  _setRuntime(modelId, state) {
+    this.runtimeStates[modelId] = state;
+    try { this.onRuntimeChange?.(modelId, state); } catch { /* ignore */ }
+  }
+
+  getRuntimeStates() {
+    return { ...this.runtimeStates };
+  }
+
+  async loadModel(modelId, { onStatus = null, forceCPU = false } = {}) {
+    if (modelId === 'arbo-paradee-8m') {
+      return await this.ensureArboReady(onStatus);
+    }
+    if (modelId === 'omnivoice-core') {
+      return await this.ensureOmniVoiceReady({ forceCPU, localOnly: true, onStatus });
+    }
+    throw new Error(`Model ${modelId} dimuat otomatis dalam worker terisolasi saat digunakan (untuk menghemat RAM/GPU).`);
+  }
+
+  unloadModel(modelId = 'all') {
+    const map = {
+      'arbo-paradee-8m': 'arbo',
+      'omnivoice-core': 'omnivoice',
+      'higgs-audio-encoder': 'encoder',
+      'whisper-large-v3-turbo': 'asr',
+      all: 'all',
+    };
+    this.unload(map[modelId] || modelId);
+  }
+
   unload(engineId = 'all') {
-    if ((engineId === 'all' || engineId === 'arbo') && this.arboWorker) {
-      try { this.arboWorker.postMessage({ type: 'unload' }); } catch { /* ignore */ }
-      this.arboWorker.terminate();
+    if ((engineId === 'all' || engineId === 'arbo') && (this.arboWorker || this.runtimeStates['arbo-paradee-8m'])) {
+      try { this.arboWorker?.postMessage({ type: 'unload' }); } catch { /* ignore */ }
+      try { this.arboWorker?.terminate(); } catch { /* ignore */ }
       this.arboWorker = null;
       this.arboReady = false;
+      this._setRuntime('arbo-paradee-8m', null);
     }
-    if ((engineId === 'all' || engineId === 'omnivoice') && this.omniWorker) {
-      this.omniWorker.terminate();
+    if ((engineId === 'all' || engineId === 'omnivoice') && (this.omniWorker || this.runtimeStates['omnivoice-core'])) {
+      try { this.omniWorker?.terminate(); } catch { /* ignore */ }
       this.omniWorker = null;
       this.omniReady = false;
       this.omniBackend = null;
+      this._setRuntime('omnivoice-core', null);
     }
-    if ((engineId === 'all' || engineId === 'encoder') && this.encoderWorker) {
-      this.encoderWorker.terminate();
+    if ((engineId === 'all' || engineId === 'encoder') && (this.encoderWorker || this.runtimeStates['higgs-audio-encoder'])) {
+      try { this.encoderWorker?.postMessage({ type: 'unload' }); } catch { /* ignore */ }
+      try { this.encoderWorker?.terminate(); } catch { /* ignore */ }
       this.encoderWorker = null;
+      this._setRuntime('higgs-audio-encoder', null);
     }
-    if ((engineId === 'all' || engineId === 'asr') && this.asrWorker) {
-      this.asrWorker.terminate();
+    if ((engineId === 'all' || engineId === 'asr') && (this.asrWorker || this.runtimeStates['whisper-large-v3-turbo'])) {
+      try { this.asrWorker?.postMessage({ type: 'unload' }); } catch { /* ignore */ }
+      try { this.asrWorker?.terminate(); } catch { /* ignore */ }
       this.asrWorker = null;
+      this._setRuntime('whisper-large-v3-turbo', null);
     }
   }
 
@@ -129,55 +130,59 @@ export class EngineManager {
     }
   }
 
-  // ─── ArboTTS (Paradee-8M WASM SIMD) ────────────────────────────────────────
-
   async ensureArboReady(onStatus) {
     if (this.arboReady && this.arboWorker) return { backend: 'wasm-simd' };
 
-    // On low-memory phones, unload OmniVoice before loading ArboTTS
     if (this.capabilities.lowMemory && this.omniWorker) {
       this.unload('omnivoice');
     }
 
-    let data = await getArboModelData();
+    const data = await getArboModelData();
     if (!data) {
-      onStatus?.({ stage: 'downloading', percent: 0, detail: 'Mengunduh ArboTTS Paradee-8M (~9 MB)...' });
-      data = await downloadArboModel((p) => {
-        onStatus?.({ stage: 'downloading', percent: p.percent, detail: `${p.detail} (${p.percent}%)` });
-      });
+      throw Object.assign(
+        new Error('Model ArboTTS Fast belum diunduh atau belum lengkap. Unduh ArboTTS terlebih dahulu.'),
+        { code: 'models-gone' }
+      );
     }
 
-    onStatus?.({ stage: 'loading', percent: 90, detail: 'Menyiapkan worker WebAssembly SIMD...' });
+    this._setRuntime('arbo-paradee-8m', 'loading');
+    onStatus?.({ stage: 'loading', percent: 30, detail: 'Memuat ArboTTS ke runtime WebAssembly SIMD...' });
 
-    return await new Promise((resolve, reject) => {
-      if (this.arboWorker) this.arboWorker.terminate();
-      const worker = new Worker('./workers/arbo-worker.js', { type: 'module' });
-      this.arboWorker = worker;
+    try {
+      const res = await new Promise((resolve, reject) => {
+        if (this.arboWorker) this.arboWorker.terminate();
+        const worker = new Worker('./workers/arbo-worker.js', { type: 'module' });
+        this.arboWorker = worker;
 
-      const onErr = (err) => {
-        this.arboReady = false;
-        reject(new Error(err?.message || 'ArboTTS worker error'));
-      };
-      worker.onerror = onErr;
-
-      worker.onmessage = (e) => {
-        const msg = e.data;
-        if (msg.type === 'progress') {
-          onStatus?.({ stage: 'loading', percent: 95, detail: msg.detail });
-        } else if (msg.type === 'ready') {
-          this.arboReady = true;
-          worker.onerror = null;
-          resolve({ backend: msg.backend });
-        } else if (msg.type === 'error') {
+        worker.onerror = (err) => {
           this.arboReady = false;
-          reject(new Error(msg.message));
-        }
-      };
+          reject(Object.assign(new Error(err?.message || 'ArboTTS worker error'), { code: 'worker-crashed' }));
+        };
 
-      // Pass a copy of the ArrayBuffer so cached reference stays intact
-      const copy = data.modelBuffer.slice(0);
-      worker.postMessage({ type: 'init', modelBuffer: copy, vocab: data.vocab }, [copy]);
-    });
+        worker.onmessage = (e) => {
+          const msg = e.data;
+          if (msg.type === 'progress') {
+            onStatus?.({ stage: 'loading', percent: 75, detail: msg.detail });
+          } else if (msg.type === 'ready') {
+            this.arboReady = true;
+            worker.onerror = null;
+            resolve({ backend: msg.backend });
+          } else if (msg.type === 'error') {
+            this.arboReady = false;
+            reject(Object.assign(new Error(msg.message), { code: msg.code || 'arbo-init-failed' }));
+          }
+        };
+
+        const copy = data.modelBuffer.slice(0);
+        worker.postMessage({ type: 'init', modelBuffer: copy, vocab: data.vocab }, [copy]);
+      });
+
+      this._setRuntime('arbo-paradee-8m', 'active');
+      return res;
+    } catch (err) {
+      this.unload('arbo');
+      throw err;
+    }
   }
 
   async synthesizeArbo({ text, lang = 'id', speakerId = 'arbo', customDsp = null, speed = 1.0, pauseMs = 300, onProgress }) {
@@ -187,22 +192,19 @@ export class EngineManager {
     const speaker = SPEAKERS[speakerId] || SPEAKERS.arbo;
     const dspRecipe = customDsp || speaker.dsp;
 
-    // Split long text into clean sentence/paragraph chunks
     const rawChunks = splitArboText(text);
     const audioPieces = [];
     let totalLatencyMs = 0;
-    let combinedIpa = [];
+    const combinedIpa = [];
 
     for (let i = 0; i < rawChunks.length; i++) {
-      if (this.activeSynthesisAbort) throw new Error('Dibatalkan oleh pengguna.');
+      if (this.activeSynthesisAbort) throw Object.assign(new Error('Dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' });
 
       const chunk = rawChunks[i];
       onProgress?.({
         stage: 'generating',
         percent: Math.round(((i + 0.2) / rawChunks.length) * 100),
-        detail: rawChunks.length > 1
-          ? `Membuat audio bagian ${i + 1}/${rawChunks.length}...`
-          : 'Menghasilkan audio (Paradee-8M)...',
+        detail: rawChunks.length > 1 ? `Membuat audio bagian ${i + 1}/${rawChunks.length}...` : 'Menghasilkan audio (Paradee-8M)...',
       });
 
       const jobId = ++this.jobSeq;
@@ -212,7 +214,7 @@ export class EngineManager {
           if (msg.jobId !== jobId) return;
           this.arboWorker.removeEventListener('message', handler);
           if (msg.type === 'audio') resolve(msg);
-          else reject(new Error(msg.message || 'Gagal sintesis'));
+          else reject(Object.assign(new Error(msg.message || 'Gagal sintesis'), { code: msg.code }));
         };
         this.arboWorker.addEventListener('message', handler);
         this.arboWorker.postMessage({
@@ -249,90 +251,110 @@ export class EngineManager {
     };
   }
 
-  // ─── OmniVoice (WebGPU Custom Engine + ONNX Fallback) ──────────────────────
-
-  async ensureOmniVoiceReady({ forceCPU = false, onStatus } = {}) {
+  async ensureOmniVoiceReady({ forceCPU = false, localOnly = true, onStatus } = {}) {
     if (this.omniReady && this.omniWorker) {
       return { backend: this.omniBackend };
     }
 
     if (!forceCPU && !this.capabilities.canRunOmniVoiceWebGPU && this.capabilities.lowMemory) {
-      throw new Error(
-        'Browser perangkat ini belum mendukung WebGPU 16-bit (shader-f16) yang dibutuhkan OmniVoice di HP. Gunakan ArboTTS Paradee-8M yang berjalan lancar di semua perangkat.'
+      throw Object.assign(
+        new Error('Browser perangkat ini belum mendukung WebGPU 16-bit (shader-f16) yang dibutuhkan OmniVoice di HP. Gunakan ArboTTS Fast (9 MB).'),
+        { code: 'no-engine' }
       );
     }
 
-    // Free ArboTTS memory before loading the ~1.2 GB OmniVoice model
-    if (this.arboWorker) {
-      this.unload('arbo');
-    }
+    this.unload('arbo');
+    this.unload('encoder');
+    this.unload('asr');
 
-    return await new Promise((resolve, reject) => {
-      if (this.omniWorker) this.omniWorker.terminate();
-      const worker = new Worker('./workers/tts-worker.js', { type: 'module' });
-      this.omniWorker = worker;
+    this._setRuntime('omnivoice-core', 'loading');
+    onStatus?.({ stage: 'loading', percent: 10, detail: 'Memuat OmniVoice Pro dari penyimpanan lokal...' });
 
-      worker.onerror = (err) => {
-        this.omniReady = false;
-        reject(new Error(err?.message || 'OmniVoice worker error'));
-      };
+    try {
+      const res = await new Promise((resolve, reject) => {
+        if (this.omniWorker) this.omniWorker.terminate();
+        const worker = new Worker('./workers/tts-worker.js', { type: 'module' });
+        this.omniWorker = worker;
 
-      const onMsg = (e) => {
-        const msg = e.data;
-        if (msg.type === 'memory-check' && msg.state === 'start') {
-          worker.postMessage({ type: 'memory-check-go' });
-          return;
-        }
-        if (msg.type === 'memory-check' && msg.ok === false) {
-          worker.removeEventListener('message', onMsg);
-          this.unload('omnivoice');
-          reject(new Error('Memori GPU perangkat tidak mencukupi untuk OmniVoice (~1.2 GB). Gunakan ArboTTS Fast Engine.'));
-          return;
-        }
-        if (msg.type === 'plan') {
-          // User already initiated download explicitly from Model Manager or TTS
-          worker.postMessage({ type: 'start-download' });
-          return;
-        }
-        if (msg.type === 'progress') {
-          let percent = null;
-          if (msg.totalBytes && msg.loadedBytes != null) {
-            percent = Math.min(99, Math.round((msg.loadedBytes / msg.totalBytes) * 100));
-          }
-          onStatus?.({
-            stage: msg.stage || 'loading',
-            percent,
-            loadedBytes: msg.loadedBytes,
-            totalBytes: msg.totalBytes,
-            detail: msg.detail || 'Memuat OmniVoice...',
-          });
-          return;
-        }
-        if (msg.type === 'ready') {
-          worker.removeEventListener('message', onMsg);
-          worker.onerror = null;
-          this.omniReady = true;
-          this.omniBackend = msg.backend;
-          resolve({ backend: msg.backend, encoderCached: msg.encoderCached });
-          return;
-        }
-        if (msg.type === 'error') {
-          worker.removeEventListener('message', onMsg);
+        worker.onerror = (err) => {
           this.omniReady = false;
-          reject(new Error(msg.message || 'Gagal menginisialisasi OmniVoice'));
-        }
-      };
+          reject(Object.assign(new Error(err?.message || 'OmniVoice worker error'), { code: 'worker-crashed' }));
+        };
 
-      worker.addEventListener('message', onMsg);
-      worker.postMessage({
-        type: 'init',
-        modelBaseUrl: HF_OMNIVOICE_BASE,
-        forceCPU,
-        confirmDownload: false,
-        lowMemory: this.capabilities.lowMemory,
-        probeBytes: 0,
+        const onMsg = (e) => {
+          const msg = e.data;
+          if (msg.type === 'memory-check' && msg.state === 'start') {
+            worker.postMessage({ type: 'memory-check-go' });
+            return;
+          }
+          if (msg.type === 'memory-check' && msg.ok === false) {
+            worker.removeEventListener('message', onMsg);
+            this.unload('omnivoice');
+            reject(Object.assign(new Error('Memori GPU perangkat tidak mencukupi untuk OmniVoice (~1.2 GB). Gunakan ArboTTS Fast.'), { code: 'gpu-lost' }));
+            return;
+          }
+          if (msg.type === 'plan') {
+            if (localOnly && msg.filesToDownload > 0) {
+              worker.removeEventListener('message', onMsg);
+              this.unload('omnivoice');
+              reject(Object.assign(new Error('OmniVoice Pro belum lengkap di penyimpanan lokal. Unduh terlebih dahulu di Model Manager.'), { code: 'models-gone' }));
+              return;
+            }
+            worker.postMessage({ type: 'start-download' });
+            return;
+          }
+          if (msg.type === 'progress') {
+            let percent = null;
+            if (msg.totalBytes && msg.loadedBytes != null) {
+              percent = Math.min(99, Math.round((msg.loadedBytes / msg.totalBytes) * 100));
+            }
+            onStatus?.({
+              stage: msg.stage || 'loading',
+              percent,
+              loadedBytes: msg.loadedBytes,
+              totalBytes: msg.totalBytes,
+              detail: msg.detail || 'Memuat OmniVoice...',
+            });
+            return;
+          }
+          if (msg.type === 'ready') {
+            worker.removeEventListener('message', onMsg);
+            worker.onerror = null;
+            this.omniReady = true;
+            this.omniBackend = msg.backend;
+            worker.addEventListener('message', (ev) => {
+              if (ev.data?.type === 'error' && ev.data?.code === 'gpu-lost') {
+                this.unload('omnivoice');
+              }
+            });
+            resolve({ backend: msg.backend, encoderCached: msg.encoderCached });
+            return;
+          }
+          if (msg.type === 'error') {
+            worker.removeEventListener('message', onMsg);
+            this.omniReady = false;
+            reject(Object.assign(new Error(msg.message || 'Gagal memuat OmniVoice'), { code: msg.code }));
+          }
+        };
+
+        worker.addEventListener('message', onMsg);
+        worker.postMessage({
+          type: 'init',
+          modelBaseUrl: HF_OMNIVOICE_BASE,
+          forceCPU,
+          confirmDownload: false,
+          lowMemory: this.capabilities.lowMemory,
+          probeBytes: 0,
+          localOnly,
+        });
       });
-    });
+
+      this._setRuntime('omnivoice-core', 'active');
+      return res;
+    } catch (err) {
+      this.unload('omnivoice');
+      throw err;
+    }
   }
 
   async synthesizeOmniVoice({
@@ -347,20 +369,21 @@ export class EngineManager {
     onProgress,
   }) {
     this.activeSynthesisAbort = false;
-    await this.ensureOmniVoiceReady({ onStatus: onProgress });
+    await this.ensureOmniVoiceReady({ localOnly: true, onStatus: onProgress });
 
     const chunks = chunkText(text, refTokens && refText ? { refText, refTokens: Math.floor(refTokens.length / 8) } : {});
     const items = chunks.length > 0 ? chunks : [{ text: text.trim(), pauseAfter: 0 }];
     const audioPieces = [];
     const t0 = performance.now();
 
-    // If a saved neural cloned voice is passed, reuse its exact reference for every chunk
     let chainedTokens = refTokens ? new Int32Array(refTokens) : null;
-    let chainedText = refTokens ? (refText || null) : null;
+    let chainedText = refTokens ? refText || null : null;
     let chainedRateTokens = null;
 
     for (let i = 0; i < items.length; i++) {
-      if (this.activeSynthesisAbort) throw new Error('Dibatalkan oleh pengguna.');
+      if (this.activeSynthesisAbort) {
+        throw Object.assign(new Error('Dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' });
+      }
 
       const chunk = items[i];
       const jobId = ++this.jobSeq;
@@ -368,9 +391,7 @@ export class EngineManager {
       onProgress?.({
         stage: 'generating',
         percent: Math.round((i / items.length) * 100),
-        detail: items.length > 1
-          ? `OmniVoice: bagian ${i + 1}/${items.length}...`
-          : 'OmniVoice sedang menghasilkan suara...',
+        detail: items.length > 1 ? `OmniVoice: bagian ${i + 1}/${items.length}...` : 'OmniVoice sedang menghasilkan suara...',
       });
 
       const res = await new Promise((resolve, reject) => {
@@ -383,14 +404,17 @@ export class EngineManager {
               const frac = (i + msg.step / totalSteps) / items.length;
               pct = Math.min(99, Math.round(frac * 100));
             }
-            const stepLabel = msg.step && totalSteps
-              ? `Langkah ${msg.step}/${totalSteps}`
-              : (msg.detail || 'Memproses...');
+            const stepLabel = msg.step && totalSteps ? `Langkah ${msg.step}/${totalSteps}` : msg.detail || 'Memproses...';
             onProgress?.({
               stage: msg.stage || 'generating',
               percent: pct,
               detail: items.length > 1 ? `Bagian ${i + 1}/${items.length} • ${stepLabel}` : stepLabel,
             });
+            return;
+          }
+          if (msg.type === 'error' && msg.code === 'gpu-lost') {
+            this.omniWorker?.removeEventListener('message', handler);
+            reject(Object.assign(new Error(msg.message), { code: 'gpu-lost' }));
             return;
           }
           if (msg.jobId !== undefined && msg.jobId !== jobId) return;
@@ -399,22 +423,21 @@ export class EngineManager {
             resolve(msg);
           } else if (msg.type === 'cancelled') {
             this.omniWorker.removeEventListener('message', handler);
-            reject(new Error('Dibatalkan oleh pengguna.'));
+            reject(Object.assign(new Error('Dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' }));
           } else if (msg.type === 'error') {
             this.omniWorker.removeEventListener('message', handler);
-            reject(new Error(msg.message || 'OmniVoice synthesis gagal'));
+            reject(Object.assign(new Error(msg.message || 'OmniVoice synthesis gagal'), { code: msg.code }));
           }
         };
 
         this.omniWorker.addEventListener('message', handler);
         const refCopy = chainedTokens ? new Int32Array(chainedTokens) : null;
-        // OmniVoice natively detects language from text when lang is null (VocoLoco standard).
         this.omniWorker.postMessage({
           type: 'synthesize',
           jobId,
           text: chunk.text,
           lang: null,
-          instruct: refCopy ? null : (instruct || null),
+          instruct: refCopy ? null : instruct || null,
           refTokens: refCopy,
           refText: refCopy ? chainedText : null,
           refRateTokens: chainedRateTokens,
@@ -454,15 +477,44 @@ export class EngineManager {
     };
   }
 
-  // ─── Phase 6: Isolated Neural Voice Encoder (HiggsAudioV2, ~622 MB) ────────
-
-  async encodeVoiceReference(pcm24k, onProgress) {
-    if (!this.capabilities.hasWebGPU) {
-      throw new Error('Neural Voice Cloning (HiggsAudioV2) membutuhkan WebGPU. Gunakan mode Acoustic Clone (ArboTTS) di perangkat ini.');
+  async encodeVoiceReference(pcm24k, onProgress, { localOnly = true } = {}) {
+    if (!this.capabilities.canRunOmniVoiceWebGPU) {
+      if (this.capabilities.lowMemory) {
+        throw Object.assign(
+          new Error('Neural Voice Cloning (HiggsAudioV2) di HP membutuhkan WebGPU shader-f16. Gunakan Acoustic Fast (ArboTTS).'),
+          { code: 'encoder-unavailable' }
+        );
+      }
+      await this.ensureOmniVoiceReady({ localOnly, onStatus: onProgress });
+      const requestId = ++this.jobSeq;
+      this._setRuntime('higgs-audio-encoder', 'active');
+      try {
+        return await new Promise((resolve, reject) => {
+          const handler = (e) => {
+            const msg = e.data;
+            if (msg.type === 'progress') {
+              onProgress?.({ stage: msg.stage || 'encoding', percent: null, detail: msg.detail || 'Mengekstrak embedding (ONNX)...' });
+              return;
+            }
+            if (msg.requestId !== requestId) return;
+            this.omniWorker.removeEventListener('message', handler);
+            if (msg.type === 'encoded') {
+              resolve({ tokens: msg.tokens, tokenCount: msg.tokenCount, numCodebooks: msg.numCodebooks, duration: msg.duration });
+            } else if (msg.type === 'encode-error') {
+              reject(Object.assign(new Error(msg.message), { code: msg.code }));
+            }
+          };
+          this.omniWorker.addEventListener('message', handler);
+          const copy = new Float32Array(pcm24k);
+          this.omniWorker.postMessage({ type: 'encode-reference', requestId, refAudio: copy }, [copy.buffer]);
+        });
+      } finally {
+        this._setRuntime('higgs-audio-encoder', null);
+      }
     }
 
-    // RAM safety for iPhone: unload TTS & ASR workers before loading the 622 MB encoder
     this.unload('all');
+    this._setRuntime('higgs-audio-encoder', 'loading');
 
     const id = ++this.jobSeq;
     const worker = new Worker('./workers/encoder-worker.js', { type: 'module' });
@@ -470,49 +522,42 @@ export class EngineManager {
 
     try {
       return await new Promise((resolve, reject) => {
-        worker.onerror = (err) => reject(new Error(err?.message || 'Encoder worker error'));
+        worker.onerror = (err) =>
+          reject(Object.assign(new Error(err?.message || 'Encoder worker error'), { code: 'worker-crashed' }));
         worker.onmessage = (e) => {
           const msg = e.data;
           if (msg.type === 'progress') {
+            if (msg.stage === 'encoding') this._setRuntime('higgs-audio-encoder', 'active');
             let pct = null;
             if (msg.totalBytes && msg.loadedBytes != null) {
               pct = Math.min(99, Math.round((msg.loadedBytes / msg.totalBytes) * 100));
             }
-            onProgress?.({
-              stage: msg.stage || 'encoding',
-              percent: pct,
-              detail: msg.detail || 'Mengekstrak embedding suara...',
-            });
+            onProgress?.({ stage: msg.stage || 'encoding', percent: pct, detail: msg.detail || 'Mengekstrak embedding suara...' });
           } else if (msg.type === 'encoded' && msg.id === id) {
-            resolve({
-              tokens: msg.tokens, // Int32Array [C*T]
-              tokenCount: msg.tokenCount,
-              numCodebooks: msg.numCodebooks,
-              duration: msg.duration,
-            });
+            resolve({ tokens: msg.tokens, tokenCount: msg.tokenCount, numCodebooks: msg.numCodebooks, duration: msg.duration });
           } else if (msg.type === 'error') {
-            reject(new Error(msg.message || 'Gagal mengekstrak voice embedding'));
+            reject(Object.assign(new Error(msg.message || 'Gagal mengekstrak voice embedding'), { code: msg.code }));
           }
         };
 
         const copy = new Float32Array(pcm24k);
-        worker.postMessage({ type: 'encode', id, pcm: copy, base: HF_OMNIVOICE_BASE }, [copy.buffer]);
+        worker.postMessage({ type: 'encode', id, pcm: copy, base: HF_OMNIVOICE_BASE, localOnly }, [copy.buffer]);
       });
     } finally {
-      // Immediately terminate worker so iOS/WebKit releases all 622 MB GPU memory
       this.unload('encoder');
     }
   }
 
-  // ─── Phase 6: Optional Whisper Large-v3-Turbo ASR (~936 MB) ────────────────
-
-  async transcribeReferenceAudio(pcm16k, onProgress) {
+  async transcribeReferenceAudio(pcm16k, onProgress, { localOnly = true } = {}) {
     if (!this.capabilities.canRunOmniVoiceWebGPU) {
-      throw new Error('Whisper WebGPU membutuhkan dukungan shader-f16. Kamu tetap bisa mengetik transkrip referensi secara manual (hemat 936 MB!).');
+      throw Object.assign(
+        new Error('Whisper WebGPU membutuhkan dukungan shader-f16. Kamu tetap bisa mengetik transkrip referensi secara manual.'),
+        { code: 'no-webgpu' }
+      );
     }
 
-    // RAM safety for iPhone: unload TTS & Encoder workers before loading Whisper
     this.unload('all');
+    this._setRuntime('whisper-large-v3-turbo', 'loading');
 
     const id = ++this.jobSeq;
     const worker = new Worker('./workers/asr-worker.js', { type: 'module' });
@@ -520,10 +565,12 @@ export class EngineManager {
 
     try {
       return await new Promise((resolve, reject) => {
-        worker.onerror = (err) => reject(new Error(err?.message || 'Whisper ASR worker error'));
+        worker.onerror = (err) =>
+          reject(Object.assign(new Error(err?.message || 'Whisper ASR worker error'), { code: 'worker-crashed' }));
         worker.onmessage = (e) => {
           const msg = e.data;
           if (msg.type === 'progress') {
+            if (msg.phase === 'transcribe') this._setRuntime('whisper-large-v3-turbo', 'active');
             let pct = null;
             if (msg.totalBytes && msg.loadedBytes != null) {
               pct = Math.min(99, Math.round((msg.loadedBytes / msg.totalBytes) * 100));
@@ -538,19 +585,13 @@ export class EngineManager {
           } else if (msg.type === 'result' && msg.id === id) {
             resolve({ text: msg.text || '', lang: msg.lang || null });
           } else if (msg.type === 'error') {
-            reject(new Error(msg.message || 'Transkripsi Whisper gagal'));
+            reject(Object.assign(new Error(msg.message || 'Transkripsi Whisper gagal'), { code: msg.code }));
           }
         };
 
         const copy = new Float32Array(pcm16k);
         worker.postMessage(
-          {
-            type: 'transcribe',
-            id,
-            pcm: copy,
-            base: HF_OMNIVOICE_BASE,
-            resident: !this.capabilities.lowMemory,
-          },
+          { type: 'transcribe', id, pcm: copy, base: HF_OMNIVOICE_BASE, resident: !this.capabilities.lowMemory, localOnly },
           [copy.buffer]
         );
       });
@@ -560,10 +601,6 @@ export class EngineManager {
   }
 }
 
-/**
- * Split text for ArboTTS into sentence/paragraph chunks (~240 chars max)
- * while respecting [pause] or [pause 1.5s] tags and double newlines.
- */
 function splitArboText(raw) {
   const cleaned = raw.trim();
   if (!cleaned) return [];
@@ -575,7 +612,6 @@ function splitArboText(raw) {
     const para = paragraphs[p].trim();
     if (!para) continue;
 
-    // Split on [pause] or [pause 1.2s] tags
     const parts = para.split(/(\[pause(?:\s+[\d.]+s?)?\])/gi);
     for (let k = 0; k < parts.length; k++) {
       const part = parts[k].trim();
@@ -584,13 +620,10 @@ function splitArboText(raw) {
       const pauseMatch = part.match(/^\[pause(?:\s+([\d.]+)s?)?\]$/i);
       if (pauseMatch) {
         const sec = pauseMatch[1] ? parseFloat(pauseMatch[1]) : 0.8;
-        if (chunks.length > 0) {
-          chunks[chunks.length - 1].pauseMs = Math.round(sec * 1000);
-        }
+        if (chunks.length > 0) chunks[chunks.length - 1].pauseMs = Math.round(sec * 1000);
         continue;
       }
 
-      // Split long blocks by sentence boundary
       const sentences = part.match(/[^.!?]+[.!?]*\s*/g) || [part];
       let buf = '';
       for (const s of sentences) {
@@ -601,13 +634,11 @@ function splitArboText(raw) {
           buf += s;
         }
       }
-      if (buf.trim()) {
-        chunks.push({ text: buf.trim(), pauseMs: null });
-      }
+      if (buf.trim()) chunks.push({ text: buf.trim(), pauseMs: null });
     }
 
     if (p < paragraphs.length - 1 && chunks.length > 0 && chunks[chunks.length - 1].pauseMs === null) {
-      chunks[chunks.length - 1].pauseMs = 550; // natural paragraph pause
+      chunks[chunks.length - 1].pauseMs = 550;
     }
   }
 

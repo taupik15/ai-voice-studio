@@ -1,90 +1,69 @@
 /**
- * Unified AI Model Manager (Phase 2)
- * - Fetches models externally (jsDelivr/GitHub for ArboTTS, Hugging Face for OmniVoice)
- * - Never stores weights inside the app repository
- * - Progress %, cancel, retry, resume, integrity check, storage inspection, and delete
+ * Unified AI Model Manager V2 (Phases 1–6, 10–13)
+ *
+ * Architecture:
+ *   Download != Install Runtime != Load Model != Generate Audio
+ *
+ * Operations:
+ *   - downloadModel(modelId, opts)    — Pure download-only (NO GPU/ONNX init, NO inference)
+ *   - inspectModel(modelId, opts)     — Per-file chunk & manifest inspection
+ *   - inspectModels(opts)             — Inspect all 4 registered components
+ *   - verifyModel(modelId, opts)      — Deep read/parse/chunk integrity verification
+ *   - cancelModelDownload(modelId)    — Immediate abort + queue removal
+ *   - deleteModel(modelId)            — Independent per-file deletion (never touches other models)
+ *   - migrateLegacyStorage(caps)      — Preserves v1 IndexedDB/OPFS/Cache models safely
+ *   - classifyModelError(err)         — Structured Phase 13 error diagnosis & recovery actions
  */
 
-import { diskUsage, diskHasFiles, clearDisk } from '../workers/model-files.js';
+import {
+  HF_OMNIVOICE_BASE,
+  MODEL_CATALOG,
+  MODEL_STATUS,
+  STATUS_META,
+  IDB_MODEL_DB,
+  IDB_FILE_STORE,
+  IDB_META_STORE,
+  getModelSpec,
+  resolveComponentBackend,
+} from './model-registry.js';
+import { validateJsonStructure } from '../workers/model-files.js';
 
-export const HF_OMNIVOICE_BASE = 'https://huggingface.co/Gigsu/vocoloco-onnx/resolve/main';
+export { HF_OMNIVOICE_BASE, MODEL_CATALOG, MODEL_STATUS, STATUS_META, getModelSpec, resolveComponentBackend };
 
-export const MODEL_CATALOG = [
-  {
-    id: 'arbo-paradee-8m',
-    engine: 'arbo',
-    name: 'ArboTTS Paradee-8M (Fast)',
-    badge: 'Direkomendasikan • Ringan',
-    runtime: 'WASM SIMD (CPU)',
-    sizeBytes: 9039345,
-    sizeLabel: '~9.0 MB',
-    languages: ['Indonesia', 'Inggris'],
-    description:
-      'Model TTS INT8 super ringan untuk Bahasa Indonesia & Inggris. Jalan cepat (<50 ms) di iPhone, Android, dan desktop tanpa perlu WebGPU.',
-    license: 'Open Source (ArboTTS / Paradee-8M)',
-    sourceLabel: 'jsDelivr / GitHub (ARBO-TEAM/arbotts-demo)',
-    files: [
-      {
-        key: 'arbo_paradee_8m.onnx',
-        expectedMinBytes: 8500000,
-        urls: [
-          'https://cdn.jsdelivr.net/gh/ARBO-TEAM/arbotts-demo@main/models/arbo_paradee_8m.onnx',
-          'https://raw.githubusercontent.com/ARBO-TEAM/arbotts-demo/main/models/arbo_paradee_8m.onnx',
-        ],
-      },
-      {
-        key: 'arbo_vocab.json',
-        expectedMinBytes: 500,
-        urls: [
-          'https://cdn.jsdelivr.net/gh/ARBO-TEAM/arbotts-demo@main/models/vocab.json',
-          'https://raw.githubusercontent.com/ARBO-TEAM/arbotts-demo/main/models/vocab.json',
-        ],
-      },
-    ],
-  },
-  {
-    id: 'omnivoice-core',
-    engine: 'omnivoice',
-    name: 'OmniVoice Multilingual (Pro)',
-    badge: 'WebGPU • 600+ Bahasa',
-    runtime: 'WebGPU (f16) / ONNX Fallback',
-    sizeBytes: 1255000000,
-    sizeLabel: '~1.2 GB',
-    languages: ['Indonesia', 'Inggris', 'Melayu', 'Jepang', 'Mandarin', 'Spanyol', 'Prancis', 'Hindi'],
-    description:
-      'Model neural diffusion multilingual dari Hugging Face (Gigsu/vocoloco-onnx). Mendukung gaya suara kustom dan zero-shot voice cloning.',
-    license: 'CC BY-NC (Non-Komersial) + Boson Higgs Audio 2',
-    sourceLabel: 'Hugging Face (Gigsu/vocoloco-onnx)',
-    hfBase: HF_OMNIVOICE_BASE,
-  },
-];
+const IDB_VERSION = 2;
+const ARBO_PART_BYTES = 1024 * 1024; // 1 MB resumable chunks for ArboTTS ONNX
 
-// ─── IndexedDB Storage for ArboTTS ──────────────────────────────────────────
-
-const IDB_NAME = 'AIVoiceStudio_Models_v1';
-const IDB_STORE = 'files';
+let dbPromise = null;
 
 function openDb() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(IDB_NAME, 1);
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_MODEL_DB, IDB_VERSION);
     req.onupgradeneeded = (e) => {
       const db = e.target.result;
-      if (!db.objectStoreNames.contains(IDB_STORE)) {
-        db.createObjectStore(IDB_STORE);
+      if (!db.objectStoreNames.contains(IDB_FILE_STORE)) {
+        db.createObjectStore(IDB_FILE_STORE);
+      }
+      if (!db.objectStoreNames.contains(IDB_META_STORE)) {
+        db.createObjectStore(IDB_META_STORE);
       }
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error || new Error('Gagal membuka IndexedDB model'));
+    };
   });
+  return dbPromise;
 }
 
-async function idbGet(key) {
+async function idbGet(storeName, key) {
   try {
     const db = await openDb();
     return await new Promise((resolve) => {
-      const tx = db.transaction(IDB_STORE, 'readonly');
-      const req = tx.objectStore(IDB_STORE).get(key);
-      req.onsuccess = () => resolve(req.result || null);
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).get(key);
+      req.onsuccess = () => resolve(req.result ?? null);
       req.onerror = () => resolve(null);
     });
   } catch {
@@ -92,22 +71,26 @@ async function idbGet(key) {
   }
 }
 
-async function idbPut(key, value) {
+async function idbPut(storeName, key, value) {
   const db = await openDb();
   return await new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, 'readwrite');
-    tx.objectStore(IDB_STORE).put(value, key);
+    const tx = db.transaction(storeName, 'readwrite');
+    tx.objectStore(storeName).put(value, key);
     tx.oncomplete = () => resolve(true);
-    tx.onerror = () => reject(tx.error || new Error('Gagal menulis ke IndexedDB'));
+    tx.onerror = () => {
+      const err = tx.error || new Error('Gagal menulis ke IndexedDB');
+      if (err.name === 'QuotaExceededError') err.code = 'disk-full';
+      reject(err);
+    };
   });
 }
 
-async function idbDelete(key) {
+async function idbDelete(storeName, key) {
   try {
     const db = await openDb();
     return await new Promise((resolve) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      tx.objectStore(IDB_STORE).delete(key);
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).delete(key);
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
     });
@@ -116,175 +99,953 @@ async function idbDelete(key) {
   }
 }
 
-// ─── Active Downloads Registry (for Cancel) ─────────────────────────────────
-
-const activeControllers = new Map();
-
-export function cancelModelDownload(modelId) {
-  const ctrl = activeControllers.get(modelId);
-  if (ctrl) {
-    ctrl.abort();
-    activeControllers.delete(modelId);
-    return true;
+async function idbKeys(storeName) {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).getAllKeys();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
   }
-  return false;
 }
 
-// ─── Fetch with Progress, Fallback Mirrors, & Retry ─────────────────────────
+async function getModelMeta(modelId) {
+  return (await idbGet(IDB_META_STORE, modelId)) || null;
+}
 
-async function fetchWithMirrors(urls, { signal, onProgress, expectedMinBytes = 100 } = {}) {
-  let lastErr = null;
-  for (const url of urls) {
-    for (let attempt = 1; attempt <= 2; attempt++) {
+async function saveModelMeta(modelId, partial) {
+  const prev = (await getModelMeta(modelId)) || { modelId };
+  const next = { ...prev, ...partial, modelId, updatedAt: Date.now() };
+  await idbPut(IDB_META_STORE, modelId, next).catch(() => {});
+  return next;
+}
+
+async function deleteModelMeta(modelId) {
+  await idbDelete(IDB_META_STORE, modelId);
+}
+
+// ─── Dedicated Download-Only Worker Bridge ──────────────────────────────────
+
+let dlWorker = null;
+let dlSeq = 0;
+const pendingWorkerReqs = new Map();
+
+function ensureDownloadWorker() {
+  if (dlWorker) return dlWorker;
+  dlWorker = new Worker('./workers/model-download-worker.js', { type: 'module' });
+  dlWorker.onmessage = (e) => {
+    const msg = e.data;
+    if (!msg) return;
+    if (msg.type === 'progress') {
+      const req = pendingWorkerReqs.get(msg.requestId);
+      req?.onProgress?.(msg);
+      return;
+    }
+    if (msg.requestId && pendingWorkerReqs.has(msg.requestId)) {
+      const req = pendingWorkerReqs.get(msg.requestId);
+      pendingWorkerReqs.delete(msg.requestId);
+      if (msg.type === 'error') {
+        const err = new Error(msg.message || 'Download worker error');
+        err.code = msg.code || 'download-failed';
+        err.status = msg.status || null;
+        if (err.code === 'aborted') err.name = 'AbortError';
+        req.reject(err);
+      } else {
+        req.resolve(msg);
+      }
+    }
+  };
+  dlWorker.onerror = (err) => {
+    const wrapped = Object.assign(
+      new Error(`Download worker berhenti tak terduga: ${err?.message || 'Worker error'}`),
+      { code: 'worker-crashed' }
+    );
+    for (const [id, req] of pendingWorkerReqs.entries()) {
+      pendingWorkerReqs.delete(id);
+      req.reject(wrapped);
+    }
+    try { dlWorker?.terminate(); } catch { /* ignore */ }
+    dlWorker = null;
+  };
+  return dlWorker;
+}
+
+function callDownloadWorker(payload, { onProgress = null } = {}) {
+  const worker = ensureDownloadWorker();
+  const requestId = ++dlSeq;
+  return new Promise((resolve, reject) => {
+    pendingWorkerReqs.set(requestId, { resolve, reject, onProgress, modelId: payload.modelId });
+    worker.postMessage({ ...payload, requestId });
+  });
+}
+
+// ─── Phase 13: Error Classification & Recovery Guidance ─────────────────────
+
+export function classifyModelError(err) {
+  const msg = String(err?.message || err || 'Terjadi kesalahan tidak dikenal');
+  const code = err?.code || '';
+  const status = err?.status || (msg.match(/HTTP\s+(\d{3})/) ? parseInt(msg.match(/HTTP\s+(\d{3})/)[1], 10) : null);
+
+  if (err?.name === 'AbortError' || code === 'aborted') {
+    return {
+      code: 'aborted',
+      title: 'Unduhan Dibatalkan',
+      message: 'Proses unduhan dihentikan. Bagian yang sudah tersimpan tetap aman.',
+      recovery: 'Klik "Lanjutkan" kapan saja untuk meneruskan unduhan dari posisi terakhir.',
+    };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      code: 'offline',
+      title: 'Koneksi Terputus (Offline)',
+      message: 'Perangkat sedang offline sehingga file dari internet tidak dapat diunduh.',
+      recovery: 'Sambungkan kembali internet lalu klik "Lanjutkan", atau gunakan model yang sudah berstatus Siap Digunakan.',
+    };
+  }
+  if (code === 'disk-full' || err?.name === 'QuotaExceededError' || /quota|space|disk-full|penuh/i.test(msg)) {
+    return {
+      code: 'disk-full',
+      title: 'Penyimpanan Browser Penuh',
+      message: 'Ruang penyimpanan browser tidak mencukupi untuk menulis sisa file model.',
+      recovery: 'Hapus model besar yang tidak dipakai (misal Whisper atau Encoder) atau kosongkan ruang perangkat, lalu coba lagi.',
+    };
+  }
+  if (status === 403) {
+    return {
+      code: 'http-403',
+      title: 'Akses Ditolak (HTTP 403)',
+      message: 'Sumber model menolak permintaan (HTTP 403).',
+      recovery: 'Periksa koneksi/VPN atau coba ulangi beberapa saat lagi.',
+    };
+  }
+  if (status === 404) {
+    return {
+      code: 'http-404',
+      title: 'File Model Tidak Ditemukan (HTTP 404)',
+      message: 'Salah satu file model tidak ditemukan di server sumber (HTTP 404).',
+      recovery: 'Coba lagi nanti atau periksa apakah sumber Hugging Face/CDN sedang diperbarui.',
+    };
+  }
+  if (status === 429) {
+    return {
+      code: 'http-429',
+      title: 'Batas Permintaan Tercapai (HTTP 429)',
+      message: 'Server Hugging Face/CDN sedang membatasi permintaan sementara (HTTP 429).',
+      recovery: 'Tunggu 30–60 detik lalu klik "Lanjutkan". Bagian yang sudah terunduh tidak hilang.',
+    };
+  }
+  if (status && status >= 500) {
+    return {
+      code: 'http-5xx',
+      title: `Gangguan Server Sumber (HTTP ${status})`,
+      message: `Server model mengalami gangguan sementara (HTTP ${status}).`,
+      recovery: 'Coba klik "Lanjutkan" beberapa saat lagi.',
+    };
+  }
+  if (/timed out|timeout/i.test(msg)) {
+    return {
+      code: 'timeout',
+      title: 'Koneksi ke Server Lambat / Timeout',
+      message: 'Respon dari Hugging Face/CDN terlalu lama.',
+      recovery: 'Gunakan koneksi Wi-Fi stabil lalu klik "Lanjutkan" untuk melanjutkan dari chunk terakhir.',
+    };
+  }
+  if (code === 'models-gone' || err?.name === 'NotFoundError') {
+    return {
+      code: 'models-gone',
+      title: 'File Model Hilang / Terhapus oleh Browser',
+      message: 'Sebagian atau seluruh file model di penyimpanan browser sudah dibersihkan oleh sistem/iOS.',
+      recovery: 'Klik "Verifikasi" atau "Unduh Ulang" di Model Manager untuk memulihkan file yang hilang.',
+    };
+  }
+  if (code === 'gpu-lost' || /device lost|GPU stopped/i.test(msg)) {
+    return {
+      code: 'gpu-lost',
+      title: 'Perangkat GPU Terputus (WebGPU Device Lost)',
+      message: 'Sistem mengambil kembali memori GPU (umum terjadi di HP saat memori penuh).',
+      recovery: 'Klik "Unload RAM", tutup tab lain, lalu muat ulang model. File di storage tidak terhapus.',
+    };
+  }
+  if (code === 'no-engine' || code === 'no-webgpu' || code === 'encoder-unavailable' || /shader-f16/i.test(msg)) {
+    return {
+      code: 'incompatible',
+      title: 'Fitur WebGPU shader-f16 Tidak Didukung',
+      message: msg,
+      recovery: 'Gunakan ArboTTS Fast (9 MB) dan Acoustic Fast Cloning yang berjalan lancar di semua perangkat.',
+    };
+  }
+  if (code === 'worker-crashed') {
+    return {
+      code: 'worker-crashed',
+      title: 'Worker Terhenti',
+      message: msg,
+      recovery: 'Muat ulang halaman atau coba ulangi proses; unduhan parsial akan dilanjutkan otomatis.',
+    };
+  }
+  if (code === 'verify-failed' || /integritas|rusak|corrupt|short read|terpotong/i.test(msg)) {
+    return {
+      code: 'verify-failed',
+      title: 'Verifikasi Integritas Gagal',
+      message: msg,
+      recovery: 'Klik "Unduh Ulang" atau "Lanjutkan" untuk memperbaiki chunk/file yang rusak.',
+    };
+  }
+  if (code === 'storage-unavailable' || /IndexedDB|Cache API|OPFS/i.test(msg)) {
+    return {
+      code: 'storage-error',
+      title: 'Penyimpanan Browser Tidak Tersedia',
+      message: msg,
+      recovery: 'Pastikan browser tidak dalam mode Private/Incognito yang memblokir penyimpanan permanen.',
+    };
+  }
+  if (/Failed to fetch|NetworkError|Load failed/i.test(msg)) {
+    return {
+      code: 'network-error',
+      title: 'Koneksi Jaringan Bermasalah',
+      message: 'Gagal terhubung ke server model (CDN / Hugging Face).',
+      recovery: 'Periksa koneksi internet Anda lalu klik "Lanjutkan".',
+    };
+  }
+
+  return {
+    code: code || 'unknown',
+    title: 'Proses Gagal',
+    message: msg,
+    recovery: 'Coba ulangi kembali atau periksa Diagnostik Perangkat di menu Models & Settings.',
+  };
+}
+
+// ─── Active Downloads & Controlled Download Queue (Phase 2 & 11) ────────────
+
+const activeArboControllers = new Map();
+const activeDownloads = new Map();
+const downloadQueue = [];
+let isQueueProcessing = false;
+const stateListeners = new Set();
+
+export function onModelStateChange(fn) {
+  stateListeners.add(fn);
+  return () => stateListeners.delete(fn);
+}
+
+function notifyStateChange(modelId, patch = {}) {
+  for (const fn of stateListeners) {
+    try { fn(modelId, patch); } catch { /* ignore */ }
+  }
+}
+
+export function getDownloadQueueState() {
+  return {
+    active: [...activeDownloads.entries()].map(([id, info]) => ({ modelId: id, ...info })),
+    queued: downloadQueue.filter((q) => !q.cancelled).map((q) => q.modelId),
+  };
+}
+
+export function isModelDownloading(modelId) {
+  return activeDownloads.has(modelId) || downloadQueue.some((q) => !q.cancelled && q.modelId === modelId);
+}
+
+export function cancelModelDownload(modelId) {
+  let cancelled = false;
+
+  for (const item of downloadQueue) {
+    if (item.modelId === modelId && !item.cancelled) {
+      item.cancelled = true;
+      item.reject(Object.assign(new Error('Unduhan dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' }));
+      cancelled = true;
+    }
+  }
+
+  const arboCtrl = activeArboControllers.get(modelId);
+  if (arboCtrl) {
+    arboCtrl.abort();
+    activeArboControllers.delete(modelId);
+    cancelled = true;
+  }
+
+  if (dlWorker && activeDownloads.has(modelId) && modelId !== 'arbo-paradee-8m') {
+    dlWorker.postMessage({ type: 'cancel', modelId });
+    cancelled = true;
+  }
+
+  if (cancelled) {
+    activeDownloads.delete(modelId);
+    notifyStateChange(modelId, { status: MODEL_STATUS.PARTIAL });
+  }
+  return cancelled;
+}
+
+// ─── Phase 3: Independent ArboTTS Download with Chunked Resume & Validation ─
+
+const arboPartKey = (fileId, idx) => `${fileId}::part::${idx}`;
+const arboPartialMetaKey = (fileId) => `${fileId}::partial-meta`;
+
+async function cleanupArboPartials(fileId) {
+  const keys = await idbKeys(IDB_FILE_STORE);
+  const prefix = `${fileId}::part::`;
+  for (const k of keys) {
+    if (typeof k === 'string' && (k.startsWith(prefix) || k === arboPartialMetaKey(fileId))) {
+      await idbDelete(IDB_FILE_STORE, k);
+    }
+  }
+}
+
+async function inspectArboPartialBytes(fileId) {
+  const pmeta = await idbGet(IDB_FILE_STORE, arboPartialMetaKey(fileId));
+  if (!pmeta || !pmeta.totalBytes || !pmeta.partCount) {
+    return { partialBytes: 0, totalBytes: 0, doneParts: 0, totalParts: 0 };
+  }
+  let doneParts = 0;
+  let partialBytes = 0;
+  for (let i = 0; i < pmeta.partCount; i++) {
+    const chunk = await idbGet(IDB_FILE_STORE, arboPartKey(fileId, i));
+    if (chunk && chunk.byteLength > 0) {
+      doneParts++;
+      partialBytes += chunk.byteLength;
+    }
+  }
+  return { partialBytes, totalBytes: pmeta.totalBytes, doneParts, totalParts: pmeta.partCount };
+}
+
+async function downloadArboFileResumable(file, { signal, onProgress }) {
+  const existing = await idbGet(IDB_FILE_STORE, file.id);
+  if (existing && existing.byteLength >= (file.expectedMinBytes || 100)) {
+    if (file.kind === 'json') {
       try {
-        const resp = await fetch(url, { signal, mode: 'cors' });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status} (${url})`);
+        const parsed = JSON.parse(new TextDecoder().decode(existing));
+        if (validateJsonStructure(parsed, file.jsonType).ok) {
+          onProgress?.(existing.byteLength, existing.byteLength);
+          return existing;
+        }
+      } catch { /* re-download */ }
+    } else {
+      onProgress?.(existing.byteLength, existing.byteLength);
+      return existing;
+    }
+  }
 
-        const contentLen = parseInt(resp.headers.get('Content-Length') || '0', 10);
-        if (!resp.body) {
-          const buf = await resp.arrayBuffer();
-          if (buf.byteLength < expectedMinBytes) {
-            throw new Error(`File terpotong (${buf.byteLength} bytes)`);
+  let lastErr = null;
+  for (const url of file.urls) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      if (signal?.aborted) {
+        throw Object.assign(new Error('Unduhan dibatalkan.'), { name: 'AbortError', code: 'aborted' });
+      }
+      try {
+        if (file.kind === 'onnx') {
+          let totalSize = 0;
+          const headResp = await fetch(url, { method: 'HEAD', signal, mode: 'cors' }).catch(() => null);
+          if (headResp?.ok) {
+            totalSize = parseInt(headResp.headers.get('Content-Length') || '0', 10);
           }
-          onProgress?.(buf.byteLength, contentLen || buf.byteLength);
-          return buf;
+
+          if (totalSize >= file.expectedMinBytes) {
+            const numParts = Math.ceil(totalSize / ARBO_PART_BYTES);
+            const pmeta = await idbGet(IDB_FILE_STORE, arboPartialMetaKey(file.id));
+            if (!pmeta || pmeta.totalBytes !== totalSize || pmeta.partCount !== numParts) {
+              await cleanupArboPartials(file.id);
+              await idbPut(IDB_FILE_STORE, arboPartialMetaKey(file.id), { totalBytes: totalSize, partCount: numParts });
+            }
+
+            let loadedBase = 0;
+            const existingParts = new Array(numParts).fill(null);
+            for (let i = 0; i < numParts; i++) {
+              const part = await idbGet(IDB_FILE_STORE, arboPartKey(file.id, i));
+              const expectedPartLen = Math.min(ARBO_PART_BYTES, totalSize - i * ARBO_PART_BYTES);
+              if (part && part.byteLength === expectedPartLen) {
+                existingParts[i] = part;
+                loadedBase += part.byteLength;
+              }
+            }
+            onProgress?.(loadedBase, totalSize);
+
+            let rangeSupported = true;
+            for (let i = 0; i < numParts; i++) {
+              if (existingParts[i]) continue;
+              const start = i * ARBO_PART_BYTES;
+              const expectedLen = Math.min(ARBO_PART_BYTES, totalSize - start);
+              const end = start + expectedLen - 1;
+              const resp = await fetch(url, {
+                signal,
+                mode: 'cors',
+                headers: { Range: `bytes=${start}-${end}` },
+              });
+              if (resp.status === 200) {
+                rangeSupported = false;
+                const fullBuf = await streamFullResponse(resp, totalSize, signal, (got, tot) => onProgress?.(got, tot));
+                if (fullBuf.byteLength < file.expectedMinBytes) {
+                  throw new Error(`File terpotong (${fullBuf.byteLength} bytes)`);
+                }
+                await idbPut(IDB_FILE_STORE, file.id, fullBuf);
+                await cleanupArboPartials(file.id);
+                return fullBuf;
+              }
+              if (resp.status !== 206) {
+                const err = new Error(`HTTP ${resp.status} (${url})`);
+                err.status = resp.status;
+                throw err;
+              }
+              const partBuf = await streamFullResponse(resp, expectedLen, signal, (got) => {
+                onProgress?.(loadedBase + got, totalSize);
+              });
+              if (partBuf.byteLength !== expectedLen) {
+                throw new Error(`Chunk ${i + 1}/${numParts} terpotong (${partBuf.byteLength}/${expectedLen})`);
+              }
+              await idbPut(IDB_FILE_STORE, arboPartKey(file.id, i), partBuf);
+              existingParts[i] = partBuf;
+              loadedBase += partBuf.byteLength;
+              onProgress?.(loadedBase, totalSize);
+            }
+
+            if (rangeSupported) {
+              const out = new Uint8Array(totalSize);
+              let off = 0;
+              for (let i = 0; i < numParts; i++) {
+                const u8 = new Uint8Array(existingParts[i]);
+                out.set(u8, off);
+                off += u8.byteLength;
+              }
+              await idbPut(IDB_FILE_STORE, file.id, out.buffer);
+              await cleanupArboPartials(file.id);
+              return out.buffer;
+            }
+          }
         }
 
-        const reader = resp.body.getReader();
-        const chunks = [];
-        let loaded = 0;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          chunks.push(value);
-          loaded += value.byteLength;
-          onProgress?.(loaded, contentLen || loaded);
+        const resp = await fetch(url, { signal, mode: 'cors' });
+        if (!resp.ok) {
+          const err = new Error(`HTTP ${resp.status} (${url})`);
+          err.status = resp.status;
+          throw err;
         }
-
-        const out = new Uint8Array(loaded);
-        let offset = 0;
-        for (const chunk of chunks) {
-          out.set(chunk, offset);
-          offset += chunk.byteLength;
+        const contentLen = parseInt(resp.headers.get('Content-Length') || '0', 10);
+        const buf = await streamFullResponse(resp, contentLen, signal, (got, tot) => onProgress?.(got, tot));
+        if (buf.byteLength < (file.expectedMinBytes || 100)) {
+          throw new Error(`Integritas file gagal: ukuran hanya ${buf.byteLength} bytes`);
         }
-
-        if (out.byteLength < expectedMinBytes) {
-          throw new Error(`Integritas file gagal: ukuran hanya ${out.byteLength} bytes`);
+        if (file.kind === 'json') {
+          const parsed = JSON.parse(new TextDecoder().decode(buf));
+          const check = validateJsonStructure(parsed, file.jsonType);
+          if (!check.ok) throw new Error(check.reason);
         }
-
-        return out.buffer;
+        await idbPut(IDB_FILE_STORE, file.id, buf);
+        return buf;
       } catch (err) {
-        if (err.name === 'AbortError') throw err;
+        if (err.name === 'AbortError' || err.code === 'aborted' || err.code === 'disk-full') throw err;
         lastErr = err;
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 900));
-        }
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 900));
       }
     }
   }
-  throw lastErr || new Error('Gagal mengunduh model dari semua mirror');
+  throw lastErr || new Error(`Gagal mengunduh ${file.name} dari semua mirror`);
 }
 
-// ─── Public Model Operations ────────────────────────────────────────────────
+async function streamFullResponse(resp, knownTotal, signal, onProgress) {
+  if (!resp.body) {
+    const ab = await resp.arrayBuffer();
+    onProgress?.(ab.byteLength, knownTotal || ab.byteLength);
+    return ab;
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  while (true) {
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => {});
+      throw Object.assign(new Error('Unduhan dibatalkan.'), { name: 'AbortError', code: 'aborted' });
+    }
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.byteLength;
+    onProgress?.(loaded, knownTotal || loaded);
+  }
+  const out = new Uint8Array(loaded);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out.buffer;
+}
 
 export async function getArboModelData() {
   const [onnx, vocabBytes] = await Promise.all([
-    idbGet('arbo_paradee_8m.onnx'),
-    idbGet('arbo_vocab.json'),
+    idbGet(IDB_FILE_STORE, 'arbo_paradee_8m.onnx'),
+    idbGet(IDB_FILE_STORE, 'arbo_vocab.json'),
   ]);
   if (!onnx || !vocabBytes) return null;
-  const vocab = JSON.parse(new TextDecoder().decode(vocabBytes));
-  return { modelBuffer: onnx, vocab };
+  if (onnx.byteLength < 8500000) return null;
+  try {
+    const vocab = JSON.parse(new TextDecoder().decode(vocabBytes));
+    if (!validateJsonStructure(vocab, 'arbo-vocab').ok) return null;
+    return { modelBuffer: onnx, vocab };
+  } catch {
+    return null;
+  }
 }
 
-export async function downloadArboModel(onProgress) {
-  const spec = MODEL_CATALOG.find((m) => m.id === 'arbo-paradee-8m');
+async function runArboDownloadOnly(onProgress) {
+  const spec = getModelSpec('arbo-paradee-8m');
   const controller = new AbortController();
-  activeControllers.set(spec.id, controller);
+  activeArboControllers.set(spec.id, controller);
 
   try {
-    const totalExpected = spec.sizeBytes;
+    const totalExpected = spec.estimatedBytes;
+    const fileSizes = {};
     let completedBase = 0;
 
     for (const file of spec.files) {
-      const buf = await fetchWithMirrors(file.urls, {
+      const buf = await downloadArboFileResumable(file, {
         signal: controller.signal,
-        expectedMinBytes: file.expectedMinBytes,
         onProgress: (loaded, total) => {
           const currentLoaded = completedBase + loaded;
           const denom = Math.max(totalExpected, completedBase + total);
           const pct = Math.min(99, Math.round((currentLoaded / denom) * 100));
-          onProgress?.({
+          const payload = {
+            modelId: spec.id,
+            stage: 'downloading',
             loadedBytes: currentLoaded,
             totalBytes: denom,
             percent: pct,
-            detail: `Mengunduh ${file.key}...`,
-          });
+            detail: `Mengunduh ${file.name}...`,
+          };
+          activeDownloads.set(spec.id, payload);
+          onProgress?.(payload);
         },
       });
-
-      await idbPut(file.key, buf);
+      fileSizes[file.id] = buf.byteLength;
       completedBase += buf.byteLength;
     }
 
     onProgress?.({
+      modelId: spec.id,
+      stage: 'verifying',
+      loadedBytes: completedBase,
+      totalBytes: completedBase,
+      percent: 99,
+      detail: 'Memverifikasi ONNX & vocabulary ArboTTS...',
+    });
+
+    const verified = await verifyArboLocal();
+    if (!verified.verified) {
+      throw Object.assign(new Error(verified.reason || 'Verifikasi ArboTTS gagal'), { code: 'verify-failed' });
+    }
+
+    await saveModelMeta(spec.id, {
+      packageKey: 'idb',
+      fileSizes,
+      verifiedAt: Date.now(),
+      lastError: null,
+    });
+
+    onProgress?.({
+      modelId: spec.id,
+      stage: 'done',
       loadedBytes: completedBase,
       totalBytes: completedBase,
       percent: 100,
-      detail: 'Model terverifikasi & tersimpan di browser',
+      detail: 'ArboTTS terverifikasi & siap digunakan',
     });
 
-    return await getArboModelData();
+    return verified;
   } finally {
-    activeControllers.delete(spec.id);
+    activeArboControllers.delete(spec.id);
   }
 }
 
-export async function inspectModels() {
-  // 1. Check ArboTTS in IndexedDB
-  const [arboOnnx, arboVocab] = await Promise.all([
-    idbGet('arbo_paradee_8m.onnx'),
-    idbGet('arbo_vocab.json'),
-  ]);
-  const arboInstalled = !!(arboOnnx && arboVocab && arboOnnx.byteLength > 8500000);
-  const arboBytes = (arboOnnx?.byteLength || 0) + (arboVocab?.byteLength || 0);
+export async function downloadArboModel(onProgress) {
+  await downloadModel('arbo-paradee-8m', { onProgress });
+  return await getArboModelData();
+}
 
-  // 2. Check OmniVoice in OPFS + Cache API
-  let omniBytes = await diskUsage().catch(() => 0);
-  let omniHasDisk = await diskHasFiles().catch(() => false);
-  let omniCacheBytes = 0;
+async function inspectArboLocal({ deepVerify = false } = {}) {
+  const spec = getModelSpec('arbo-paradee-8m');
+  const meta = await getModelMeta(spec.id);
+  const fileReports = [];
+  let totalExpected = 0;
+  let totalVerified = 0;
+  let completeFiles = 0;
+  let anyStored = false;
+  let anyCorrupted = false;
+  let firstReason = null;
+
+  for (const f of spec.files) {
+    const buf = await idbGet(IDB_FILE_STORE, f.id);
+    const exp = meta?.fileSizes?.[f.id] || f.expectedBytes || f.expectedMinBytes;
+    totalExpected += exp;
+
+    if (buf && buf.byteLength >= (f.expectedMinBytes || 100)) {
+      let ok = true;
+      let reason = null;
+      if (deepVerify) {
+        if (f.kind === 'json') {
+          try {
+            const parsed = JSON.parse(new TextDecoder().decode(buf));
+            const check = validateJsonStructure(parsed, f.jsonType);
+            if (!check.ok) {
+              ok = false;
+              reason = check.reason;
+            }
+          } catch {
+            ok = false;
+            reason = 'File vocab.json rusak / tidak bisa diparse';
+          }
+        } else if (f.kind === 'onnx') {
+          const view = new Uint8Array(buf, 0, Math.min(32, buf.byteLength));
+          if (view.every((b) => b === 0)) {
+            ok = false;
+            reason = 'Header file ONNX kosong / rusak';
+          }
+        }
+      }
+
+      if (ok) {
+        completeFiles++;
+        totalVerified += buf.byteLength;
+        anyStored = true;
+      } else {
+        anyCorrupted = true;
+        anyStored = true;
+        if (!firstReason) firstReason = reason;
+      }
+
+      fileReports.push({
+        id: f.id,
+        name: f.name,
+        storage: 'indexeddb',
+        expectedBytes: buf.byteLength,
+        actualBytes: buf.byteLength,
+        verifiedBytes: ok ? buf.byteLength : 0,
+        totalParts: 1,
+        doneParts: ok ? 1 : 0,
+        missingParts: ok ? 0 : 1,
+        complete: ok,
+        verified: ok,
+        corrupted: !ok,
+        reason,
+      });
+    } else if (f.kind === 'onnx') {
+      const partInfo = await inspectArboPartialBytes(f.id);
+      const hasPart = partInfo.partialBytes > 0;
+      if (hasPart) anyStored = true;
+      totalVerified += partInfo.partialBytes;
+      const totParts = partInfo.totalParts || Math.ceil(exp / ARBO_PART_BYTES);
+      fileReports.push({
+        id: f.id,
+        name: f.name,
+        storage: hasPart ? 'indexeddb' : 'none',
+        expectedBytes: partInfo.totalBytes || exp,
+        actualBytes: partInfo.partialBytes,
+        verifiedBytes: partInfo.partialBytes,
+        totalParts: totParts,
+        doneParts: partInfo.doneParts,
+        missingParts: totParts - partInfo.doneParts,
+        complete: false,
+        verified: false,
+        corrupted: !!(buf && buf.byteLength > 0 && buf.byteLength < f.expectedMinBytes),
+        reason: hasPart ? `Unduhan parsial (${partInfo.doneParts}/${totParts} bagian)` : null,
+      });
+    } else {
+      fileReports.push({
+        id: f.id,
+        name: f.name,
+        storage: 'none',
+        expectedBytes: exp,
+        actualBytes: 0,
+        verifiedBytes: 0,
+        totalParts: 1,
+        doneParts: 0,
+        missingParts: 1,
+        complete: false,
+        verified: false,
+        corrupted: false,
+        reason: null,
+      });
+    }
+  }
+
+  const allComplete = completeFiles === spec.files.length;
+  return {
+    modelId: spec.id,
+    packageKey: 'idb',
+    allComplete,
+    verified: deepVerify ? allComplete && !anyCorrupted : allComplete && !!meta?.verifiedAt,
+    anyStored,
+    anyCorrupted,
+    expectedBytes: totalExpected,
+    verifiedBytes: totalVerified,
+    fileCount: spec.files.length,
+    completeFiles,
+    storages: anyStored ? ['indexeddb'] : [],
+    files: fileReports,
+    reason: firstReason,
+  };
+}
+
+async function verifyArboLocal() {
+  return inspectArboLocal({ deepVerify: true });
+}
+
+// ─── Unified Public Model Operations (Phase 2) ──────────────────────────────
+
+export function downloadModel(modelId, { capabilities = null, onProgress = null } = {}) {
+  const spec = getModelSpec(modelId);
+  if (!spec) return Promise.reject(new Error(`Model tidak dikenal: ${modelId}`));
+
+  const compat = resolveComponentBackend(modelId, capabilities);
+  if (!compat.compatible) {
+    return Promise.reject(Object.assign(new Error(compat.reason || 'Perangkat tidak kompatibel'), { code: 'incompatible' }));
+  }
+
+  if (isModelDownloading(modelId)) {
+    return Promise.reject(new Error(`${spec.shortName} sudah sedang dalam proses/antrean unduhan.`));
+  }
+
+  return new Promise((resolve, reject) => {
+    downloadQueue.push({
+      modelId,
+      capabilities,
+      packageKey: compat.packageKey,
+      onProgress,
+      resolve,
+      reject,
+      cancelled: false,
+    });
+    notifyStateChange(modelId, { queued: true });
+    processDownloadQueue();
+  });
+}
+
+async function processDownloadQueue() {
+  if (isQueueProcessing) return;
+  isQueueProcessing = true;
+
   try {
-    const cache = await caches.open('omnivoice-models-v1');
-    const keys = await cache.keys();
-    for (const req of keys) {
-      const res = await cache.match(req);
-      if (res) {
-        const len = parseInt(res.headers.get('Content-Length') || '0', 10);
-        omniCacheBytes += len;
+    while (downloadQueue.length > 0) {
+      const task = downloadQueue.shift();
+      if (!task || task.cancelled) continue;
+
+      const { modelId, capabilities, packageKey, onProgress, resolve, reject } = task;
+      const spec = getModelSpec(modelId);
+
+      activeDownloads.set(modelId, {
+        stage: 'preparing',
+        percent: 0,
+        loadedBytes: 0,
+        totalBytes: spec.estimatedBytes,
+        detail: 'Menyiapkan unduhan...',
+      });
+      notifyStateChange(modelId, { status: MODEL_STATUS.DOWNLOADING });
+
+      try {
+        if (modelId === 'arbo-paradee-8m') {
+          const report = await runArboDownloadOnly((p) => {
+            activeDownloads.set(modelId, p);
+            onProgress?.(p);
+          });
+          activeDownloads.delete(modelId);
+          notifyStateChange(modelId, { status: MODEL_STATUS.READY });
+          resolve(report);
+        } else {
+          const storedMeta = await getModelMeta(modelId);
+          const res = await callDownloadWorker(
+            {
+              type: 'download-component',
+              modelId,
+              packageKey,
+              lowMemory: !!capabilities?.lowMemory,
+              storedMeta,
+            },
+            {
+              onProgress: (p) => {
+                activeDownloads.set(modelId, p);
+                onProgress?.(p);
+              },
+            }
+          );
+
+          await saveModelMeta(modelId, {
+            packageKey: res.packageKey,
+            onnxShards: res.onnxShards || [],
+            fileSizes: res.fileSizes || {},
+            verifiedAt: Date.now(),
+            lastError: null,
+          });
+
+          activeDownloads.delete(modelId);
+          notifyStateChange(modelId, { status: MODEL_STATUS.READY });
+          resolve(res.report);
+        }
+      } catch (err) {
+        activeDownloads.delete(modelId);
+        const classified = classifyModelError(err);
+        if (classified.code !== 'aborted') {
+          await saveModelMeta(modelId, { lastError: classified });
+        }
+        notifyStateChange(modelId, {
+          status: classified.code === 'aborted' ? MODEL_STATUS.PARTIAL : MODEL_STATUS.FAILED,
+          error: classified,
+        });
+        reject(err);
       }
     }
-  } catch { /* ignore */ }
+  } finally {
+    isQueueProcessing = false;
+  }
+}
 
-  const totalOmniBytes = omniBytes + omniCacheBytes;
-  // Consider OmniVoice installed if > 900 MB is stored on disk/cache
-  const omniInstalled = totalOmniBytes > 900 * 1024 * 1024;
-  const omniPartial = !omniInstalled && (omniHasDisk || totalOmniBytes > 0);
+export async function inspectModel(modelId, { capabilities = null, runtimeState = null } = {}) {
+  const spec = getModelSpec(modelId);
+  if (!spec) return null;
+
+  const compat = resolveComponentBackend(modelId, capabilities);
+  const meta = await getModelMeta(modelId);
+  const activeDl = activeDownloads.get(modelId);
+  const isQueued = downloadQueue.some((q) => !q.cancelled && q.modelId === modelId);
+
+  let report;
+  if (modelId === 'arbo-paradee-8m') {
+    report = await inspectArboLocal({ deepVerify: false });
+  } else {
+    try {
+      const res = await callDownloadWorker({
+        type: 'inspect-component',
+        modelId,
+        packageKey: compat.packageKey,
+        storedMeta: meta,
+      });
+      report = res.report;
+    } catch {
+      report = {
+        modelId,
+        packageKey: compat.packageKey,
+        allComplete: false,
+        verified: false,
+        anyStored: false,
+        anyCorrupted: false,
+        expectedBytes: spec.estimatedBytes,
+        verifiedBytes: 0,
+        fileCount: 0,
+        completeFiles: 0,
+        storages: [],
+        files: [],
+        reason: null,
+      };
+    }
+  }
+
+  let status = MODEL_STATUS.NOT_DOWNLOADED;
+  if (!compat.compatible) {
+    status = MODEL_STATUS.INCOMPATIBLE;
+  } else if (activeDl?.stage === 'verifying') {
+    status = MODEL_STATUS.VERIFYING;
+  } else if (activeDl || isQueued) {
+    status = MODEL_STATUS.DOWNLOADING;
+  } else if (runtimeState === 'loading') {
+    status = MODEL_STATUS.LOADING;
+  } else if (runtimeState === 'active') {
+    status = MODEL_STATUS.ACTIVE;
+  } else if (report.allComplete && !report.anyCorrupted) {
+    status = meta?.verifiedAt || report.verified ? MODEL_STATUS.READY : MODEL_STATUS.STORED;
+  } else if (report.anyCorrupted) {
+    status = MODEL_STATUS.INCOMPLETE;
+  } else if (report.anyStored) {
+    status = report.completeFiles > 0 ? MODEL_STATUS.INCOMPLETE : MODEL_STATUS.PARTIAL;
+  } else if (meta?.lastError && meta.lastError.code !== 'aborted') {
+    status = MODEL_STATUS.FAILED;
+  }
+
+  const totalBytes = report.expectedBytes > 0 ? report.expectedBytes : spec.estimatedBytes;
 
   return {
-    'arbo-paradee-8m': {
-      installed: arboInstalled,
-      partial: false,
-      cachedBytes: arboBytes,
-      totalBytes: MODEL_CATALOG[0].sizeBytes,
-    },
-    'omnivoice-core': {
-      installed: omniInstalled,
-      partial: omniPartial,
-      cachedBytes: totalOmniBytes,
-      totalBytes: MODEL_CATALOG[1].sizeBytes,
-    },
+    id: modelId,
+    status,
+    statusMeta: STATUS_META[status],
+    compatible: compat.compatible,
+    compatReason: compat.reason,
+    backend: compat.backend,
+    backendLabel: compat.backendLabel,
+    packageKey: compat.packageKey,
+    installed:
+      status === MODEL_STATUS.READY ||
+      status === MODEL_STATUS.ACTIVE ||
+      status === MODEL_STATUS.LOADING ||
+      status === MODEL_STATUS.STORED,
+    verified: status === MODEL_STATUS.READY || status === MODEL_STATUS.ACTIVE || status === MODEL_STATUS.LOADING,
+    partial: status === MODEL_STATUS.PARTIAL || status === MODEL_STATUS.INCOMPLETE,
+    downloading: status === MODEL_STATUS.DOWNLOADING,
+    queued: isQueued,
+    downloadProgress: activeDl || null,
+    cachedBytes: report.verifiedBytes || 0,
+    totalBytes,
+    storages: report.storages || [],
+    files: report.files || [],
+    fileCount: report.fileCount || 0,
+    completeFiles: report.completeFiles || 0,
+    verifiedAt: meta?.verifiedAt || null,
+    lastError: meta?.lastError || (report.reason ? { message: report.reason } : null),
   };
+}
+
+export async function inspectModels({ capabilities = null, runtimeStates = {} } = {}) {
+  const results = await Promise.all(
+    MODEL_CATALOG.map((m) =>
+      inspectModel(m.id, {
+        capabilities,
+        runtimeState: runtimeStates[m.id] || null,
+      })
+    )
+  );
+  const map = {};
+  for (const r of results) {
+    if (r) map[r.id] = r;
+  }
+  return map;
+}
+
+export async function verifyModel(modelId, { capabilities = null } = {}) {
+  const spec = getModelSpec(modelId);
+  if (!spec) throw new Error(`Model tidak dikenal: ${modelId}`);
+
+  const compat = resolveComponentBackend(modelId, capabilities);
+  const storedMeta = await getModelMeta(modelId);
+
+  notifyStateChange(modelId, { status: MODEL_STATUS.VERIFYING });
+
+  let report;
+  if (modelId === 'arbo-paradee-8m') {
+    report = await verifyArboLocal();
+  } else {
+    const res = await callDownloadWorker({
+      type: 'verify-component',
+      modelId,
+      packageKey: compat.packageKey,
+      storedMeta,
+    });
+    report = res.report;
+  }
+
+  if (report.verified) {
+    await saveModelMeta(modelId, {
+      packageKey: report.packageKey,
+      onnxShards: report.onnxShards || storedMeta?.onnxShards || [],
+      verifiedAt: Date.now(),
+      lastError: null,
+    });
+  } else {
+    await saveModelMeta(modelId, {
+      verifiedAt: null,
+      lastError: report.reason ? { code: 'verify-failed', message: report.reason } : null,
+    });
+  }
+
+  const nextState = await inspectModel(modelId, { capabilities });
+  notifyStateChange(modelId, { status: nextState.status });
+  return { report, state: nextState };
 }
 
 export async function deleteModel(modelId) {
@@ -292,18 +1053,70 @@ export async function deleteModel(modelId) {
 
   if (modelId === 'arbo-paradee-8m') {
     await Promise.all([
-      idbDelete('arbo_paradee_8m.onnx'),
-      idbDelete('arbo_vocab.json'),
+      idbDelete(IDB_FILE_STORE, 'arbo_paradee_8m.onnx'),
+      idbDelete(IDB_FILE_STORE, 'arbo_vocab.json'),
+      cleanupArboPartials('arbo_paradee_8m.onnx'),
+      deleteModelMeta(modelId),
     ]);
+    notifyStateChange(modelId, { status: MODEL_STATUS.NOT_DOWNLOADED });
     return true;
   }
 
-  if (modelId === 'omnivoice-core') {
-    await clearDisk().catch(() => {});
-    await caches.delete('omnivoice-models-v1').catch(() => {});
-    await caches.delete('vocoloco-tokenizer-v1').catch(() => {});
-    return true;
-  }
+  const storedMeta = await getModelMeta(modelId);
+  await callDownloadWorker({
+    type: 'delete-component',
+    modelId,
+    storedMeta,
+  });
+  await deleteModelMeta(modelId);
+  notifyStateChange(modelId, { status: MODEL_STATUS.NOT_DOWNLOADED });
+  return true;
+}
 
-  return false;
+export async function migrateLegacyStorage(capabilities) {
+  const migrationKey = 'migration_v2_done';
+  const already = await idbGet(IDB_META_STORE, migrationKey);
+  if (already?.version === 2) return false;
+
+  try {
+    const arboRep = await verifyArboLocal();
+    if (arboRep.verified) {
+      const fileSizes = {};
+      for (const f of arboRep.files) fileSizes[f.id] = f.verifiedBytes;
+      await saveModelMeta('arbo-paradee-8m', {
+        packageKey: 'idb',
+        fileSizes,
+        verifiedAt: Date.now(),
+        migratedFromV1: true,
+      });
+    }
+
+    for (const id of ['omnivoice-core', 'higgs-audio-encoder', 'whisper-large-v3-turbo']) {
+      const compat = resolveComponentBackend(id, capabilities);
+      const res = await callDownloadWorker({
+        type: 'inspect-component',
+        modelId: id,
+        packageKey: compat.packageKey,
+        storedMeta: null,
+      }).catch(() => null);
+      if (res?.report?.anyStored) {
+        const fileSizes = {};
+        for (const f of res.report.files) {
+          if (f.verifiedBytes > 0) fileSizes[f.id] = f.verifiedBytes;
+        }
+        await saveModelMeta(id, {
+          packageKey: compat.packageKey,
+          fileSizes,
+          verifiedAt: res.report.allComplete ? Date.now() : null,
+          migratedFromV1: true,
+        });
+      }
+    }
+
+    await idbPut(IDB_META_STORE, migrationKey, { version: 2, migratedAt: Date.now() });
+    return true;
+  } catch (err) {
+    console.warn('[model-manager] migration warning:', err);
+    return false;
+  }
 }

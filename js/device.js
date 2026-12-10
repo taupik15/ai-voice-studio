@@ -1,7 +1,7 @@
 /**
- * Device Capability & Storage Diagnostics
- * Detects WebGPU (including shader-f16), WebAssembly SIMD, iOS/Android,
- * OPFS availability, and browser storage quota.
+ * Device Capability, Storage Diagnostics & Per-Model Compatibility (Phase 11 & 14)
+ * Detects WebGPU (including shader-f16), WebAssembly SIMD, iOS/Android/Desktop,
+ * OPFS availability, storage persistence, estimated storage quota, and RAM hints.
  */
 
 export async function detectDeviceCapabilities() {
@@ -12,12 +12,14 @@ export async function detectDeviceCapabilities() {
   const isAndroid = /Android/i.test(ua);
   const isMobile = isIOS || isAndroid || /Mobile/i.test(ua);
   const isSafari = /^((?!chrome|android).)*safari/i.test(ua);
+  const isStandalonePWA =
+    (typeof window !== 'undefined' && window.matchMedia?.('(display-mode: standalone)')?.matches) ||
+    navigator.standalone === true;
 
-  const memoryGB = navigator.deviceMemory || null;
+  const memoryGB = typeof navigator.deviceMemory === 'number' ? navigator.deviceMemory : null;
   const cores = navigator.hardwareConcurrency || 2;
   const lowMemory = isMobile || (memoryGB !== null && memoryGB <= 4);
 
-  // WebGPU + shader-f16 check
   let hasWebGPU = false;
   let hasShaderF16 = false;
   let gpuInfo = null;
@@ -27,9 +29,13 @@ export async function detectDeviceCapabilities() {
       if (adapter) {
         hasWebGPU = true;
         hasShaderF16 = adapter.features.has('shader-f16');
-        const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo().catch(() => null) : null);
+        const info =
+          adapter.info ||
+          (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo().catch(() => null) : null);
         if (info) {
-          gpuInfo = [info.vendor, info.architecture, info.description].filter(Boolean).join(' ') || 'WebGPU Adapter';
+          gpuInfo =
+            [info.vendor, info.architecture, info.description].filter(Boolean).join(' ') ||
+            'WebGPU Adapter';
         } else {
           gpuInfo = 'WebGPU Adapter';
         }
@@ -39,7 +45,6 @@ export async function detectDeviceCapabilities() {
     }
   }
 
-  // WebAssembly SIMD check (minimal valid SIMD module)
   let hasWasmSimd = false;
   try {
     hasWasmSimd = WebAssembly.validate(
@@ -52,7 +57,6 @@ export async function detectDeviceCapabilities() {
     hasWasmSimd = false;
   }
 
-  // OPFS & Storage Estimate
   let hasOPFS = false;
   try {
     hasOPFS = !!(navigator.storage && typeof navigator.storage.getDirectory === 'function');
@@ -60,18 +64,43 @@ export async function detectDeviceCapabilities() {
     hasOPFS = false;
   }
 
+  let hasIndexedDB = false;
+  try {
+    hasIndexedDB = typeof indexedDB !== 'undefined';
+  } catch {
+    hasIndexedDB = false;
+  }
+
+  let hasCacheAPI = false;
+  try {
+    hasCacheAPI = typeof caches !== 'undefined';
+  } catch {
+    hasCacheAPI = false;
+  }
+
+  let storagePersisted = false;
+  try {
+    if (navigator.storage?.persisted) {
+      storagePersisted = await navigator.storage.persisted();
+    }
+  } catch {
+    storagePersisted = false;
+  }
+
   const storage = await getStorageEstimate();
 
-  // OmniVoice custom WebGPU engine requires WebGPU + shader-f16
   const canRunOmniVoiceWebGPU = hasWebGPU && hasShaderF16;
-  // On desktop without WebGPU, ONNX CPU fallback is possible (though slow); on phones it won't fit in RAM
   const canRunOmniVoice = canRunOmniVoiceWebGPU || !lowMemory;
+  const canRunEncoder = canRunOmniVoiceWebGPU || !lowMemory;
+  const canRunWhisper = canRunOmniVoiceWebGPU;
 
   return {
     isIOS,
     isAndroid,
     isMobile,
     isSafari,
+    isStandalonePWA,
+    isOnline: typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
     lowMemory,
     memoryGB,
     cores,
@@ -80,28 +109,42 @@ export async function detectDeviceCapabilities() {
     gpuInfo,
     hasWasmSimd,
     hasOPFS,
+    hasIndexedDB,
+    hasCacheAPI,
+    storagePersisted,
     storage,
     canRunOmniVoiceWebGPU,
     canRunOmniVoice,
+    canRunEncoder,
+    canRunWhisper,
     recommendedEngine: 'arbo',
   };
+}
+
+export async function requestPersistentStorage() {
+  try {
+    if (navigator.storage?.persist) {
+      return await navigator.storage.persist();
+    }
+  } catch { /* ignore */ }
+  return false;
 }
 
 export async function getStorageEstimate() {
   try {
     if (navigator.storage && navigator.storage.estimate) {
       const est = await navigator.storage.estimate();
-      return {
-        usage: est.usage || 0,
-        quota: est.quota || 0,
-      };
+      const usage = est.usage || 0;
+      const quota = est.quota || 0;
+      const remaining = quota > usage ? quota - usage : 0;
+      return { usage, quota, remaining };
     }
   } catch { /* ignore */ }
-  return { usage: 0, quota: 0 };
+  return { usage: 0, quota: 0, remaining: 0 };
 }
 
 export function formatBytes(bytes) {
-  if (!bytes || bytes <= 0) return '0 B';
+  if (!bytes || bytes <= 0 || !Number.isFinite(bytes)) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB'];
   let idx = 0;
   let val = bytes;

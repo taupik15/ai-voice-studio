@@ -1,0 +1,505 @@
+/**
+ * Model Component Registry (Phase 1 — Model Manager V2)
+ * Single source of truth for all managed AI model components, file layouts per
+ * backend, storage targets, dependencies, licenses, and standardized 11 states.
+ *
+ * Principle: Download != Install Runtime != Load Model != Generate Audio
+ */
+
+export const HF_OMNIVOICE_BASE = 'https://huggingface.co/Gigsu/vocoloco-onnx/resolve/main';
+
+export const CACHE_NAMES = {
+  OMNIVOICE: 'omnivoice-models-v1',
+  TOKENIZER: 'vocoloco-tokenizer-v1',
+  ASR: 'vocoloco-asr-v2',
+  MANIFESTS: 'ai-voice-studio-manifests-v2',
+};
+
+export const IDB_MODEL_DB = 'AIVoiceStudio_Models_v1';
+export const IDB_FILE_STORE = 'files';
+export const IDB_META_STORE = 'meta';
+
+/** Standardized 11 states required by Model Manager V2 (Phase 7) */
+export const MODEL_STATUS = {
+  NOT_DOWNLOADED: 'not_downloaded',
+  DOWNLOADING: 'downloading',
+  PARTIAL: 'partial',
+  STORED: 'stored',
+  VERIFYING: 'verifying',
+  READY: 'ready',
+  LOADING: 'loading',
+  ACTIVE: 'active',
+  INCOMPATIBLE: 'incompatible',
+  INCOMPLETE: 'incomplete',
+  FAILED: 'failed',
+};
+
+export const STATUS_META = {
+  [MODEL_STATUS.NOT_DOWNLOADED]: { label: 'Belum Diunduh', badgeClass: '' },
+  [MODEL_STATUS.DOWNLOADING]: { label: 'Mengunduh', badgeClass: 'accent' },
+  [MODEL_STATUS.PARTIAL]: { label: 'Unduhan Sebagian', badgeClass: 'amber' },
+  [MODEL_STATUS.STORED]: { label: 'Tersimpan di Browser', badgeClass: 'accent' },
+  [MODEL_STATUS.VERIFYING]: { label: 'Memverifikasi', badgeClass: 'accent' },
+  [MODEL_STATUS.READY]: { label: 'Siap Digunakan', badgeClass: 'green' },
+  [MODEL_STATUS.LOADING]: { label: 'Memuat ke RAM/GPU', badgeClass: 'accent' },
+  [MODEL_STATUS.ACTIVE]: { label: 'Aktif', badgeClass: 'green' },
+  [MODEL_STATUS.INCOMPATIBLE]: { label: 'Tidak Kompatibel', badgeClass: 'red' },
+  [MODEL_STATUS.INCOMPLETE]: { label: 'Penyimpanan Tidak Lengkap', badgeClass: 'amber' },
+  [MODEL_STATUS.FAILED]: { label: 'Gagal', badgeClass: 'red' },
+};
+
+/**
+ * Component definitions (exact 4 managed components; Acoustic Fast shares arbo-paradee-8m).
+ */
+export const MODEL_CATALOG = [
+  {
+    id: 'arbo-paradee-8m',
+    engine: 'arbo',
+    category: 'TTS & Acoustic Fast Cloning',
+    name: 'ArboTTS Fast (Paradee-8M INT8)',
+    shortName: 'ArboTTS Fast',
+    version: '1.0-int8',
+    badge: 'Direkomendasikan • Ringan',
+    optional: false,
+    estimatedBytes: 9039345,
+    sizeLabel: '~9 MB',
+    supportedBackends: ['wasm-simd'],
+    storageFormat: 'IndexedDB',
+    languages: ['Indonesia', 'Inggris'],
+    dependencies: [],
+    usedBy: ['TTS (ArboTTS Fast)', 'Voice Cloning (Acoustic Fast + DSP)'],
+    license: 'Open Source (ArboTTS / Paradee-8M)',
+    sourceLabel: 'jsDelivr / GitHub (ARBO-TEAM/arbotts-demo)',
+    description:
+      'Model TTS INT8 super ringan untuk Bahasa Indonesia & Inggris. Dipakai bersama oleh TTS ArboTTS dan Voice Cloning Acoustic Fast (DSP) tanpa duplikasi model.',
+    files: [
+      {
+        id: 'arbo_paradee_8m.onnx',
+        name: 'arbo_paradee_8m.onnx',
+        kind: 'onnx',
+        storage: 'idb',
+        expectedMinBytes: 8500000,
+        expectedBytes: 9035000,
+        checksum: null,
+        urls: [
+          'https://cdn.jsdelivr.net/gh/ARBO-TEAM/arbotts-demo@main/models/arbo_paradee_8m.onnx',
+          'https://raw.githubusercontent.com/ARBO-TEAM/arbotts-demo/main/models/arbo_paradee_8m.onnx',
+        ],
+      },
+      {
+        id: 'arbo_vocab.json',
+        name: 'vocab.json',
+        kind: 'json',
+        jsonType: 'arbo-vocab',
+        storage: 'idb',
+        expectedMinBytes: 500,
+        expectedBytes: 4345,
+        checksum: null,
+        urls: [
+          'https://cdn.jsdelivr.net/gh/ARBO-TEAM/arbotts-demo@main/models/vocab.json',
+          'https://raw.githubusercontent.com/ARBO-TEAM/arbotts-demo/main/models/vocab.json',
+        ],
+      },
+    ],
+  },
+  {
+    id: 'omnivoice-core',
+    engine: 'omnivoice',
+    category: 'TTS Multilingual & Neural Clone Synthesis',
+    name: 'OmniVoice Pro (Multilingual)',
+    shortName: 'OmniVoice Pro',
+    version: '1.0-vocoloco',
+    badge: 'WebGPU f16 • Multilingual',
+    optional: false,
+    estimatedBytes: 1255000000,
+    sizeLabel: '~1.2 GB',
+    supportedBackends: ['webgpu-f16', 'onnx-webgpu', 'onnx-wasm'],
+    storageFormat: 'OPFS / Cache API',
+    languages: ['Indonesia', 'Inggris', 'Melayu', 'Jepang', 'Mandarin', 'Spanyol', 'Prancis', 'Hindi', 'Auto'],
+    dependencies: [],
+    usedBy: ['TTS (OmniVoice Pro)', 'Sintesis Profil Neural Zero-Shot'],
+    license: 'CC BY-NC (Non-Komersial) + Boson Higgs Audio 2 + Apache 2.0 Tokenizer',
+    sourceLabel: 'Hugging Face (Gigsu/vocoloco-onnx)',
+    hfBase: HF_OMNIVOICE_BASE,
+    description:
+      'Model TTS neural diffusion multilingual & decoder audio. Paket file dipilih otomatis sesuai backend perangkat (WebGPU f16 atau ONNX desktop).',
+    packages: {
+      'webgpu-f16': [
+        {
+          id: 'omnivoice-config.json',
+          name: 'omnivoice-config.json',
+          url: `${HF_OMNIVOICE_BASE}/omnivoice-config.json`,
+          kind: 'json',
+          jsonType: 'omnivoice-config',
+          storage: 'manifest-cache',
+          cacheName: CACHE_NAMES.MANIFESTS,
+          expectedMinBytes: 100,
+        },
+        {
+          id: 'tokenizer.json',
+          name: 'tokenizer.json',
+          url: `${HF_OMNIVOICE_BASE}/tokenizer.json`,
+          kind: 'json',
+          jsonType: 'qwen2-tokenizer',
+          storage: 'cache',
+          cacheName: CACHE_NAMES.TOKENIZER,
+          expectedMinBytes: 1000000,
+        },
+        {
+          id: 'engine/omnivoice-f16.json',
+          name: 'engine/omnivoice-f16.json',
+          url: `${HF_OMNIVOICE_BASE}/engine/omnivoice-f16.json`,
+          kind: 'json',
+          jsonType: 'engine-manifest',
+          storage: 'manifest-cache',
+          cacheName: CACHE_NAMES.MANIFESTS,
+          expectedMinBytes: 500,
+        },
+        {
+          id: 'engine/decoder-f32.json',
+          name: 'engine/decoder-f32.json',
+          url: `${HF_OMNIVOICE_BASE}/engine/decoder-f32.json`,
+          kind: 'json',
+          jsonType: 'engine-manifest',
+          storage: 'manifest-cache',
+          cacheName: CACHE_NAMES.MANIFESTS,
+          expectedMinBytes: 500,
+        },
+        {
+          id: 'engine/omnivoice-f16.bin',
+          name: 'engine/omnivoice-f16.bin',
+          url: `${HF_OMNIVOICE_BASE}/engine/omnivoice-f16.bin`,
+          kind: 'weights-bin',
+          manifestFileId: 'engine/omnivoice-f16.json',
+          storage: 'opfs-or-cache',
+          cacheName: CACHE_NAMES.OMNIVOICE,
+          expectedMinBytes: 400000000,
+        },
+        {
+          id: 'engine/decoder-f32.bin',
+          name: 'engine/decoder-f32.bin',
+          url: `${HF_OMNIVOICE_BASE}/engine/decoder-f32.bin`,
+          kind: 'weights-bin',
+          manifestFileId: 'engine/decoder-f32.json',
+          storage: 'opfs-or-cache',
+          cacheName: CACHE_NAMES.OMNIVOICE,
+          expectedMinBytes: 50000000,
+        },
+      ],
+      onnx: [
+        {
+          id: 'omnivoice-config.json',
+          name: 'omnivoice-config.json',
+          url: `${HF_OMNIVOICE_BASE}/omnivoice-config.json`,
+          kind: 'json',
+          jsonType: 'omnivoice-config',
+          storage: 'manifest-cache',
+          cacheName: CACHE_NAMES.MANIFESTS,
+          expectedMinBytes: 100,
+        },
+        {
+          id: 'tokenizer.json',
+          name: 'tokenizer.json',
+          url: `${HF_OMNIVOICE_BASE}/tokenizer.json`,
+          kind: 'json',
+          jsonType: 'qwen2-tokenizer',
+          storage: 'cache',
+          cacheName: CACHE_NAMES.TOKENIZER,
+          expectedMinBytes: 1000000,
+        },
+        {
+          id: 'omnivoice-main-manifest.json',
+          name: 'omnivoice-main-manifest.json',
+          url: `${HF_OMNIVOICE_BASE}/omnivoice-main-manifest.json`,
+          kind: 'json',
+          jsonType: 'onnx-shard-list',
+          storage: 'manifest-cache',
+          cacheName: CACHE_NAMES.MANIFESTS,
+          expectedMinBytes: 10,
+          expandsShards: true,
+        },
+        {
+          id: 'omnivoice-main-split.onnx',
+          name: 'omnivoice-main-split.onnx',
+          url: `${HF_OMNIVOICE_BASE}/omnivoice-main-split.onnx`,
+          kind: 'onnx',
+          storage: 'cache',
+          cacheName: CACHE_NAMES.OMNIVOICE,
+          expectedMinBytes: 10000,
+        },
+        {
+          id: 'omnivoice-decoder.onnx',
+          name: 'omnivoice-decoder.onnx',
+          url: `${HF_OMNIVOICE_BASE}/omnivoice-decoder.onnx`,
+          kind: 'onnx',
+          storage: 'cache',
+          cacheName: CACHE_NAMES.OMNIVOICE,
+          expectedMinBytes: 10000000,
+        },
+      ],
+    },
+  },
+  {
+    id: 'higgs-audio-encoder',
+    engine: 'encoder',
+    category: 'Voice Cloning (Neural Encoder)',
+    name: 'HiggsAudioV2 Voice Encoder',
+    shortName: 'HiggsAudioV2 Encoder',
+    version: '2.0-f32',
+    badge: 'Cloning Zero-Shot • WebGPU',
+    optional: true,
+    estimatedBytes: 652000000,
+    sizeLabel: '~622 MB',
+    supportedBackends: ['webgpu-f16', 'onnx-webgpu', 'onnx-wasm'],
+    storageFormat: 'OPFS / Cache API',
+    languages: ['Multilingual (Audio Tokens)'],
+    dependencies: [],
+    recommendedWith: ['omnivoice-core'],
+    usedBy: ['Voice Cloning (Neural Zero-Shot — Ekstraksi Embedding)'],
+    license: 'Boson Higgs Audio 2 Community License',
+    sourceLabel: 'Hugging Face (Gigsu/vocoloco-onnx)',
+    hfBase: HF_OMNIVOICE_BASE,
+    description:
+      'Mengekstrak audio referensi 5–15 detik menjadi voice tokens secara mandiri di worker terpisah. Dapat diunduh & dihapus tanpa memengaruhi OmniVoice Core.',
+    packages: {
+      'webgpu-f16': [
+        {
+          id: 'engine/encoder-f32.json',
+          name: 'engine/encoder-f32.json',
+          url: `${HF_OMNIVOICE_BASE}/engine/encoder-f32.json`,
+          kind: 'json',
+          jsonType: 'engine-manifest',
+          storage: 'manifest-cache',
+          cacheName: CACHE_NAMES.MANIFESTS,
+          expectedMinBytes: 500,
+        },
+        {
+          id: 'engine/encoder-f32.bin',
+          name: 'engine/encoder-f32.bin',
+          url: `${HF_OMNIVOICE_BASE}/engine/encoder-f32.bin`,
+          kind: 'weights-bin',
+          manifestFileId: 'engine/encoder-f32.json',
+          storage: 'opfs-or-cache',
+          cacheName: CACHE_NAMES.OMNIVOICE,
+          expectedMinBytes: 300000000,
+        },
+      ],
+      onnx: [
+        {
+          id: 'omnivoice-encoder-fixed.onnx',
+          name: 'omnivoice-encoder-fixed.onnx',
+          url: `${HF_OMNIVOICE_BASE}/omnivoice-encoder-fixed.onnx`,
+          kind: 'onnx',
+          storage: 'cache',
+          cacheName: CACHE_NAMES.OMNIVOICE,
+          expectedMinBytes: 300000000,
+        },
+      ],
+    },
+  },
+  {
+    id: 'whisper-large-v3-turbo',
+    engine: 'asr',
+    category: 'Auto-Transcription (Opsional)',
+    name: 'Whisper Large-v3-Turbo',
+    shortName: 'Whisper v3-Turbo',
+    version: '3-turbo-i8',
+    badge: 'Opsional • WebGPU f16',
+    optional: true,
+    estimatedBytes: 981000000,
+    sizeLabel: '~936 MB',
+    supportedBackends: ['webgpu-f16'],
+    storageFormat: 'OPFS / Cache API',
+    languages: ['~100 Bahasa (Auto-detect)'],
+    dependencies: [],
+    usedBy: ['Voice Cloning (Auto-Transkrip Opsional)'],
+    license: 'MIT License (OpenAI Whisper)',
+    sourceLabel: 'Hugging Face (Gigsu/vocoloco-onnx)',
+    hfBase: HF_OMNIVOICE_BASE,
+    description:
+      'Transkripsi otomatis untuk audio referensi Voice Cloning. Sepenuhnya opsional — pengguna transkrip manual tidak perlu mengunduh komponen ini.',
+    packages: {
+      'webgpu-f16': [
+        {
+          id: 'engine/whisper-i8.json',
+          name: 'engine/whisper-i8.json',
+          url: `${HF_OMNIVOICE_BASE}/engine/whisper-i8.json`,
+          kind: 'json',
+          jsonType: 'engine-manifest',
+          storage: 'manifest-cache',
+          cacheName: CACHE_NAMES.MANIFESTS,
+          expectedMinBytes: 500,
+        },
+        {
+          id: 'engine/whisper-i8.bin',
+          name: 'engine/whisper-i8.bin',
+          url: `${HF_OMNIVOICE_BASE}/engine/whisper-i8.bin`,
+          kind: 'weights-bin',
+          manifestFileId: 'engine/whisper-i8.json',
+          storage: 'opfs-or-cache',
+          cacheName: CACHE_NAMES.ASR,
+          expectedMinBytes: 400000000,
+        },
+      ],
+    },
+  },
+];
+
+export function getModelSpec(modelId) {
+  return MODEL_CATALOG.find((m) => m.id === modelId) || null;
+}
+
+/**
+ * Determine which backend package a component should use on the current device.
+ * Never silently falls back to CPU ONNX on mobile/low-memory devices where the model cannot fit in RAM.
+ */
+export function resolveComponentBackend(modelId, capabilities) {
+  const caps = capabilities || {};
+  if (modelId === 'arbo-paradee-8m') {
+    return {
+      compatible: true,
+      backend: caps.hasWasmSimd ? 'wasm-simd' : 'wasm',
+      packageKey: 'idb',
+      backendLabel: caps.hasWasmSimd ? 'WASM SIMD (CPU)' : 'WASM (CPU)',
+      reason: null,
+    };
+  }
+
+  if (modelId === 'omnivoice-core') {
+    if (caps.canRunOmniVoiceWebGPU) {
+      return {
+        compatible: true,
+        backend: 'webgpu-f16',
+        packageKey: 'webgpu-f16',
+        backendLabel: 'WebGPU (shader-f16)',
+        reason: null,
+      };
+    }
+    if (!caps.lowMemory) {
+      return {
+        compatible: true,
+        backend: caps.hasWebGPU ? 'onnx-webgpu' : 'onnx-wasm',
+        packageKey: 'onnx',
+        backendLabel: caps.hasWebGPU ? 'ONNX Runtime (WebGPU)' : 'ONNX Runtime (WASM CPU)',
+        reason: 'WebGPU shader-f16 tidak tersedia; menggunakan paket ONNX Desktop.',
+      };
+    }
+    return {
+      compatible: false,
+      backend: 'none',
+      packageKey: 'webgpu-f16',
+      backendLabel: 'Butuh WebGPU shader-f16',
+      reason:
+        'Perangkat mobile ini belum mendukung WebGPU shader-f16. Fallback CPU ONNX tidak dapat dimuat di RAM HP.',
+    };
+  }
+
+  if (modelId === 'higgs-audio-encoder') {
+    if (caps.canRunOmniVoiceWebGPU) {
+      return {
+        compatible: true,
+        backend: 'webgpu-f16',
+        packageKey: 'webgpu-f16',
+        backendLabel: 'WebGPU (shader-f16 Worker)',
+        reason: null,
+      };
+    }
+    if (!caps.lowMemory) {
+      return {
+        compatible: true,
+        backend: caps.hasWebGPU ? 'onnx-webgpu' : 'onnx-wasm',
+        packageKey: 'onnx',
+        backendLabel: caps.hasWebGPU ? 'ONNX Encoder (WebGPU)' : 'ONNX Encoder (WASM CPU)',
+        reason: 'WebGPU shader-f16 tidak tersedia; menggunakan paket ONNX Encoder Desktop.',
+      };
+    }
+    return {
+      compatible: false,
+      backend: 'none',
+      packageKey: 'webgpu-f16',
+      backendLabel: 'Butuh WebGPU shader-f16',
+      reason:
+        'HiggsAudioV2 Voice Encoder di perangkat mobile membutuhkan WebGPU shader-f16. Gunakan Acoustic Fast (ArboTTS) di perangkat ini.',
+    };
+  }
+
+  if (modelId === 'whisper-large-v3-turbo') {
+    if (caps.canRunOmniVoiceWebGPU) {
+      return {
+        compatible: true,
+        backend: 'webgpu-f16',
+        packageKey: 'webgpu-f16',
+        backendLabel: 'WebGPU (shader-f16)',
+        reason: null,
+      };
+    }
+    return {
+      compatible: false,
+      backend: 'none',
+      packageKey: 'webgpu-f16',
+      backendLabel: 'Butuh WebGPU shader-f16',
+      reason:
+        'Whisper Large-v3-Turbo membutuhkan WebGPU shader-f16. Kamu tetap bisa menggunakan transkrip manual tanpa Whisper.',
+    };
+  }
+
+  return { compatible: false, backend: 'none', packageKey: null, backendLabel: 'Tidak Dikenal', reason: 'Model tidak dikenal' };
+}
+
+/**
+ * Return static file descriptors for a component & packageKey, plus optional resolved dynamic shards.
+ */
+export function getComponentFiles(modelId, packageKey, dynamicShardNames = []) {
+  const spec = getModelSpec(modelId);
+  if (!spec) return [];
+  if (spec.files) return spec.files.map((f) => ({ ...f }));
+  const pkg = spec.packages?.[packageKey] || spec.packages?.['webgpu-f16'] || [];
+  const out = pkg.map((f) => ({ ...f }));
+  if (packageKey === 'onnx' && modelId === 'omnivoice-core' && Array.isArray(dynamicShardNames) && dynamicShardNames.length > 0) {
+    for (const shard of dynamicShardNames) {
+      if (!out.some((x) => x.id === shard)) {
+        out.push({
+          id: shard,
+          name: shard,
+          url: `${HF_OMNIVOICE_BASE}/${shard}`,
+          kind: 'onnx-data',
+          storage: 'cache',
+          cacheName: CACHE_NAMES.OMNIVOICE,
+          expectedMinBytes: 1024,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+/** Return ALL possible URLs ever associated with a component (for clean independent delete). */
+export function getAllPossibleComponentUrls(modelId, dynamicShardNames = []) {
+  const spec = getModelSpec(modelId);
+  if (!spec || !spec.packages) return { opfsUrls: [], cacheEntries: [], manifestUrls: [] };
+
+  const opfsUrls = new Set();
+  const cacheEntries = [];
+  const manifestUrls = new Set();
+
+  for (const pkgKey of Object.keys(spec.packages)) {
+    const files = getComponentFiles(modelId, pkgKey, pkgKey === 'onnx' ? dynamicShardNames : []);
+    for (const f of files) {
+      if (!f.url) continue;
+      if (f.storage === 'manifest-cache') {
+        manifestUrls.add(f.url);
+      } else if (f.storage === 'opfs-or-cache') {
+        opfsUrls.add(f.url);
+        if (f.cacheName) cacheEntries.push({ cacheName: f.cacheName, url: f.url });
+      } else if (f.storage === 'cache' && f.cacheName) {
+        cacheEntries.push({ cacheName: f.cacheName, url: f.url });
+      }
+    }
+  }
+
+  return {
+    opfsUrls: [...opfsUrls],
+    cacheEntries,
+    manifestUrls: [...manifestUrls],
+  };
+}

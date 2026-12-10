@@ -1,19 +1,30 @@
 /**
- * AI Voice Studio v1.0 — Main Application Controller (Phases 0–9)
- * - Dual Browser AI Engine (ArboTTS WASM SIMD + OmniVoice WebGPU f16)
- * - Voice Studio & Persistent Personal Voice Profiles (IndexedDB)
- * - Neural Zero-Shot Voice Cloning (HiggsAudioV2 622 MB + Trim Editor + Optional Whisper 936 MB)
- * - Audio Production Studio (Job Queue, Persistent History + Rename, WAV/MP3 + ID3v2)
- * - iPhone/Mobile RAM Optimization & Offline PWA
+ * AI Voice Studio v2.0 — Main Application Controller (Model Manager V2)
+ *
+ * Architecture:
+ *   Download != Install Runtime != Load Model != Generate Audio
  */
 
-import { detectDeviceCapabilities, getStorageEstimate, formatBytes } from './device.js';
+import {
+  detectDeviceCapabilities,
+  getStorageEstimate,
+  requestPersistentStorage,
+  formatBytes,
+} from './device.js';
 import {
   MODEL_CATALOG,
+  MODEL_STATUS,
+  STATUS_META,
+  getModelSpec,
   inspectModels,
-  downloadArboModel,
+  downloadModel,
+  verifyModel,
   cancelModelDownload,
   deleteModel,
+  migrateLegacyStorage,
+  classifyModelError,
+  getDownloadQueueState,
+  onModelStateChange,
 } from './model-manager.js';
 import {
   EngineManager,
@@ -54,11 +65,10 @@ let isGenerating = false;
 let savedVoices = [];
 let audioHistory = [];
 let productionQueue = [];
-let currentAudio = null; // { pcm, sampleRate, wavBlob, wavUrl, peaks, title, duration }
+let currentAudio = null;
 let voiceFilter = 'all';
 
-// Voice Cloning state
-let cloneMode = 'neural'; // 'neural' | 'acoustic'
+let cloneMode = 'neural';
 let trimEditor = null;
 let hasCloneAudio = false;
 let isCloningBusy = false;
@@ -83,17 +93,19 @@ function showToast(msg) {
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 3400);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3600);
 }
 
-function showErrorBox(boxId, message) {
+function showErrorBox(boxId, message, recovery = null) {
   const el = $(boxId);
   if (!el) return;
   if (!message) {
     el.classList.add('hidden');
-    el.textContent = '';
+    el.innerHTML = '';
   } else {
-    el.textContent = message;
+    el.innerHTML = recovery
+      ? `<strong>${escapeHtml(message)}</strong><div style="margin-top:4px;font-size:12px;opacity:0.92;">${escapeHtml(recovery)}</div>`
+      : escapeHtml(message);
     el.classList.remove('hidden');
   }
 }
@@ -113,6 +125,26 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
+function renderStatusBadge(status, extra = '') {
+  const meta = STATUS_META[status] || { label: 'Belum Diunduh', badgeClass: '' };
+  const text = extra ? `${meta.label} (${extra})` : meta.label;
+  return `<span class="badge ${meta.badgeClass}">${escapeHtml(text)}</span>`;
+}
+
+function engineToModelId(engineId) {
+  return engineId === 'omnivoice' ? 'omnivoice-core' : 'arbo-paradee-8m';
+}
+
+function isModelUsable(st) {
+  return (
+    st &&
+    (st.status === MODEL_STATUS.READY ||
+      st.status === MODEL_STATUS.ACTIVE ||
+      st.status === MODEL_STATUS.LOADING ||
+      st.status === MODEL_STATUS.STORED)
+  );
+}
+
 // ─── Navigation ─────────────────────────────────────────────────────────────
 
 function switchView(viewId) {
@@ -124,35 +156,243 @@ function switchView(viewId) {
     btn.classList.toggle('active', btn.getAttribute('data-view') === viewId);
   });
 
-  if (viewId === 'settings') refreshModelManagerUI();
+  if (viewId === 'settings') refreshAllModelUI();
   if (viewId === 'voices') renderVoiceStudioAndLibrary();
-  if (viewId === 'cloning' && hasCloneAudio) trimEditor?.render();
+  if (viewId === 'cloning') {
+    renderCloneReadiness();
+    if (hasCloneAudio) trimEditor?.render();
+  }
+  if (viewId === 'tts') updateEngineStatusUI();
   window.scrollTo({ top: 0, behavior: 'instant' });
 }
 
-// ─── Engine & Voice Dropdowns ───────────────────────────────────────────────
+function updateNetworkStatusUI() {
+  const online = navigator.onLine !== false;
+  if (capabilities) capabilities.isOnline = online;
+  const sideNet = $('sidebar-net-status');
+  if (sideNet) {
+    sideNet.textContent = online ? 'Status jaringan: Online' : 'Mode Offline (Model lokal tetap tersedia)';
+    sideNet.style.color = online ? 'var(--text-dim)' : '#fbbf24';
+  }
+  const mobOff = $('mobile-offline-pill');
+  if (mobOff) mobOff.classList.toggle('hidden', online);
+}
+
+// ─── Unified Model Inspection & Live Progress Sync ──────────────────────────
+
+async function refreshAllModelUI() {
+  modelStates = await inspectModels({
+    capabilities,
+    runtimeStates: engineManager ? engineManager.getRuntimeStates() : {},
+  });
+  updateEngineStatusUI();
+  renderCloneReadiness();
+  await renderModelManagerView();
+  updateActiveRamBadge();
+}
+
+function updateActiveRamBadge() {
+  const badge = $('ram-active-badge');
+  if (!badge || !engineManager) return;
+  const rt = engineManager.getRuntimeStates();
+  const activeNames = [];
+  if (rt['arbo-paradee-8m'] === 'active') activeNames.push('ArboTTS');
+  if (rt['omnivoice-core'] === 'active') activeNames.push('OmniVoice');
+  if (rt['higgs-audio-encoder'] === 'active') activeNames.push('Encoder');
+  if (rt['whisper-large-v3-turbo'] === 'active') activeNames.push('Whisper');
+
+  if (activeNames.length > 0) {
+    badge.textContent = `Aktif di RAM: ${activeNames.join(', ')}`;
+    badge.className = 'badge green';
+  } else {
+    badge.textContent = 'Tidak ada model di RAM';
+    badge.className = 'badge';
+  }
+}
+
+function syncProgressBars(modelId, progress) {
+  const pct = progress?.percent ?? 0;
+  const loadedText =
+    progress?.loadedBytes != null && progress?.totalBytes
+      ? `${formatBytes(progress.loadedBytes)} / ${formatBytes(progress.totalBytes)}`
+      : '';
+  const detailText = [progress?.detail || 'Mengunduh...', loadedText].filter(Boolean).join(' • ');
+
+  const prefixes = ['dl', 'tts-dl', 'clone-dl'];
+  for (const pfx of prefixes) {
+    const wrap = $(`${pfx}-wrap-${modelId}`);
+    const det = $(`${pfx}-detail-${modelId}`);
+    const pctEl = $(`${pfx}-pct-${modelId}`);
+    const bar = $(`${pfx}-bar-${modelId}`);
+    if (!wrap) continue;
+    wrap.classList.remove('hidden');
+    if (det) det.textContent = detailText;
+    if (pctEl) pctEl.textContent = `${pct}%`;
+    if (bar) bar.style.width = `${Math.max(3, pct)}%`;
+  }
+}
+
+function renderDownloadQueueBanner() {
+  const banner = $('model-queue-banner');
+  if (!banner) return;
+  const q = getDownloadQueueState();
+  if (q.active.length === 0 && q.queued.length === 0) {
+    banner.classList.add('hidden');
+    return;
+  }
+  const activeLabels = q.active.map((a) => `${getModelSpec(a.modelId)?.shortName || a.modelId} (${a.percent ?? 0}%)`);
+  const queuedLabels = q.queued.map((id) => getModelSpec(id)?.shortName || id);
+  const parts = [];
+  if (activeLabels.length) parts.push(`<strong>Sedang mengunduh:</strong> ${escapeHtml(activeLabels.join(', '))}`);
+  if (queuedLabels.length) parts.push(`<strong>Dalam antrean:</strong> ${escapeHtml(queuedLabels.join(', '))}`);
+  banner.innerHTML = parts.join(' &nbsp;•&nbsp; ');
+  banner.classList.remove('hidden');
+}
+
+// ─── Core Independent Model Actions ─────────────────────────────────────────
+
+async function checkStorageBeforeBigDownload(modelId) {
+  const spec = getModelSpec(modelId);
+  if (!spec || spec.estimatedBytes < 100 * 1024 * 1024) return true;
+
+  const est = await getStorageEstimate();
+  const st = modelStates[modelId];
+  const remainingNeed = Math.max(0, (st?.totalBytes || spec.estimatedBytes) - (st?.cachedBytes || 0));
+
+  if (est.quota > 0 && est.remaining > 0 && est.remaining < remainingNeed * 1.12) {
+    const msg =
+      `Peringatan Ruang Penyimpanan:\n` +
+      `${spec.shortName} membutuhkan sisa sekitar ${formatBytes(remainingNeed)}, ` +
+      `sedangkan estimasi ruang kosong browser saat ini sekitar ${formatBytes(est.remaining)} ` +
+      `(estimasi browser tidak selalu sama persis dengan kapasitas fisik perangkat).\n\n` +
+      `Tetap lanjutkan unduhan?`;
+    return window.confirm(msg);
+  }
+  return true;
+}
+
+async function triggerIndependentDownload(modelId) {
+  const spec = getModelSpec(modelId);
+  if (!spec) return false;
+
+  const st = modelStates[modelId];
+  if (st && !st.compatible) {
+    showToast(st.compatReason || `${spec.shortName} tidak kompatibel dengan perangkat ini.`);
+    return false;
+  }
+
+  if (navigator.onLine === false) {
+    showToast('Perangkat sedang offline. Sambungkan internet untuk mengunduh model.');
+    return false;
+  }
+
+  const okSpace = await checkStorageBeforeBigDownload(modelId);
+  if (!okSpace) return false;
+
+  requestPersistentStorage().catch(() => {});
+  showToast(`Memulai unduhan ${spec.shortName} (Download Only)...`);
+
+  try {
+    const dlPromise = downloadModel(modelId, {
+      capabilities,
+      onProgress: (p) => {
+        syncProgressBars(modelId, p);
+        renderDownloadQueueBanner();
+      },
+    });
+    await refreshAllModelUI();
+    await dlPromise;
+    showToast(`${spec.shortName} berhasil diunduh, diverifikasi, dan siap digunakan!`);
+    await refreshAllModelUI();
+    return true;
+  } catch (err) {
+    const info = classifyModelError(err);
+    showToast(`${info.title}: ${info.message}`);
+    await refreshAllModelUI();
+    return false;
+  }
+}
+
+async function handleVerifyModel(modelId) {
+  const spec = getModelSpec(modelId);
+  if (!spec) return;
+  showToast(`Memverifikasi integritas ${spec.shortName}...`);
+  await refreshAllModelUI();
+  try {
+    const { report, state } = await verifyModel(modelId, { capabilities });
+    if (report.verified) {
+      showToast(`${spec.shortName} lolos verifikasi & siap digunakan.`);
+    } else {
+      showToast(`${spec.shortName} belum lengkap: ${report.reason || 'Silakan lanjutkan unduhan.'}`);
+    }
+    modelStates[modelId] = state;
+  } catch (err) {
+    const info = classifyModelError(err);
+    showToast(`Verifikasi gagal: ${info.message}`);
+  } finally {
+    await refreshAllModelUI();
+  }
+}
+
+async function handleLoadModelIntoRam(modelId) {
+  const spec = getModelSpec(modelId);
+  if (!spec) return false;
+
+  const st = modelStates[modelId];
+  if (!isModelUsable(st)) {
+    showToast(`${spec.shortName} belum diunduh. Unduh model terlebih dahulu.`);
+    return false;
+  }
+
+  showToast(`Memuat ${spec.shortName} ke RAM/GPU...`);
+  try {
+    await engineManager.loadModel(modelId, {
+      onStatus: (p) => {
+        setProgress(true, p.detail || `Memuat ${spec.shortName}...`, p.percent);
+      },
+    });
+    setProgress(false);
+    showToast(`${spec.shortName} aktif di memori & siap digunakan!`);
+    await refreshAllModelUI();
+    return true;
+  } catch (err) {
+    setProgress(false);
+    const info = classifyModelError(err);
+    showErrorBox('tts-error-box', `${info.title}: ${info.message}`, info.recovery);
+    showToast(info.title);
+    await refreshAllModelUI();
+    return false;
+  }
+}
+
+function handleUnloadModel(modelId) {
+  engineManager.unloadModel(modelId);
+  const label = modelId === 'all' ? 'Semua model aktif' : getModelSpec(modelId)?.shortName || modelId;
+  showToast(`${label} dilepas dari RAM/GPU (file di penyimpanan browser tetap aman).`);
+  refreshAllModelUI();
+}
+
+async function handleDeleteModel(modelId) {
+  const spec = getModelSpec(modelId);
+  if (!spec) return;
+  const ok = window.confirm(
+    `Hapus file "${spec.name}" dari penyimpanan browser?\n\nModel lain tidak akan ikut terhapus.`
+  );
+  if (!ok) return;
+
+  engineManager.unloadModel(modelId);
+  await deleteModel(modelId);
+  showToast(`${spec.shortName} dihapus secara independen.`);
+  await refreshAllModelUI();
+}
+
+// ─── Phase 8: Engine Switcher, Inline Controls & Voice Dropdowns ────────────
 
 function selectEngine(engineId, preferredVoiceId = null) {
   activeEngine = engineId;
   $('btn-engine-arbo').classList.toggle('active', engineId === 'arbo');
   $('btn-engine-omni').classList.toggle('active', engineId === 'omnivoice');
 
-  // Compatibility warning for OmniVoice (never silently degrade)
-  const warnEl = $('omni-compat-warning');
-  if (engineId === 'omnivoice' && capabilities && !capabilities.canRunOmniVoiceWebGPU) {
-    warnEl.classList.remove('hidden');
-    if (capabilities.lowMemory) {
-      warnEl.innerHTML =
-        '<strong>Perangkat belum mendukung OmniVoice WebGPU:</strong> Browser HP ini tidak memiliki fitur WebGPU <code>shader-f16</code> (butuh Safari iOS 26+ atau Chrome Android 121+). Gunakan <strong>ArboTTS Fast (9 MB)</strong>.';
-    } else {
-      warnEl.innerHTML =
-        '<strong>WebGPU f16 tidak terdeteksi:</strong> Di desktop, OmniVoice akan berjalan via fallback CPU (ONNX WASM) yang lebih lambat. Untuk hasil instan ID/EN, gunakan <strong>ArboTTS Fast</strong>.';
-    }
-  } else {
-    warnEl.classList.add('hidden');
-  }
-
-  // Languages
   const langSelect = $('tts-lang');
   const prevLang = langSelect.value;
   langSelect.innerHTML = '';
@@ -172,7 +412,6 @@ function selectEngine(engineId, preferredVoiceId = null) {
   }
   if (langs.some((l) => l.code === prevLang)) langSelect.value = prevLang;
 
-  // Voices (Saved Personal/Cloned for this engine + Built-in)
   const voiceSelect = $('tts-voice');
   voiceSelect.innerHTML = '';
 
@@ -183,7 +422,12 @@ function selectEngine(engineId, preferredVoiceId = null) {
     for (const pv of personalForEngine) {
       const opt = document.createElement('option');
       opt.value = `saved:${pv.id}`;
-      const tag = pv.kind === 'neural-clone' ? 'Neural Clone' : pv.kind === 'acoustic-clone' ? 'Acoustic Clone' : 'Profil Pribadi';
+      const tag =
+        pv.kind === 'neural-clone'
+          ? 'Neural Clone'
+          : pv.kind === 'acoustic-clone'
+          ? 'Acoustic Clone'
+          : 'Profil Pribadi';
       opt.textContent = `★ ${pv.name} — ${tag}`;
       grp.appendChild(opt);
     }
@@ -212,7 +456,7 @@ function selectEngine(engineId, preferredVoiceId = null) {
   }
 
   updateVoiceSelectionDetails();
-  updateEngineStatusBadges();
+  updateEngineStatusUI();
 }
 
 function getSelectedVoiceConfig() {
@@ -256,50 +500,103 @@ function updateVoiceSelectionDetails() {
   }
 }
 
-function updateEngineStatusBadges() {
-  const arboState = modelStates['arbo-paradee-8m'];
-  const omniState = modelStates['omnivoice-core'];
+function buildInlineEngineButtons(modelId, engineId, st) {
+  if (!st) return '';
+  const btns = [];
 
-  const arboBadge = $('badge-arbo-state');
-  if (arboState?.installed) {
-    arboBadge.textContent = 'Terpasang';
-    arboBadge.className = 'badge green';
-  } else {
-    arboBadge.textContent = '9 MB';
-    arboBadge.className = 'badge accent';
+  if (st.status === MODEL_STATUS.INCOMPATIBLE) {
+    return `<span style="font-size:11px;color:#fca5a5;">Tidak didukung perangkat ini</span>`;
   }
 
-  const omniBadge = $('badge-omni-state');
-  if (omniState?.installed) {
-    omniBadge.textContent = 'Terpasang';
-    omniBadge.className = 'badge green';
-  } else if (omniState?.partial) {
-    omniBadge.textContent = 'Resume';
-    omniBadge.className = 'badge amber';
-  } else {
-    omniBadge.textContent = '1.2 GB';
-    omniBadge.className = 'badge accent';
+  if (st.downloading) {
+    btns.push(`<button type="button" class="btn btn-danger btn-xs" data-tts-cancel="${modelId}">Batalkan</button>`);
+    return btns.join('');
   }
 
+  if (isModelUsable(st)) {
+    if (st.status === MODEL_STATUS.ACTIVE) {
+      btns.push(`<button type="button" class="btn btn-secondary btn-xs" data-tts-unload="${modelId}">Unload RAM</button>`);
+    } else {
+      btns.push(`<button type="button" class="btn btn-primary btn-xs" data-tts-use="${modelId}" data-tts-eng="${engineId}">Gunakan</button>`);
+    }
+    btns.push(`<button type="button" class="btn btn-danger btn-xs" data-tts-del="${modelId}">Hapus</button>`);
+  } else {
+    const label = st.partial ? 'Lanjutkan' : 'Unduh';
+    btns.push(`<button type="button" class="btn btn-primary btn-xs" data-tts-dl="${modelId}">${label}</button>`);
+    if (st.partial) {
+      btns.push(`<button type="button" class="btn btn-danger btn-xs" data-tts-del="${modelId}">Hapus</button>`);
+    }
+  }
+  return btns.join('');
+}
+
+function updateEngineStatusUI() {
+  const arboSt = modelStates['arbo-paradee-8m'];
+  const omniSt = modelStates['omnivoice-core'];
+
+  if (arboSt) {
+    const b = $('badge-arbo-state');
+    b.textContent = arboSt.statusMeta.label;
+    b.className = `badge ${arboSt.statusMeta.badgeClass}`;
+    $('tts-arbo-meta').textContent = `ID & EN • ${arboSt.backendLabel} • ${formatBytes(arboSt.totalBytes)}`;
+    $('tts-actions-arbo').innerHTML = buildInlineEngineButtons('arbo-paradee-8m', 'arbo', arboSt);
+    if (!arboSt.downloading) $('tts-dl-wrap-arbo-paradee-8m')?.classList.add('hidden');
+    else if (arboSt.downloadProgress) syncProgressBars('arbo-paradee-8m', arboSt.downloadProgress);
+  }
+
+  if (omniSt) {
+    const b = $('badge-omni-state');
+    b.textContent = omniSt.statusMeta.label;
+    b.className = `badge ${omniSt.statusMeta.badgeClass}`;
+    $('tts-omni-meta').textContent = `Multilingual • ${omniSt.backendLabel} • ${formatBytes(omniSt.totalBytes)}`;
+    $('tts-actions-omni').innerHTML = buildInlineEngineButtons('omnivoice-core', 'omnivoice', omniSt);
+    if (!omniSt.downloading) $('tts-dl-wrap-omnivoice-core')?.classList.add('hidden');
+    else if (omniSt.downloadProgress) syncProgressBars('omnivoice-core', omniSt.downloadProgress);
+  }
+
+  const curModelId = engineToModelId(activeEngine);
+  const curSt = modelStates[curModelId];
   const statusBadge = $('tts-engine-status-badge');
-  if (activeEngine === 'arbo') {
-    statusBadge.textContent = engineManager?.arboReady
-      ? 'WASM SIMD Aktif'
-      : arboState?.installed
-      ? 'Tersimpan di Browser'
-      : 'Unduh Otomatis (9 MB)';
-    statusBadge.className = engineManager?.arboReady ? 'badge green' : 'badge accent';
+  if (curSt) {
+    statusBadge.textContent = `${curSt.statusMeta.label}${curSt.status === MODEL_STATUS.ACTIVE ? ` (${curSt.backendLabel})` : ''}`;
+    statusBadge.className = `badge ${curSt.statusMeta.badgeClass}`;
+  }
+
+  const warnEl = $('omni-compat-warning');
+  if (activeEngine === 'omnivoice' && omniSt && !omniSt.compatible) {
+    warnEl.classList.remove('hidden');
+    warnEl.innerHTML = `<strong>Perangkat tidak kompatibel dengan OmniVoice:</strong> ${escapeHtml(omniSt.compatReason || '')}`;
+  } else if (activeEngine === 'omnivoice' && capabilities && !capabilities.canRunOmniVoiceWebGPU && !capabilities.lowMemory) {
+    warnEl.classList.remove('hidden');
+    warnEl.innerHTML =
+      '<strong>Mode ONNX Desktop:</strong> WebGPU <code>shader-f16</code> tidak terdeteksi; OmniVoice menggunakan paket ONNX Desktop (lebih lambat di CPU). Untuk hasil instan ID/EN, gunakan <strong>ArboTTS Fast</strong>.';
   } else {
-    statusBadge.textContent = engineManager?.omniReady
-      ? `Aktif (${engineManager.omniBackend})`
-      : omniState?.installed
-      ? 'Tersimpan di Browser'
-      : 'Perlu Unduh (~1.2 GB)';
-    statusBadge.className = engineManager?.omniReady ? 'badge green' : 'badge amber';
+    warnEl.classList.add('hidden');
+  }
+
+  const noticeEl = $('tts-model-notice');
+  if (curSt && curSt.compatible && !isModelUsable(curSt) && !curSt.downloading) {
+    const spec = getModelSpec(curModelId);
+    const btnLabel = curSt.partial ? `Lanjutkan Unduhan ${spec.shortName}` : `Unduh ${spec.shortName} (${spec.sizeLabel})`;
+    noticeEl.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+        <div>
+          <strong>${escapeHtml(spec.shortName)} ${escapeHtml(curSt.statusMeta.label)}.</strong>
+          Unduh model terlebih dahulu sebelum generate audio (tidak akan menjalankan AI saat mengunduh).
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary btn-xs" data-tts-dl="${curModelId}">${escapeHtml(btnLabel)}</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-view="settings">Model Manager</button>
+        </div>
+      </div>
+    `;
+    noticeEl.classList.remove('hidden');
+  } else {
+    noticeEl.classList.add('hidden');
   }
 }
 
-// ─── TTS Synthesis & Production Queue (Phase 7) ─────────────────────────────
+// ─── TTS Synthesis & Production Queue ───────────────────────────────────────
 
 function setProgress(visible, detail = '', percent = null) {
   const wrap = $('tts-progress');
@@ -371,11 +668,28 @@ function buildCurrentJobSpec(overrides = {}) {
 }
 
 async function executeJob(job, { autoPlay = true } = {}) {
-  if (job.engine === 'omnivoice' && !modelStates['omnivoice-core']?.installed) {
-    const ok = window.confirm(
-      'OmniVoice Pro membutuhkan unduhan ~1.2 GB dari Hugging Face (disimpan lokal di perangkat). Lanjutkan mengunduh sekarang?'
+  const modelId = engineToModelId(job.engine);
+  const spec = getModelSpec(modelId);
+  const st = modelStates[modelId];
+
+  if (st && !st.compatible) {
+    throw Object.assign(new Error(st.compatReason || `${spec.shortName} tidak kompatibel dengan perangkat ini.`), {
+      code: 'incompatible',
+    });
+  }
+
+  if (!isModelUsable(st)) {
+    const wantDownload = window.confirm(
+      `${spec.shortName} (${spec.sizeLabel}) belum diunduh atau belum lengkap di browser.\n\nUnduh model sekarang terlebih dahulu?`
     );
-    if (!ok) throw new Error('Unduhan dibatalkan oleh pengguna.');
+    if (!wantDownload) {
+      throw Object.assign(
+        new Error(`Model ${spec.shortName} belum diunduh. Unduh melalui tombol "Unduh" di menu TTS atau Model Manager.`),
+        { code: 'aborted' }
+      );
+    }
+    const ok = await triggerIndependentDownload(modelId);
+    if (!ok) throw new Error(`Unduhan ${spec.shortName} belum selesai.`);
   }
 
   let result;
@@ -418,9 +732,7 @@ async function executeJob(job, { autoPlay = true } = {}) {
 
   await refreshHistoryFromDb();
   loadAudioIntoPlayer({ ...savedItem, latencyMs: result.latencyMs, autoPlay });
-
-  modelStates = await inspectModels();
-  updateEngineStatusBadges();
+  await refreshAllModelUI();
   return savedItem;
 }
 
@@ -438,19 +750,22 @@ async function handleGenerate(overrides = {}) {
   $('btn-generate').disabled = true;
   $('btn-add-queue').disabled = true;
   $('btn-cancel-gen').classList.remove('hidden');
-  setProgress(true, 'Menyiapkan mesin AI...', 5);
+  setProgress(true, 'Memeriksa kesiapan model...', 5);
 
   try {
     await executeJob(job, { autoPlay: true });
     showToast('Audio selesai dibuat & tersimpan di riwayat!');
     if (prefs.autoUnloadRam) {
       engineManager.unload('all');
-      updateEngineStatusBadges();
+      await refreshAllModelUI();
     }
   } catch (err) {
     console.error('[TTS]', err);
-    showErrorBox('tts-error-box', err.message || 'Gagal menghasilkan audio.');
-    showToast('Terjadi kesalahan saat generate audio.');
+    const info = classifyModelError(err);
+    if (info.code !== 'aborted') {
+      showErrorBox('tts-error-box', `${info.title}: ${info.message}`, info.recovery);
+    }
+    showToast(info.title);
   } finally {
     isGenerating = false;
     $('btn-generate').disabled = false;
@@ -473,22 +788,8 @@ function renderQueue() {
   list.innerHTML = '';
 
   for (const job of productionQueue) {
-    const badgeClass =
-      job.status === 'done'
-        ? 'green'
-        : job.status === 'running'
-        ? 'accent'
-        : job.status === 'error'
-        ? 'red'
-        : '';
-    const statusLabel =
-      job.status === 'done'
-        ? 'Selesai'
-        : job.status === 'running'
-        ? 'Diproses...'
-        : job.status === 'error'
-        ? 'Gagal'
-        : 'Menunggu';
+    const badgeClass = job.status === 'done' ? 'green' : job.status === 'running' ? 'accent' : job.status === 'error' ? 'red' : '';
+    const statusLabel = job.status === 'done' ? 'Selesai' : job.status === 'running' ? 'Diproses...' : job.status === 'error' ? 'Gagal' : 'Menunggu';
 
     const row = document.createElement('div');
     row.className = 'queue-item';
@@ -529,7 +830,8 @@ async function runProductionQueue() {
         completed++;
       } catch (err) {
         job.status = 'error';
-        showErrorBox('tts-error-box', `Antrean gagal pada "${job.text.slice(0, 32)}...": ${err.message}`);
+        const info = classifyModelError(err);
+        showErrorBox('tts-error-box', `Antrean gagal pada "${job.text.slice(0, 32)}...": ${info.message}`, info.recovery);
         if (engineManager.activeSynthesisAbort) break;
       }
       renderQueue();
@@ -537,7 +839,7 @@ async function runProductionQueue() {
     if (completed > 0) showToast(`${completed} pekerjaan antrean selesai diproduksi!`);
     if (prefs.autoUnloadRam) {
       engineManager.unload('all');
-      updateEngineStatusBadges();
+      await refreshAllModelUI();
     }
   } finally {
     isGenerating = false;
@@ -620,7 +922,7 @@ function triggerDownload(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-// ─── Voice Studio & Voice Library (Phase 5) ─────────────────────────────────
+// ─── Voice Studio & Voice Library ───────────────────────────────────────────
 
 async function refreshSavedVoices() {
   savedVoices = await listSavedVoices();
@@ -629,7 +931,6 @@ async function refreshSavedVoices() {
 }
 
 function renderVoiceStudioAndLibrary() {
-  // 1. Saved Personal & Cloned Voices
   $('saved-voices-count').textContent = String(savedVoices.length);
   const savedGrid = $('saved-voices-grid');
   if (savedVoices.length === 0) {
@@ -638,12 +939,7 @@ function renderVoiceStudioAndLibrary() {
   } else {
     savedGrid.innerHTML = '';
     for (const pv of savedVoices) {
-      const tag =
-        pv.kind === 'neural-clone'
-          ? 'Neural Clone'
-          : pv.kind === 'acoustic-clone'
-          ? 'Acoustic Clone'
-          : 'Voice Studio';
+      const tag = pv.kind === 'neural-clone' ? 'Neural Clone' : pv.kind === 'acoustic-clone' ? 'Acoustic Clone' : 'Voice Studio';
       const engLabel = pv.engine === 'omnivoice' ? 'OmniVoice Pro' : 'ArboTTS Fast';
       const card = document.createElement('div');
       card.className = 'voice-card';
@@ -666,17 +962,12 @@ function renderVoiceStudioAndLibrary() {
     }
   }
 
-  // 2. Built-in Voice Library
   const grid = $('voice-library-grid');
   grid.innerHTML = '';
 
   const allVoices = [
     ...ARBO_VOICES.map((v) => ({ ...v, engine: 'arbo', engineLabel: 'ArboTTS Fast (9 MB)' })),
-    ...OMNIVOICE_VOICES.filter((v) => v.id !== 'omni-custom').map((v) => ({
-      ...v,
-      engine: 'omnivoice',
-      engineLabel: 'OmniVoice Pro (WebGPU)',
-    })),
+    ...OMNIVOICE_VOICES.filter((v) => v.id !== 'omni-custom').map((v) => ({ ...v, engine: 'omnivoice', engineLabel: 'OmniVoice Pro (WebGPU)' })),
   ];
 
   const filtered = allVoices.filter((v) => {
@@ -707,7 +998,7 @@ function renderVoiceStudioAndLibrary() {
   }
 }
 
-// ─── Voice Cloning Workflow (Phase 6) ───────────────────────────────────────
+// ─── Phase 9: Voice Cloning Readiness Panel & Workflow ──────────────────────
 
 function setCloneMode(mode) {
   cloneMode = mode;
@@ -716,6 +1007,98 @@ function setCloneMode(mode) {
   $('clone-neural-fields').classList.toggle('hidden', mode !== 'neural');
   $('clone-acoustic-metrics').classList.toggle('hidden', mode !== 'acoustic');
   showErrorBox('clone-error-box', null);
+  renderCloneReadiness();
+}
+
+function renderCloneComponentRow(modelId, title, subtitle, { optionalLabel = '' } = {}) {
+  const spec = getModelSpec(modelId);
+  const st = modelStates[modelId];
+  if (!spec || !st) return '';
+
+  const sizeInfo = `${formatBytes(st.cachedBytes)} / ${formatBytes(st.totalBytes)}`;
+  const btns = [];
+  if (!st.compatible) {
+    btns.push(`<span style="font-size:11.5px;color:#fca5a5;">${escapeHtml(st.compatReason || 'Tidak kompatibel')}</span>`);
+  } else if (st.downloading) {
+    btns.push(`<button type="button" class="btn btn-danger btn-xs" data-clone-cancel="${modelId}">Batalkan</button>`);
+  } else {
+    if (!isModelUsable(st)) {
+      const dlText = st.partial ? `Lanjutkan ${spec.shortName}` : `Unduh ${spec.shortName}`;
+      btns.push(`<button type="button" class="btn btn-primary btn-xs" data-clone-dl="${modelId}">${escapeHtml(dlText)}</button>`);
+    } else {
+      btns.push(`<button type="button" class="btn btn-secondary btn-xs" data-clone-verify="${modelId}">Verifikasi</button>`);
+    }
+    if (isModelUsable(st) || st.partial) {
+      btns.push(`<button type="button" class="btn btn-danger btn-xs" data-clone-del="${modelId}">Hapus</button>`);
+    }
+  }
+
+  return `
+    <div class="readiness-row">
+      <div class="readiness-head">
+        <div>
+          <div class="readiness-title">${escapeHtml(title)} ${optionalLabel ? `<span class="badge">${escapeHtml(optionalLabel)}</span>` : ''}</div>
+          <div class="readiness-sub">${escapeHtml(subtitle)} • ${escapeHtml(st.backendLabel)} • ${escapeHtml(sizeInfo)}</div>
+        </div>
+        ${renderStatusBadge(st.status)}
+      </div>
+      <div class="progress-wrap ${st.downloading ? '' : 'hidden'}" id="clone-dl-wrap-${modelId}" style="margin-top:0;padding:8px;">
+        <div class="progress-head" style="font-size:11.5px;margin-bottom:5px;">
+          <span id="clone-dl-detail-${modelId}">${escapeHtml(st.downloadProgress?.detail || 'Mengunduh...')}</span>
+          <span id="clone-dl-pct-${modelId}">${st.downloadProgress?.percent ?? 0}%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="clone-dl-bar-${modelId}" style="width:${Math.max(3, st.downloadProgress?.percent ?? 0)}%;"></div>
+        </div>
+      </div>
+      <div class="btn-row">${btns.join('')}</div>
+    </div>
+  `;
+}
+
+function renderCloneReadiness() {
+  const body = $('clone-readiness-body');
+  const titleEl = $('clone-readiness-title');
+  if (!body) return;
+
+  if (cloneMode === 'neural') {
+    if (titleEl) titleEl.textContent = 'Kesiapan Model — Neural Zero-Shot';
+    body.innerHTML = [
+      renderCloneComponentRow(
+        'higgs-audio-encoder',
+        'HiggsAudioV2 Voice Encoder',
+        'Wajib untuk ekstraksi voice tokens dari audio referensi (~622 MB, independen dari OmniVoice Core)'
+      ),
+      renderCloneComponentRow(
+        'omnivoice-core',
+        'OmniVoice Pro Core',
+        'Dependensi tahap TTS untuk memutar profil suara hasil Neural Zero-Shot (~1.2 GB)'
+      ),
+      renderCloneComponentRow(
+        'whisper-large-v3-turbo',
+        'Whisper Large-v3-Turbo',
+        'Untuk Auto-Transkrip audio referensi (~936 MB). Tidak wajib — transkrip manual selalu tersedia',
+        { optionalLabel: 'Opsional' }
+      ),
+    ].join('');
+
+    const wSt = modelStates['whisper-large-v3-turbo'];
+    const wBtn = $('btn-whisper-asr');
+    if (wBtn && wSt) {
+      if (!wSt.compatible) wBtn.textContent = 'Auto-Transkrip (Butuh WebGPU f16)';
+      else if (isModelUsable(wSt)) wBtn.textContent = 'Auto-Transkrip (Whisper Siap)';
+      else wBtn.textContent = 'Auto-Transkrip (Unduh Whisper 936 MB)';
+    }
+  } else {
+    if (titleEl) titleEl.textContent = 'Kesiapan Model — Acoustic Fast';
+    body.innerHTML = [
+      renderCloneComponentRow(
+        'arbo-paradee-8m',
+        'ArboTTS Fast (Paradee-8M INT8)',
+        'Dipakai bersama TTS & Acoustic Fast (+ DSP). Tidak memerlukan encoder tambahan dan tidak mengunduh duplikat'
+      ),
+    ].join('');
+  }
 }
 
 function setCloneProgress(visible, detail = '', percent = null) {
@@ -739,7 +1122,6 @@ async function handleCloneAudioLoaded(blob, label) {
     $('clone-trim-card').classList.remove('hidden');
     $('clone-save-card').classList.remove('hidden');
 
-    // Run lightweight acoustic analysis right away so acoustic mode metrics are ready
     const analysis = analyzeReferenceAudio(audioBuf);
     $('clone-f0').textContent = `${analysis.f0} Hz`;
     $('clone-gender').textContent = analysis.gender === 'female' ? 'Wanita' : 'Pria';
@@ -757,32 +1139,50 @@ async function handleWhisperTranscribe() {
   if (!hasCloneAudio || isCloningBusy) return;
   showErrorBox('clone-error-box', null);
 
-  const ok = window.confirm(
-    'Auto-transkrip menggunakan Whisper large-v3-turbo (~936 MB dari Hugging Face). Kamu juga bisa ketik transkrip manual agar lebih cepat dan hemat storage. Tetap jalankan Whisper?'
-  );
-  if (!ok) return;
+  const wSt = modelStates['whisper-large-v3-turbo'];
+  if (wSt && !wSt.compatible) {
+    showErrorBox(
+      'clone-error-box',
+      wSt.compatReason || 'Whisper membutuhkan WebGPU shader-f16.',
+      'Ketik transkrip secara manual di kotak teks — lebih cepat dan tidak perlu mengunduh Whisper.'
+    );
+    return;
+  }
+
+  if (!isModelUsable(wSt)) {
+    const ok = window.confirm(
+      'Whisper Large-v3-Turbo (~936 MB) belum diunduh. Kamu bisa tetap mengetik transkrip manual tanpa mengunduh Whisper.\n\nUnduh Whisper secara mandiri sekarang?'
+    );
+    if (!ok) return;
+    const downloaded = await triggerIndependentDownload('whisper-large-v3-turbo');
+    if (!downloaded) return;
+  }
 
   isCloningBusy = true;
   $('btn-whisper-asr').disabled = true;
   $('btn-create-clone').disabled = true;
   $('btn-cancel-clone').classList.remove('hidden');
-  setCloneProgress(true, 'Menyiapkan audio 16 kHz untuk Whisper...', 5);
+  setCloneProgress(true, 'Menyiapkan audio 16 kHz untuk Whisper (lokal)...', 10);
 
   try {
     const pcm16k = await trimEditor.getTrimmedPcm(16000);
-    const res = await engineManager.transcribeReferenceAudio(pcm16k, (p) => {
-      setCloneProgress(true, p.detail, p.percent);
-    });
+    const res = await engineManager.transcribeReferenceAudio(
+      pcm16k,
+      (p) => setCloneProgress(true, p.detail, p.percent),
+      { localOnly: true }
+    );
     $('clone-ref-text').value = res.text.trim();
     showToast('Transkrip otomatis selesai! Periksa kembali ketepatan teksnya.');
   } catch (err) {
-    showErrorBox('clone-error-box', err.message || 'Gagal menjalankan Whisper.');
+    const info = classifyModelError(err);
+    showErrorBox('clone-error-box', `${info.title}: ${info.message}`, info.recovery);
   } finally {
     isCloningBusy = false;
     $('btn-whisper-asr').disabled = false;
     $('btn-create-clone').disabled = false;
     $('btn-cancel-clone').classList.add('hidden');
     setCloneProgress(false);
+    await refreshAllModelUI();
   }
 }
 
@@ -807,7 +1207,12 @@ async function handleCreateCloneProfile() {
         defaultSpeed: 1.0,
       });
       await refreshSavedVoices();
-      showToast(`Profil "${profile.name}" disimpan!`);
+      const arboReady = isModelUsable(modelStates['arbo-paradee-8m']);
+      showToast(
+        arboReady
+          ? `Profil "${profile.name}" disimpan & siap digunakan di ArboTTS!`
+          : `Profil "${profile.name}" disimpan! Unduh ArboTTS (~9 MB) di menu TTS untuk memutarnya.`
+      );
       selectEngine('arbo', profile.id);
       switchView('tts');
     } catch (err) {
@@ -816,84 +1221,194 @@ async function handleCreateCloneProfile() {
     return;
   }
 
-  // Neural Zero-Shot Voice Cloning (HiggsAudioV2 622 MB Encoder)
   const refText = ($('clone-ref-text').value || '').trim();
   if (!refText) {
     showErrorBox(
       'clone-error-box',
-      'Masukkan transkrip kata-kata yang diucapkan di potongan audio (atau klik Auto-Transkrip Whisper) agar hasil cloning akurat.'
+      'Transkrip audio referensi masih kosong.',
+      'Ketik persis kalimat yang diucapkan pada potongan audio (atau gunakan tombol Auto-Transkrip Whisper).'
     );
     return;
   }
 
-  const ok = window.confirm(
-    'Neural Zero-Shot Cloning menggunakan HiggsAudioV2 Voice Encoder (~622 MB dari Hugging Face, disimpan di browser). Model TTS akan dilepas sementara dari RAM agar aman di iPhone. Lanjutkan?'
-  );
-  if (!ok) return;
+  const encSt = modelStates['higgs-audio-encoder'];
+  if (encSt && !encSt.compatible) {
+    showErrorBox(
+      'clone-error-box',
+      encSt.compatReason || 'Perangkat belum mendukung HiggsAudioV2 Voice Encoder.',
+      'Beralih ke metode Acoustic Fast (ArboTTS) untuk perangkat ini.'
+    );
+    return;
+  }
+
+  if (!isModelUsable(encSt)) {
+    const ok = window.confirm(
+      'HiggsAudioV2 Voice Encoder (~622 MB) belum diunduh di browser.\n\nUnduh Encoder terlebih dahulu sekarang? (Setelah terunduh, ekstraksi embedding bisa dijalankan kapan saja tanpa unduh ulang.)'
+    );
+    if (!ok) {
+      showErrorBox(
+        'clone-error-box',
+        'HiggsAudioV2 Voice Encoder belum tersedia.',
+        'Klik "Unduh HiggsAudioV2 Encoder" pada panel Kesiapan Model di atas sebelum mengekstrak embedding.'
+      );
+      return;
+    }
+    const downloaded = await triggerIndependentDownload('higgs-audio-encoder');
+    if (!downloaded) return;
+  }
 
   isCloningBusy = true;
   $('btn-create-clone').disabled = true;
   $('btn-whisper-asr').disabled = true;
   $('btn-cancel-clone').classList.remove('hidden');
-  setCloneProgress(true, 'Menyiapkan potongan audio 24 kHz...', 5);
+  setCloneProgress(true, 'Menyiapkan potongan audio 24 kHz & memuat Encoder lokal...', 10);
 
   try {
     const pcm24k = await trimEditor.getTrimmedPcm(24000);
-    const enc = await engineManager.encodeVoiceReference(pcm24k, (p) => {
-      setCloneProgress(true, p.detail, p.percent);
-    });
+    const enc = await engineManager.encodeVoiceReference(
+      pcm24k,
+      (p) => setCloneProgress(true, p.detail, p.percent),
+      { localOnly: true }
+    );
 
     const profile = await saveVoiceProfile({
       name,
       description: description || `Neural Clone (${enc.duration.toFixed(1)} dtk • ${enc.tokenCount} token)`,
       engine: 'omnivoice',
       kind: 'neural-clone',
-      refTokens: enc.tokens, // Int32Array stored locally in IndexedDB
+      refTokens: enc.tokens,
       refText,
       defaultSpeed: 1.0,
     });
 
     await refreshSavedVoices();
-    showToast(`Profil Neural Voice Clone "${profile.name}" berhasil disimpan!`);
+    const omniReady = isModelUsable(modelStates['omnivoice-core']);
+    showToast(
+      omniReady
+        ? `Profil Neural Clone "${profile.name}" disimpan & siap dipakai!`
+        : `Profil "${profile.name}" disimpan! Unduh OmniVoice Pro untuk memutar suara ini di menu TTS.`
+    );
     selectEngine('omnivoice', profile.id);
     switchView('tts');
   } catch (err) {
     console.error('[Clone]', err);
-    showErrorBox('clone-error-box', err.message || 'Gagal mengekstrak voice embedding.');
+    const info = classifyModelError(err);
+    showErrorBox('clone-error-box', `${info.title}: ${info.message}`, info.recovery);
   } finally {
     isCloningBusy = false;
     $('btn-create-clone').disabled = false;
     $('btn-whisper-asr').disabled = false;
     $('btn-cancel-clone').classList.add('hidden');
     setCloneProgress(false);
+    await refreshAllModelUI();
   }
 }
 
-// ─── Model Manager & Diagnostics UI ─────────────────────────────────────────
+// ─── Phase 7, 10, 11, 14: Model Manager V2 & Diagnostics UI ─────────────────
 
-async function refreshModelManagerUI() {
-  modelStates = await inspectModels();
-  updateEngineStatusBadges();
+async function renderModelManagerView() {
+  renderDownloadQueueBanner();
 
   const est = await getStorageEstimate();
-  const usedBytes =
-    (modelStates['arbo-paradee-8m']?.cachedBytes || 0) +
-    (modelStates['omnivoice-core']?.cachedBytes || 0);
-  $('storage-usage-text').textContent = `Model terpasang: ${formatBytes(usedBytes)} (Total situs: ${formatBytes(est.usage)})`;
-  $('storage-quota-text').textContent = est.quota ? `Kuota: ${formatBytes(est.quota)}` : '';
+  const totalVerifiedBytes = Object.values(modelStates).reduce((s, m) => s + (m?.cachedBytes || 0), 0);
+  const persistLabel = capabilities?.storagePersisted ? ' • Persisten' : '';
+  $('storage-usage-text').textContent =
+    `Model terverifikasi: ${formatBytes(totalVerifiedBytes)} (Total situs: ${formatBytes(est.usage)}${persistLabel})`;
+  $('storage-quota-text').textContent = est.quota ? `Estimasi kuota: ${formatBytes(est.quota)}` : '';
   const pct = est.quota ? Math.min(100, Math.round((est.usage / est.quota) * 100)) : 0;
-  $('storage-bar').style.width = `${Math.max(usedBytes > 0 ? 3 : 0, pct)}%`;
+  $('storage-bar').style.width = `${Math.max(totalVerifiedBytes > 0 ? 3 : 0, pct)}%`;
 
   const container = $('model-manager-list');
+  if (!container) return;
   container.innerHTML = '';
 
   for (const m of MODEL_CATALOG) {
-    const st = modelStates[m.id] || { installed: false, partial: false, cachedBytes: 0, totalBytes: m.sizeBytes };
-    const statusBadge = st.installed
-      ? '<span class="badge green">Terpasang</span>'
-      : st.partial
-      ? `<span class="badge amber">Sebagian (${formatBytes(st.cachedBytes)})</span>`
-      : '<span class="badge">Belum Diunduh</span>';
+    const st = modelStates[m.id] || {
+      status: MODEL_STATUS.NOT_DOWNLOADED,
+      statusMeta: STATUS_META[MODEL_STATUS.NOT_DOWNLOADED],
+      compatible: true,
+      backendLabel: m.supportedBackends.join(' / '),
+      cachedBytes: 0,
+      totalBytes: m.estimatedBytes,
+      storages: [],
+      files: [],
+    };
+
+    const storageText =
+      st.storages?.length > 0
+        ? st.storages.map((s) => (s === 'opfs' ? 'OPFS' : s === 'indexeddb' ? 'IndexedDB' : s === 'cache-api' ? 'Cache API' : 'Manifest Cache')).join(' + ')
+        : m.storageFormat;
+
+    const depsText = m.usedBy?.join(', ') || '-';
+    const sizeDisplay = `${formatBytes(st.cachedBytes)} / ${formatBytes(st.totalBytes)}`;
+
+    const fileRowsHtml = (st.files || [])
+      .map((f) => {
+        const fBadge = f.corrupted
+          ? '<span class="badge red">Rusak</span>'
+          : f.verified || f.complete
+          ? '<span class="badge green">Lengkap</span>'
+          : f.verifiedBytes > 0
+          ? `<span class="badge amber">Sebagian (${f.doneParts}/${f.totalParts})</span>`
+          : '<span class="badge">Belum</span>';
+        const chunkText = f.totalParts > 1 ? ` • Chunk ${f.doneParts}/${f.totalParts} (kurang ${f.missingParts})` : '';
+        return `
+          <div class="file-detail-item">
+            <div>
+              <div class="file-detail-name">${escapeHtml(f.name)}</div>
+              <div class="file-detail-meta">
+                ${formatBytes(f.verifiedBytes)} / ${formatBytes(f.expectedBytes || f.actualBytes)} • ${escapeHtml(f.storage)}${escapeHtml(chunkText)}
+                ${f.reason ? ` • <span style="color:#fca5a5;">${escapeHtml(f.reason)}</span>` : ''}
+              </div>
+            </div>
+            ${fBadge}
+          </div>
+        `;
+      })
+      .join('');
+
+    const actionBtns = [];
+    if (!st.compatible) {
+      actionBtns.push(`<button class="btn btn-secondary btn-sm" disabled>Tidak Kompatibel</button>`);
+    } else if (st.downloading) {
+      actionBtns.push(`<button class="btn btn-danger btn-sm" data-cancel-model="${m.id}">Batalkan Unduhan</button>`);
+    } else {
+      if (isModelUsable(st)) {
+        if (m.id === 'arbo-paradee-8m' || m.id === 'omnivoice-core') {
+          if (st.status === MODEL_STATUS.ACTIVE) {
+            actionBtns.push(`<button class="btn btn-secondary btn-sm" data-unload-model="${m.id}">Unload RAM/GPU</button>`);
+          } else {
+            actionBtns.push(`<button class="btn btn-primary btn-sm" data-load-model="${m.id}">Muat ke RAM/GPU</button>`);
+          }
+        }
+        actionBtns.push(`<button class="btn btn-secondary btn-sm" data-verify-model="${m.id}">Verifikasi</button>`);
+        actionBtns.push(`<button class="btn btn-danger btn-sm" data-del-model="${m.id}">Hapus Model</button>`);
+      } else {
+        const dlLabel =
+          st.status === MODEL_STATUS.PARTIAL || st.status === MODEL_STATUS.INCOMPLETE
+            ? 'Lanjutkan Unduhan'
+            : st.status === MODEL_STATUS.FAILED
+            ? 'Coba Unduh Ulang'
+            : 'Unduh Model';
+        actionBtns.push(`<button class="btn btn-primary btn-sm" data-dl-model="${m.id}">${dlLabel}</button>`);
+        if (st.cachedBytes > 0 || st.partial) {
+          actionBtns.push(`<button class="btn btn-secondary btn-sm" data-verify-model="${m.id}">Verifikasi</button>`);
+          actionBtns.push(`<button class="btn btn-danger btn-sm" data-del-model="${m.id}">Hapus Sisa</button>`);
+        }
+      }
+    }
+
+    const errHtml =
+      st.lastError && st.status !== MODEL_STATUS.READY && st.status !== MODEL_STATUS.ACTIVE && !st.downloading
+        ? `<div class="notice red" style="margin-top:8px;margin-bottom:10px;">
+             <strong>${escapeHtml(st.lastError.title || 'Catatan Integritas')}:</strong> ${escapeHtml(st.lastError.message || '')}
+             ${st.lastError.recovery ? `<div style="margin-top:3px;font-size:12px;">${escapeHtml(st.lastError.recovery)}</div>` : ''}
+           </div>`
+        : '';
+
+    const compatHtml = !st.compatible
+      ? `<div class="notice amber" style="margin-top:8px;margin-bottom:10px;">${escapeHtml(st.compatReason || '')}</div>`
+      : '';
 
     const card = document.createElement('div');
     card.className = 'model-card';
@@ -901,84 +1416,93 @@ async function refreshModelManagerUI() {
       <div class="card-header" style="margin-bottom:6px;">
         <div>
           <div style="font-weight:700;font-size:15.5px;">${escapeHtml(m.name)}</div>
-          <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(m.badge)}</div>
+          <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(m.category)} • ${escapeHtml(m.badge)}</div>
         </div>
-        ${statusBadge}
+        ${renderStatusBadge(st.status, st.queued && !st.downloadProgress ? 'Antrean' : '')}
       </div>
       <p style="font-size:13px;color:var(--text-muted);margin:6px 0 10px;">${escapeHtml(m.description)}</p>
+      ${compatHtml}
+      ${errHtml}
       <div class="model-meta-grid">
-        <div class="meta-pill"><span>Ukuran</span><strong>${escapeHtml(m.sizeLabel)}</strong></div>
-        <div class="meta-pill"><span>Runtime</span><strong>${escapeHtml(m.runtime)}</strong></div>
-        <div class="meta-pill"><span>Sumber</span><strong>${escapeHtml(m.sourceLabel)}</strong></div>
-        <div class="meta-pill"><span>Lisensi</span><strong>${escapeHtml(m.license)}</strong></div>
+        <div class="meta-pill"><span>Penyimpanan Aktual</span><strong>${escapeHtml(sizeDisplay)}</strong></div>
+        <div class="meta-pill"><span>Backend</span><strong>${escapeHtml(st.backendLabel)}</strong></div>
+        <div class="meta-pill"><span>Format Storage</span><strong>${escapeHtml(storageText)}</strong></div>
+        <div class="meta-pill"><span>Digunakan Oleh</span><strong>${escapeHtml(depsText)}</strong></div>
       </div>
-      <div class="progress-wrap hidden" id="dl-wrap-${m.id}" style="margin-bottom:10px;">
+      <div class="progress-wrap ${st.downloading ? '' : 'hidden'}" id="dl-wrap-${m.id}" style="margin-bottom:10px;">
         <div class="progress-head">
-          <span id="dl-detail-${m.id}">Mengunduh...</span>
-          <span id="dl-pct-${m.id}">0%</span>
+          <span id="dl-detail-${m.id}">${escapeHtml(st.downloadProgress?.detail || 'Mengunduh...')}</span>
+          <span id="dl-pct-${m.id}">${st.downloadProgress?.percent ?? 0}%</span>
         </div>
         <div class="progress-track">
-          <div class="progress-fill" id="dl-bar-${m.id}"></div>
+          <div class="progress-fill" id="dl-bar-${m.id}" style="width:${Math.max(3, st.downloadProgress?.percent ?? 0)}%;"></div>
         </div>
       </div>
-      <div class="btn-row">
-        <button class="btn btn-primary btn-sm" data-dl-model="${m.id}">
-          ${st.installed ? 'Unduh Ulang' : st.partial ? 'Lanjutkan Unduhan' : 'Unduh Model'}
-        </button>
-        <button class="btn btn-danger btn-sm hidden" id="btn-cancel-dl-${m.id}" data-cancel-model="${m.id}">Batalkan</button>
-        ${st.installed || st.partial ? `<button class="btn btn-danger btn-sm" data-del-model="${m.id}">Hapus Model</button>` : ''}
-      </div>
+      <details class="file-details">
+        <summary>Detail File &amp; Integritas (${st.completeFiles}/${st.fileCount} file lengkap • Lisensi: ${escapeHtml(m.license)})</summary>
+        <div class="file-detail-list">${fileRowsHtml || '<div class="file-detail-meta">Belum ada file terdeteksi.</div>'}</div>
+      </details>
+      <div class="btn-row">${actionBtns.join('')}</div>
     `;
     container.appendChild(card);
   }
 
   if (capabilities) {
     const plat = capabilities.isIOS ? 'iOS / iPadOS' : capabilities.isAndroid ? 'Android' : 'Desktop';
-    $('diag-platform').textContent = `${plat}${capabilities.isSafari ? ' • Safari' : ''}`;
+    $('diag-platform').textContent = `${plat}${capabilities.isSafari ? ' • Safari' : ''}${capabilities.isStandalonePWA ? ' • PWA' : ''}`;
     $('diag-grid').innerHTML = `
       <div class="meta-pill"><span>WebGPU</span><strong>${capabilities.hasWebGPU ? 'Tersedia' : 'Tidak Ada'}</strong></div>
       <div class="meta-pill"><span>Shader F16</span><strong>${capabilities.hasShaderF16 ? 'Didukung' : 'Tidak'}</strong></div>
       <div class="meta-pill"><span>WASM SIMD</span><strong>${capabilities.hasWasmSimd ? 'Aktif' : 'Standar'}</strong></div>
       <div class="meta-pill"><span>OPFS Disk</span><strong>${capabilities.hasOPFS ? 'Tersedia' : 'Cache API'}</strong></div>
+      <div class="meta-pill"><span>RAM Perangkat</span><strong>${capabilities.memoryGB ? `~${capabilities.memoryGB} GB` : 'Tidak diekspos browser'}</strong></div>
+      <div class="meta-pill"><span>CPU Threads</span><strong>${capabilities.cores || '-'} core</strong></div>
+      <div class="meta-pill"><span>Jaringan</span><strong>${capabilities.isOnline ? 'Online' : 'Offline'}</strong></div>
+      <div class="meta-pill"><span>Storage Persisten</span><strong>${capabilities.storagePersisted ? 'Aktif' : 'Standar OS'}</strong></div>
     `;
+
+    $('diag-compat-list').innerHTML = MODEL_CATALOG.map((m) => {
+      const st = modelStates[m.id];
+      return `
+        <div class="compat-row">
+          <div><strong>${escapeHtml(m.shortName)}</strong> <span style="color:var(--text-muted);font-size:11.5px;">(${escapeHtml(st?.backendLabel || '-')})</span></div>
+          <span class="badge ${st?.compatible ? 'green' : 'red'}">${st?.compatible ? 'Kompatibel' : 'Tidak Kompatibel'}</span>
+        </div>
+      `;
+    }).join('');
   }
 }
 
-async function handleModelDownload(modelId) {
-  const wrap = $(`dl-wrap-${modelId}`);
-  const detail = $(`dl-detail-${modelId}`);
-  const pctEl = $(`dl-pct-${modelId}`);
-  const bar = $(`dl-bar-${modelId}`);
-  const cancelBtn = $(`btn-cancel-dl-${modelId}`);
-
-  wrap?.classList.remove('hidden');
-  cancelBtn?.classList.remove('hidden');
-
-  try {
-    if (modelId === 'arbo-paradee-8m') {
-      await downloadArboModel((p) => {
-        if (detail) detail.textContent = p.detail;
-        if (pctEl) pctEl.textContent = `${p.percent}%`;
-        if (bar) bar.style.width = `${p.percent}%`;
-      });
-      showToast('ArboTTS Paradee-8M berhasil diunduh!');
-    } else if (modelId === 'omnivoice-core') {
-      await engineManager.ensureOmniVoiceReady({
-        onStatus: (p) => {
-          if (detail) detail.textContent = p.detail;
-          const pct = p.percent ?? 15;
-          if (pctEl) pctEl.textContent = p.percent != null ? `${p.percent}%` : '...';
-          if (bar) bar.style.width = `${pct}%`;
-        },
-      });
-      showToast('OmniVoice Multilingual siap digunakan!');
-    }
-  } catch (err) {
-    if (err.name === 'AbortError') showToast('Unduhan dibatalkan.');
-    else showToast(err.message || 'Unduhan gagal. Coba lagi.');
-  } finally {
-    await refreshModelManagerUI();
+async function handleRunStorageDiagnostics() {
+  const box = $('storage-diagnostic-box');
+  if (box) {
+    box.textContent = 'Menjalankan verifikasi integritas seluruh model tersimpan...';
+    box.classList.remove('hidden');
   }
+  const summary = [];
+  for (const m of MODEL_CATALOG) {
+    const st = modelStates[m.id];
+    if (!st || (st.cachedBytes === 0 && !st.installed && !st.partial)) {
+      summary.push(`${m.shortName}: Belum diunduh`);
+      continue;
+    }
+    try {
+      const { report } = await verifyModel(m.id, { capabilities });
+      if (report.verified) {
+        summary.push(`${m.shortName}: OK (${report.completeFiles}/${report.fileCount} file terverifikasi)`);
+      } else {
+        summary.push(`${m.shortName}: Tidak lengkap (${report.reason || `${report.completeFiles}/${report.fileCount} file`})`);
+      }
+    } catch (err) {
+      summary.push(`${m.shortName}: Gagal cek (${err.message})`);
+    }
+  }
+  await refreshAllModelUI();
+  if (box) {
+    box.innerHTML = `<strong>Hasil Diagnostik Storage:</strong><br/>${summary.map((s) => escapeHtml(s)).join('<br/>')}`;
+    box.classList.remove('hidden');
+  }
+  showToast('Diagnostik integritas storage selesai.');
 }
 
 // ─── Initialization & Event Wiring ──────────────────────────────────────────
@@ -993,15 +1517,32 @@ async function init() {
     isAndroid: false,
     isMobile: false,
     isSafari: false,
+    isStandalonePWA: false,
+    isOnline: navigator.onLine !== false,
     lowMemory: false,
+    memoryGB: null,
+    cores: 2,
     hasWebGPU: false,
     hasShaderF16: false,
     hasWasmSimd: true,
     hasOPFS: false,
+    storagePersisted: false,
     canRunOmniVoiceWebGPU: false,
     canRunOmniVoice: true,
+    canRunEncoder: true,
+    canRunWhisper: false,
   };
-  engineManager = new EngineManager(capabilities);
+
+  engineManager = new EngineManager(capabilities, {
+    onRuntimeChange: () => {
+      refreshAllModelUI().catch(() => {});
+    },
+  });
+
+  onModelStateChange(() => {
+    renderDownloadQueueBanner();
+  });
+
   trimEditor = new TrimEditor({
     canvas: $('trim-canvas'),
     startSlider: $('trim-start'),
@@ -1009,22 +1550,78 @@ async function init() {
     infoEl: $('trim-info'),
   });
 
-  // Restore saved preferences
   $('pref-auto-unload').checked = !!prefs.autoUnloadRam;
   $('tts-quality').value = String(prefs.omniQuality || 20);
+
+  updateNetworkStatusUI();
+  window.addEventListener('online', () => {
+    updateNetworkStatusUI();
+    showToast('Koneksi internet kembali online.');
+    refreshAllModelUI();
+  });
+  window.addEventListener('offline', () => {
+    updateNetworkStatusUI();
+    showToast('Mode offline aktif — model yang sudah terverifikasi tetap bisa digunakan.');
+    refreshAllModelUI();
+  });
 
   selectEngine('arbo');
   renderVoiceStudioAndLibrary();
   updateCharCount();
 
-  // Navigation
-  document.querySelectorAll('[data-view]').forEach((btn) => {
-    btn.addEventListener('click', () => switchView(btn.getAttribute('data-view')));
+  document.addEventListener('click', (e) => {
+    const navBtn = e.target.closest?.('[data-view]');
+    if (navBtn) switchView(navBtn.getAttribute('data-view'));
   });
 
-  // Engine & TTS Controls
-  $('btn-engine-arbo').addEventListener('click', () => selectEngine('arbo'));
-  $('btn-engine-omni').addEventListener('click', () => selectEngine('omnivoice'));
+  const wireEngineCard = (cardId, engineId) => {
+    const card = $(cardId);
+    card.addEventListener('click', (e) => {
+      if (e.target.closest('button')) return;
+      selectEngine(engineId);
+    });
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        if (e.target.closest('button')) return;
+        e.preventDefault();
+        selectEngine(engineId);
+      }
+    });
+  };
+  wireEngineCard('btn-engine-arbo', 'arbo');
+  wireEngineCard('btn-engine-omni', 'omnivoice');
+
+  $('view-tts').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    const dlId = btn.getAttribute('data-tts-dl');
+    const cancelId = btn.getAttribute('data-tts-cancel');
+    const useId = btn.getAttribute('data-tts-use');
+    const useEng = btn.getAttribute('data-tts-eng');
+    const unloadId = btn.getAttribute('data-tts-unload');
+    const delId = btn.getAttribute('data-tts-del');
+
+    if (dlId) {
+      e.stopPropagation();
+      triggerIndependentDownload(dlId);
+    } else if (cancelId) {
+      e.stopPropagation();
+      cancelModelDownload(cancelId);
+      showToast('Unduhan dibatalkan.');
+      refreshAllModelUI();
+    } else if (useId) {
+      e.stopPropagation();
+      if (useEng) selectEngine(useEng);
+      await handleLoadModelIntoRam(useId);
+    } else if (unloadId) {
+      e.stopPropagation();
+      handleUnloadModel(unloadId);
+    } else if (delId) {
+      e.stopPropagation();
+      await handleDeleteModel(delId);
+    }
+  });
+
   $('tts-voice').addEventListener('change', updateVoiceSelectionDetails);
   $('tts-quality').addEventListener('change', (e) => {
     prefs = savePrefs({ omniQuality: parseInt(e.target.value, 10) || 20 });
@@ -1072,7 +1669,6 @@ async function init() {
     showToast('Membatalkan proses...');
   });
 
-  // Production Queue
   $('btn-add-queue').addEventListener('click', () => {
     const job = buildCurrentJobSpec();
     if (!job.text) return showToast('Masukkan naskah sebelum menambah ke antrean.');
@@ -1093,7 +1689,6 @@ async function init() {
     }
   });
 
-  // Audio Player & Export
   const audioEl = $('audio-el');
   $('btn-play-pause').addEventListener('click', () => {
     if (audioEl.paused) audioEl.play().catch(() => {});
@@ -1140,7 +1735,6 @@ async function init() {
     }
   });
 
-  // Persistent History Actions
   $('history-list').addEventListener('click', async (e) => {
     const playId = e.target.getAttribute('data-hplay');
     const renameId = e.target.getAttribute('data-hrename');
@@ -1169,7 +1763,6 @@ async function init() {
     showToast('Riwayat audio dibersihkan.');
   });
 
-  // Voice Studio Form (Phase 5)
   $('btn-toggle-studio-form').addEventListener('click', () => {
     $('studio-form-wrap').classList.toggle('hidden');
   });
@@ -1194,9 +1787,7 @@ async function init() {
 
     let extra = {};
     if (engine === 'omnivoice') {
-      extra = {
-        instruct: `${$('vs-gender').value}, ${$('vs-pitch').value}`,
-      };
+      extra = { instruct: `${$('vs-gender').value}, ${$('vs-pitch').value}` };
     } else {
       const pitch = parseFloat($('vs-arbo-pitch').value) || 0;
       const tone = $('vs-arbo-tone').value;
@@ -1210,14 +1801,7 @@ async function init() {
       extra = { baseSpeaker: 'arbo', dsp };
     }
 
-    await saveVoiceProfile({
-      name,
-      description,
-      engine,
-      kind: 'studio',
-      defaultSpeed,
-      ...extra,
-    });
+    await saveVoiceProfile({ name, description, engine, kind: 'studio', defaultSpeed, ...extra });
     $('vs-name').value = '';
     $('vs-desc').value = '';
     $('studio-form-wrap').classList.add('hidden');
@@ -1225,7 +1809,6 @@ async function init() {
     showToast(`Profil "${name}" berhasil disimpan!`);
   });
 
-  // Saved Voices Actions
   $('saved-voices-grid').addEventListener('click', async (e) => {
     const useId = e.target.getAttribute('data-svuse');
     const prevId = e.target.getAttribute('data-svpreview');
@@ -1255,7 +1838,6 @@ async function init() {
     }
   });
 
-  // Built-in Voice Library Filters & Actions
   document.querySelectorAll('[data-vfilter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       voiceFilter = btn.getAttribute('data-vfilter');
@@ -1285,13 +1867,31 @@ async function init() {
     }
   });
 
-  // Voice Cloning Events (Phase 6)
   $('btn-clone-mode-neural').addEventListener('click', () => setCloneMode('neural'));
   $('btn-clone-mode-acoustic').addEventListener('click', () => setCloneMode('acoustic'));
 
+  $('clone-readiness-body').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    const dlId = btn.getAttribute('data-clone-dl');
+    const cancelId = btn.getAttribute('data-clone-cancel');
+    const verifyId = btn.getAttribute('data-clone-verify');
+    const delId = btn.getAttribute('data-clone-del');
+
+    if (dlId) triggerIndependentDownload(dlId);
+    else if (cancelId) {
+      cancelModelDownload(cancelId);
+      showToast('Unduhan dibatalkan.');
+      refreshAllModelUI();
+    } else if (verifyId) await handleVerifyModel(verifyId);
+    else if (delId) await handleDeleteModel(delId);
+  });
+
   const dropzone = $('clone-dropzone');
   const fileInput = $('clone-file');
-  dropzone.addEventListener('click', () => fileInput.click());
+  dropzone.addEventListener('click', (e) => {
+    if (e.target !== fileInput) fileInput.click();
+  });
   dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
   dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
   dropzone.addEventListener('drop', (e) => {
@@ -1338,64 +1938,61 @@ async function init() {
     showToast('Proses cloning dibatalkan.');
   });
 
-  // Model Manager & Settings Events
-  $('btn-refresh-storage').addEventListener('click', refreshModelManagerUI);
+  $('btn-refresh-storage').addEventListener('click', refreshAllModelUI);
+  $('btn-diagnose-storage').addEventListener('click', handleRunStorageDiagnostics);
   $('pref-auto-unload').addEventListener('change', (e) => {
     prefs = savePrefs({ autoUnloadRam: e.target.checked });
     showToast(e.target.checked ? 'Auto-unload RAM aktif.' : 'Auto-unload RAM dimatikan.');
   });
-  $('btn-unload-ram').addEventListener('click', () => {
-    engineManager.unload('all');
-    updateEngineStatusBadges();
-    showToast('Semua model aktif dilepas dari RAM/GPU.');
-  });
+  $('btn-unload-ram').addEventListener('click', () => handleUnloadModel('all'));
+
   $('model-manager-list').addEventListener('click', async (e) => {
-    const dlId = e.target.getAttribute('data-dl-model');
-    const cancelId = e.target.getAttribute('data-cancel-model');
-    const delId = e.target.getAttribute('data-del-model');
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    const dlId = btn.getAttribute('data-dl-model');
+    const cancelId = btn.getAttribute('data-cancel-model');
+    const verifyId = btn.getAttribute('data-verify-model');
+    const loadId = btn.getAttribute('data-load-model');
+    const unloadId = btn.getAttribute('data-unload-model');
+    const delId = btn.getAttribute('data-del-model');
 
-    if (dlId) {
-      handleModelDownload(dlId);
-    } else if (cancelId) {
+    if (dlId) triggerIndependentDownload(dlId);
+    else if (cancelId) {
       cancelModelDownload(cancelId);
-      if (cancelId === 'omnivoice-core') engineManager.unload('omnivoice');
       showToast('Unduhan dibatalkan.');
-      refreshModelManagerUI();
-    } else if (delId) {
-      if (!window.confirm('Hapus file model ini dari penyimpanan browser?')) return;
-      engineManager.unload(delId === 'arbo-paradee-8m' ? 'arbo' : 'omnivoice');
-      await deleteModel(delId);
-      showToast('Model dihapus dari penyimpanan lokal.');
-      refreshModelManagerUI();
-    }
+      refreshAllModelUI();
+    } else if (verifyId) await handleVerifyModel(verifyId);
+    else if (loadId) await handleLoadModelIntoRam(loadId);
+    else if (unloadId) handleUnloadModel(unloadId);
+    else if (delId) await handleDeleteModel(delId);
   });
 
-  // Non-blocking async initialization (hardware + IndexedDB voices/history + cached models)
   try {
-    const [caps, models, voices, hist] = await Promise.all([
+    const [caps, voices, hist] = await Promise.all([
       detectDeviceCapabilities(),
-      inspectModels(),
       listSavedVoices(),
       listAudioHistory(),
     ]);
     capabilities = caps;
     engineManager.capabilities = caps;
-    modelStates = models;
     savedVoices = voices;
     audioHistory = hist;
+
+    await migrateLegacyStorage(capabilities);
 
     const dot = $('sidebar-dot');
     const statusText = $('sidebar-status-text');
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM Ready';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v2';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD Ready';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v2';
     }
 
+    await refreshAllModelUI();
     selectEngine(activeEngine);
     renderVoiceStudioAndLibrary();
     renderHistory();
