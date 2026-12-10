@@ -61,6 +61,26 @@ let modelStates = {};
 let prefs = loadPrefs();
 let activeEngine = 'arbo';
 let isGenerating = false;
+let screenWakeLock = null;
+
+async function acquireDownloadWakeLock() {
+  try {
+    if ('wakeLock' in navigator && navigator.wakeLock && !screenWakeLock) {
+      screenWakeLock = await navigator.wakeLock.request('screen');
+      screenWakeLock.addEventListener('release', () => {
+        screenWakeLock = null;
+      });
+    }
+  } catch { /* Wake Lock optional / unsupported */ }
+}
+
+async function releaseDownloadWakeLockIfIdle() {
+  const q = getDownloadQueueState();
+  if (q.active.length === 0 && q.queued.length === 0 && screenWakeLock) {
+    try { await screenWakeLock.release(); } catch { /* ignore */ }
+    screenWakeLock = null;
+  }
+}
 
 let savedVoices = [];
 let audioHistory = [];
@@ -304,7 +324,8 @@ async function triggerIndependentDownload(modelId) {
   if (!okSpace) return false;
 
   requestPersistentStorage().catch(() => {});
-  showToast(`Memulai unduhan ${spec.shortName} (Download Only)...`);
+  acquireDownloadWakeLock();
+  showToast(st?.partial ? `Melanjutkan unduhan ${spec.shortName}...` : `Memulai unduhan ${spec.shortName} (Download Only)...`);
 
   try {
     const dlPromise = downloadModel(modelId, {
@@ -324,6 +345,8 @@ async function triggerIndependentDownload(modelId) {
     showToast(`${info.title}: ${info.message}`);
     await refreshAllModelUI();
     return false;
+  } finally {
+    releaseDownloadWakeLockIfIdle();
   }
 }
 
@@ -1578,6 +1601,15 @@ async function init() {
     showToast('Mode offline aktif — model yang sudah terverifikasi tetap bisa digunakan.');
     refreshAllModelUI();
   });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      const q = getDownloadQueueState();
+      if (q.active.length > 0 || q.queued.length > 0) {
+        acquireDownloadWakeLock();
+      }
+      refreshAllModelUI().catch(() => {});
+    }
+  });
 
   selectEngine('arbo');
   renderVoiceStudioAndLibrary();
@@ -1999,11 +2031,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v2.1';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v2.2';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v2.1';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v2.2';
     }
 
     await refreshAllModelUI();

@@ -152,6 +152,7 @@ function ensureDownloadWorker() {
         const err = new Error(msg.message || 'Download worker error');
         err.code = msg.code || 'download-failed';
         err.status = msg.status || null;
+        err.serverSizes = msg.serverSizes || null;
         if (err.code === 'aborted') err.name = 'AbortError';
         req.reject(err);
       } else {
@@ -833,12 +834,17 @@ async function processDownloadQueue() {
       const { modelId, capabilities, packageKey, onProgress, resolve, reject } = task;
       const spec = getModelSpec(modelId);
 
+      await saveModelMeta(modelId, { lastError: null });
+      const prevRep = lastReports.get(modelId);
+      const initLoaded = prevRep?.verifiedBytes || 0;
+      const initTotal = prevRep?.expectedBytes || spec.estimatedBytes;
+      const initPct = initTotal > 0 ? Math.min(99, Math.floor((initLoaded / initTotal) * 100)) : 0;
       activeDownloads.set(modelId, {
         stage: 'preparing',
-        percent: 0,
-        loadedBytes: 0,
-        totalBytes: spec.estimatedBytes,
-        detail: 'Menyiapkan unduhan...',
+        percent: initPct,
+        loadedBytes: initLoaded,
+        totalBytes: initTotal,
+        detail: initLoaded > 0 ? 'Melanjutkan unduhan dari posisi tersimpan...' : 'Menyiapkan unduhan...',
       });
       notifyStateChange(modelId, { status: MODEL_STATUS.DOWNLOADING });
 
@@ -885,8 +891,16 @@ async function processDownloadQueue() {
       } catch (err) {
         activeDownloads.delete(modelId);
         const classified = classifyModelError(err);
+        const metaPatch = {};
+        if (err?.serverSizes && Object.keys(err.serverSizes).length > 0) {
+          const prevMeta = (await getModelMeta(modelId)) || {};
+          metaPatch.serverSizes = { ...(prevMeta.serverSizes || {}), ...err.serverSizes };
+        }
         if (classified.code !== 'aborted') {
-          await saveModelMeta(modelId, { lastError: classified });
+          metaPatch.lastError = classified;
+        }
+        if (Object.keys(metaPatch).length > 0) {
+          await saveModelMeta(modelId, metaPatch);
         }
         notifyStateChange(modelId, {
           status: classified.code === 'aborted' ? MODEL_STATUS.PARTIAL : MODEL_STATUS.FAILED,
@@ -982,7 +996,8 @@ export async function inspectModel(modelId, { capabilities = null, runtimeState 
   } else if (report.anyCorrupted) {
     status = MODEL_STATUS.INCOMPLETE;
   } else if (report.anyStored) {
-    status = report.completeFiles > 0 ? MODEL_STATUS.INCOMPLETE : MODEL_STATUS.PARTIAL;
+    // If previously verified and files vanished -> INCOMPLETE; otherwise interrupted partial download -> PARTIAL
+    status = meta?.verifiedAt ? MODEL_STATUS.INCOMPLETE : MODEL_STATUS.PARTIAL;
   } else if (meta?.lastError && meta.lastError.code !== 'aborted') {
     status = MODEL_STATUS.FAILED;
   }
