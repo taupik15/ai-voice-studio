@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Voice Studio" />
-  <meta name="description" content="AI Voice Studio v2.3 lokal di browser: Model Manager V2, TTS multilingual, Neural Zero-Shot Voice Cloning, Voice Studio, dan Audio Production Studio tanpa server." />
+  <meta name="description" content="AI Voice Studio v2.4 lokal di browser: Model Manager V2, TTS multilingual, Neural Zero-Shot Voice Cloning, Voice Studio, dan Audio Production Studio tanpa server." />
   <title>AI Voice Studio — Local Browser AI</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
@@ -22,7 +22,7 @@
         <img class="brand-icon" src="./icons/icon.svg" alt="AI Voice Studio" />
         <div>
           <div class="brand-title">AI Voice Studio</div>
-          <div class="brand-sub">v2.3 • Model Manager V2</div>
+          <div class="brand-sub">v2.4 • Model Manager V2</div>
         </div>
       </div>
 
@@ -57,7 +57,7 @@
           <img class="brand-icon" src="./icons/icon.svg" alt="AI Voice Studio" />
           <div>
             <div class="brand-title">AI Voice Studio</div>
-            <div class="brand-sub" id="mobile-engine-badge">Local Browser AI v2.3</div>
+            <div class="brand-sub" id="mobile-engine-badge">Local Browser AI v2.4</div>
           </div>
         </div>
         <div class="btn-row" style="gap:6px;">
@@ -150,6 +150,15 @@
                 </select>
               </div>
             </div>
+
+            <!-- Optional Denoise toggle for Neural Cloned Voices (default OFF to avoid vocal dropout) -->
+            <label class="toggle-row hidden" id="tts-denoise-wrap" style="margin-top: 10px; margin-bottom: 0;">
+              <div>
+                <div style="font-weight: 600; font-size: 12.5px;">Denoise Referensi (Opsional)</div>
+                <div style="font-size: 11.5px; color: var(--text-muted);">Aktifkan hanya jika rekaman suara referensi banyak noise/desis ruangan. Default OFF agar suku kata pelan tidak teredam.</div>
+              </div>
+              <input type="checkbox" id="tts-denoise-ref" />
+            </label>
 
             <!-- Sliders -->
             <div class="grid-2" style="margin-top: 12px;">
@@ -333,7 +342,8 @@
               <button id="btn-trim-play" class="btn btn-secondary btn-sm">Putar Potongan</button>
             </div>
             <canvas id="trim-canvas" class="trim-canvas"></canvas>
-            <div style="font-size: 12.5px; color: var(--text-muted); margin-bottom: 10px;" id="trim-info">-</div>
+            <div style="font-size: 12.5px; color: var(--text-muted); margin-bottom: 8px;" id="trim-info">-</div>
+            <div id="clone-quality-hint" class="notice hidden" style="margin-bottom: 10px; font-size: 12px;"></div>
             <div class="grid-2">
               <div class="field">
                 <label class="field-label" for="trim-start">Mulai (detik)</label>
@@ -559,7 +569,7 @@
               <h2 class="card-title">Lisensi &amp; Privasi</h2>
             </div>
             <p style="font-size: 13px; color: var(--text-muted); margin: 0;">
-              AI Voice Studio v2.3 berjalan 100% statis di GitHub Pages tanpa backend. Kode engine WebGPU berlisensi <strong>Apache 2.0</strong> (VocoLoco). Bobot <strong>OmniVoice</strong> berlisensi <strong>CC BY-NC</strong> (non-komersial), <strong>Higgs Audio v2 Tokenizer</strong> mengikuti <strong>Boson Higgs Audio 2 Community License</strong>, dan <strong>Whisper</strong> berlisensi <strong>MIT</strong>. Lihat <code>LICENSES.md</code>.
+              AI Voice Studio v2.4 berjalan 100% statis di GitHub Pages tanpa backend. Kode engine WebGPU berlisensi <strong>Apache 2.0</strong> (VocoLoco). Bobot <strong>OmniVoice</strong> berlisensi <strong>CC BY-NC</strong> (non-komersial), <strong>Higgs Audio v2 Tokenizer</strong> mengikuti <strong>Boson Higgs Audio 2 Community License</strong>, dan <strong>Whisper</strong> berlisensi <strong>MIT</strong>. Lihat <code>LICENSES.md</code>.
             </p>
           </div>
         </section>
