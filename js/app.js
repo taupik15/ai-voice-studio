@@ -845,7 +845,9 @@ async function executeJob(job, { autoPlay = true } = {}) {
   });
   await refreshResumableJobBanner();
   pruneStaleJobStores(result.jobId).catch(() => {});
-  await refreshAllModelUI();
+  // Lightweight UI badge update only — never wake up model-download-worker right after heavy TTS!
+  updateEngineStatusUI();
+  updateActiveRamBadge();
   return savedItem;
 }
 
@@ -872,7 +874,8 @@ async function handleGenerate(overrides = {}) {
     notifyRenderComplete({ ok: true, enabled: !!prefs.notifyComplete, label: `${saved.title} (${Number(saved.duration || 0).toFixed(1)} dtk) selesai.` });
     if (prefs.autoUnloadRam) {
       engineManager.unload('all');
-      await refreshAllModelUI();
+      updateEngineStatusUI();
+      updateActiveRamBadge();
     }
   } catch (err) {
     console.error('[TTS]', err);
@@ -960,7 +963,8 @@ async function runProductionQueue() {
     if (completed > 0) showToast(`${completed} pekerjaan antrean selesai diproduksi!`);
     if (prefs.autoUnloadRam) {
       engineManager.unload('all');
-      await refreshAllModelUI();
+      updateEngineStatusUI();
+      updateActiveRamBadge();
     }
   } finally {
     isGenerating = false;
@@ -1781,8 +1785,23 @@ async function init() {
   };
 
   engineManager = new EngineManager(capabilities, {
-    onRuntimeChange: () => {
-      refreshAllModelUI().catch(() => {});
+    onRuntimeChange: (modelId, rtState) => {
+      // Update local state badges synchronously WITHOUT spawning model-download-worker during active TTS!
+      if (modelStates[modelId]) {
+        const st = modelStates[modelId];
+        if (rtState === 'loading') {
+          st.status = MODEL_STATUS.LOADING;
+          st.statusMeta = STATUS_META[MODEL_STATUS.LOADING];
+        } else if (rtState === 'active') {
+          st.status = MODEL_STATUS.ACTIVE;
+          st.statusMeta = STATUS_META[MODEL_STATUS.ACTIVE];
+        } else if (st.verified || st.installed) {
+          st.status = MODEL_STATUS.READY;
+          st.statusMeta = STATUS_META[MODEL_STATUS.READY];
+        }
+      }
+      updateEngineStatusUI();
+      updateActiveRamBadge();
     },
   });
 
@@ -2344,11 +2363,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.0';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.1';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.0';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.1';
     }
 
     await refreshAllModelUI();

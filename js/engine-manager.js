@@ -13,7 +13,7 @@
  */
 
 import { SPEAKERS } from './arbo/dsp.js';
-import { getArboModelData, HF_OMNIVOICE_BASE } from './model-manager.js';
+import { getArboModelData, releaseIdleDownloadWorker, HF_OMNIVOICE_BASE } from './model-manager.js';
 import { chunkText } from '../vendor/text-chunker.js';
 import {
   writeJobChunk,
@@ -67,6 +67,7 @@ export class EngineManager {
     this.omniWorker = null;
     this.omniReady = false;
     this.omniBackend = null;
+    this.decoderWorker = null;
     this.encoderWorker = null;
     this.asrWorker = null;
 
@@ -139,6 +140,15 @@ export class EngineManager {
       this.omniBackend = null;
       this._setRuntime('omnivoice-core', null);
     }
+    if ((engineId === 'all' || engineId === 'decoder') && this.decoderWorker) {
+      try { this.decoderWorker.postMessage({ type: 'unload' }); } catch { /* ignore */ }
+      try { this.decoderWorker.terminate(); } catch { /* ignore */ }
+      this.decoderWorker = null;
+    }
+    if ((engineId === 'all' || engineId === 'export') && this.exportWorker && this.exportPending.size === 0) {
+      try { this.exportWorker.terminate(); } catch { /* ignore */ }
+      this.exportWorker = null;
+    }
     if ((engineId === 'all' || engineId === 'encoder') && (this.encoderWorker || this.runtimeStates['higgs-audio-encoder'])) {
       try { this.encoderWorker?.postMessage({ type: 'unload' }); } catch { /* ignore */ }
       try { this.encoderWorker?.terminate(); } catch { /* ignore */ }
@@ -157,6 +167,9 @@ export class EngineManager {
     this.activeSynthesisAbort = true;
     if (this.omniWorker) {
       this.omniWorker.postMessage({ type: 'cancel' });
+    }
+    if (this.decoderWorker) {
+      this.unload('decoder');
     }
   }
 
@@ -194,13 +207,20 @@ export class EngineManager {
     return w;
   }
 
-  _callExportWorker(payload, { transfers = [], onProgress = null } = {}) {
+  async _callExportWorker(payload, { transfers = [], onProgress = null } = {}) {
     const w = this._ensureExportWorker();
     const requestId = ++this.exportSeq;
-    return new Promise((resolve, reject) => {
-      this.exportPending.set(requestId, { resolve, reject, onProgress });
-      w.postMessage({ ...payload, requestId }, transfers);
-    });
+    try {
+      return await new Promise((resolve, reject) => {
+        this.exportPending.set(requestId, { resolve, reject, onProgress });
+        w.postMessage({ ...payload, requestId }, transfers);
+      });
+    } finally {
+      // On low-memory phones, release export-worker immediately after completion to keep active worker count at 0
+      if (this.capabilities.lowMemory && this.exportPending.size === 0) {
+        this.unload('export');
+      }
+    }
   }
 
   async assembleWavFromJob({ jobId, chunksMeta, sampleRate = 24000, onProgress = null }) {
@@ -560,8 +580,13 @@ export class EngineManager {
     }
 
     this.unload('arbo');
+    this.unload('decoder');
     this.unload('encoder');
     this.unload('asr');
+    if (this.capabilities.lowMemory) {
+      this.unload('export');
+      releaseIdleDownloadWorker();
+    }
 
     this._setRuntime('omnivoice-core', 'loading');
     onStatus?.({ stage: 'loading', percent: 10, detail: 'Memuat OmniVoice Pro dari penyimpanan lokal...' });
@@ -634,6 +659,9 @@ export class EngineManager {
         };
 
         worker.addEventListener('message', onMsg);
+        // V3.1 iPhone Anti-Crash: on lowMemory WebGPU, skip loading AudioDecoder inside tts-worker
+        // so tts-worker stays diffusion-only and decoding runs in isolated workers/decoder-worker.js!
+        const skipDecoder = !!(this.capabilities.lowMemory && this.capabilities.canRunOmniVoiceWebGPU && !forceCPU);
         worker.postMessage({
           type: 'init',
           modelBaseUrl: HF_OMNIVOICE_BASE,
@@ -642,6 +670,7 @@ export class EngineManager {
           lowMemory: this.capabilities.lowMemory,
           probeBytes: 0,
           localOnly,
+          skipDecoder,
         });
       });
 
@@ -712,6 +741,83 @@ export class EngineManager {
     });
   }
 
+  /**
+   * V3.1 Isolated Mobile AudioDecoder: runs in its own short-lived worker AFTER tts-worker
+   * has terminated (0 MB main model VRAM), decodes all tokens in batch, then terminates cleanly!
+   */
+  async _decodeBatchIsolated(items, onStatus = null) {
+    const batchId = ++this.jobSeq;
+    this.unload('decoder');
+    const worker = new Worker('./workers/decoder-worker.js', { type: 'module' });
+    this.decoderWorker = worker;
+    const payloadItems = items.map((it) => ({
+      ...it,
+      tokens: new Int32Array(it.tokens),
+    }));
+    const transfers = payloadItems.map((it) => it.tokens.buffer);
+    try {
+      return await new Promise((resolve, reject) => {
+        worker.onerror = (err) =>
+          reject(Object.assign(new Error(err?.message || 'Decoder worker error'), { code: 'worker-crashed' }));
+        worker.onmessage = (e) => {
+          const msg = e.data;
+          if (msg.type === 'progress' && msg.stage === 'decoding') {
+            onStatus?.(msg.detail);
+            return;
+          }
+          if (msg.batchId === batchId && msg.type === 'batch-decoded') {
+            resolve(msg.items);
+          } else if (msg.type === 'error') {
+            reject(Object.assign(new Error(msg.message || 'Decoder terisolasi gagal'), { code: msg.code }));
+          }
+        };
+        worker.postMessage(
+          {
+            type: 'decode-batch',
+            batchId,
+            base: HF_OMNIVOICE_BASE,
+            localOnly: true,
+            window: 48,
+            items: payloadItems,
+          },
+          transfers
+        );
+      });
+    } finally {
+      this.unload('decoder');
+    }
+  }
+
+  /**
+   * Measures cloned reference pitch once inside isolated decoder-worker (only when profile has no cached refInfo).
+   */
+  async _measureRefPitchIsolated(refTokens, C = 8) {
+    const requestId = ++this.jobSeq;
+    this.unload('decoder');
+    const worker = new Worker('./workers/decoder-worker.js', { type: 'module' });
+    this.decoderWorker = worker;
+    const copy = new Int32Array(refTokens);
+    try {
+      return await new Promise((resolve, reject) => {
+        worker.onerror = () => resolve(null);
+        worker.onmessage = (e) => {
+          const msg = e.data;
+          if (msg.requestId === requestId && msg.type === 'pitch-measured') {
+            resolve({ key: msg.key, pitch: msg.pitch });
+          } else if (msg.type === 'error') {
+            resolve(null);
+          }
+        };
+        worker.postMessage(
+          { type: 'measure-pitch', requestId, base: HF_OMNIVOICE_BASE, localOnly: true, tokens: copy, C },
+          [copy.buffer]
+        );
+      });
+    } finally {
+      this.unload('decoder');
+    }
+  }
+
   async synthesizeOmniVoice({
     jobId: externalJobId = null,
     title = 'OmniVoice',
@@ -731,7 +837,15 @@ export class EngineManager {
     onProgress = null,
   }) {
     this.activeSynthesisAbort = false;
-    await this.ensureOmniVoiceReady({ localOnly: true, onStatus: onProgress });
+
+    // V3.1 Isolated Phase-Swapped Mobile Pipeline: on lowMemory WebGPU (iPhone/Android),
+    // NEVER hold AudioDecoder (85 MB) + Export Worker + Download Worker next to OmniVoice (1.08 GB),
+    // and ALWAYS terminate tts-worker between small batches so WebKit frees 100% of Metal GPU memory!
+    const useIsolatedMobile = !!(this.capabilities.lowMemory && this.capabilities.canRunOmniVoiceWebGPU);
+    if (useIsolatedMobile) {
+      this.unload('all');
+      releaseIdleDownloadWorker();
+    }
 
     const refTokenFrames = refTokens ? Math.floor(refTokens.length / 8) : 0;
     const baseMobileBudget = numStep >= 28 ? 190 : 235;
@@ -770,10 +884,23 @@ export class EngineManager {
     const totalEstAudioSec = items.reduce((s, c) => s + (c.estTokens || 100) / 25, 0);
     let renderedAudioSec = 0;
 
-    // Micro-Batch Decode: on mobile with >= 3 chunks, decode Chunk 0 immediately (instant streaming playback!),
-    // then batch 4 chunks per AudioDecoder load (cuts 85 MB OPFS/GPU reloads by 75–85%!)
-    const useMicroBatch = this.capabilities.lowMemory && totalChunks >= 3;
-    const MICRO_BATCH_SIZE = 4;
+    // If cloned voice lacks cached pitch on isolated mobile, measure it cleanly BEFORE loading the 1.08 GB main model!
+    if (useIsolatedMobile && refTokens && !knownRefInfo) {
+      onProgress?.({ stage: 'loading', percent: 3, detail: 'Menganalisis pitch referensi suara (worker terisolasi)...' });
+      const measured = await this._measureRefPitchIsolated(refTokens, 8).catch(() => null);
+      if (measured) {
+        knownRefInfo = measured;
+        try { onRefInfo?.(measured); } catch { /* ignore */ }
+      }
+    }
+
+    if (!useIsolatedMobile) {
+      await this.ensureOmniVoiceReady({ localOnly: true, onStatus: onProgress });
+    }
+
+    // Batch size for isolated mobile: 2 chunks per worker lifetime on Maksimal (32 steps),
+    // 3 chunks per worker lifetime on Turbo/Cepat/Seimbang (12-20 steps) -> prevents WebKit GPU memory accumulation!
+    const ISOLATED_BATCH_SIZE = numStep >= 28 ? 2 : 3;
     let tokenBatch = [];
 
     const saveCheckpoint = async (status = 'running') => {
@@ -833,10 +960,26 @@ export class EngineManager {
       if (tokenBatch.length === 0) return;
       const batchToRun = tokenBatch;
       tokenBatch = [];
-      const decodedItems = await this._omniDecodeBatch(batchToRun, (detail) => {
-        const pct = Math.min(99, Math.round((completedChunks.length / totalChunks) * 100));
-        onProgress?.({ stage: 'decoding', percent: pct, doneChunks: completedChunks.length, totalChunks, detail });
-      });
+
+      let decodedItems;
+      if (useIsolatedMobile) {
+        // CRITICAL iOS WebKit fix: terminate tts-worker FIRST so 100% of 1.18 GB GPU VRAM returns to OS!
+        this.unload('omnivoice');
+        await new Promise((r) => setTimeout(r, 80));
+        if (this.activeSynthesisAbort) {
+          throw Object.assign(new Error('Dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' });
+        }
+        decodedItems = await this._decodeBatchIsolated(batchToRun, (detail) => {
+          const pct = Math.min(99, Math.round((completedChunks.length / totalChunks) * 100));
+          onProgress?.({ stage: 'decoding', percent: pct, doneChunks: completedChunks.length, totalChunks, detail });
+        });
+      } else {
+        decodedItems = await this._omniDecodeBatch(batchToRun, (detail) => {
+          const pct = Math.min(99, Math.round((completedChunks.length / totalChunks) * 100));
+          onProgress?.({ stage: 'decoding', percent: pct, doneChunks: completedChunks.length, totalChunks, detail });
+        });
+      }
+
       for (const dec of decodedItems) {
         await commitDecodedChunk(dec.chunkIndex, dec.pcm16, dec.sampleRate);
       }
@@ -855,8 +998,13 @@ export class EngineManager {
         const isContIn = prevChunk?.boundary === 'continuation';
         const subJobId = ++this.jobSeq;
 
-        // Chunk 0 (or non-microbatch) decodes immediately so Progressive Streaming Player starts right away!
-        const deferDecode = useMicroBatch && i > 0;
+        // Ensure tts-worker is freshly loaded for this batch (on isolated mobile it reloads cleanly from OPFS after each batch)
+        if (!this.omniReady || !this.omniWorker) {
+          await this.ensureOmniVoiceReady({ localOnly: true, onStatus: onProgress });
+        }
+
+        // On isolated mobile, ALL chunks diffuse with tokensOnly=true and decode in isolated decoder-worker!
+        const deferDecode = useIsolatedMobile;
 
         const elapsedSec = (performance.now() - t0) / 1000;
         const doneThisRun = i - startIdx;
@@ -935,7 +1083,8 @@ export class EngineManager {
         );
 
         if (!refTokens && i === 0 && res.tokens) {
-          chainedTokens = res.tokens;
+          // Copy tokens so transferring batch buffers never detaches chainedTokens!
+          chainedTokens = new Int32Array(res.tokens);
           chainedText = chunk.text;
           chainedRateTokens = res.rateTokens;
         }
@@ -951,7 +1100,10 @@ export class EngineManager {
             trailMs,
             normalize: true,
           });
-          if (tokenBatch.length >= MICRO_BATCH_SIZE || i === totalChunks - 1) {
+          // For long scripts (>= 4 chunks), decode Chunk 0 immediately so user hears audio right away via Streaming Player;
+          // for short scripts (1-3 chunks), decode the whole batch in 1 single load -> terminate -> decode cycle!
+          const firstStreamFlush = totalChunks >= 4 && i === 0;
+          if (firstStreamFlush || tokenBatch.length >= ISOLATED_BATCH_SIZE || i === totalChunks - 1) {
             await flushTokenBatch();
           }
         } else {
@@ -965,8 +1117,12 @@ export class EngineManager {
         }
       }
 
-      // Safety flush in case anything remained
+      // Safety flush in case anything remained; on isolated mobile both GPU workers are now 0 MB!
       await flushTokenBatch();
+      if (useIsolatedMobile) {
+        this.unload('omnivoice');
+        this.unload('decoder');
+      }
 
       onProgress?.({ stage: 'assembling', percent: 99, detail: 'Menyusun audio WAV akhir (background worker)...' });
       const { wavBlob, totalSamples } = await this.assembleWavFromJob({
@@ -996,7 +1152,10 @@ export class EngineManager {
         backend: this.omniBackend || 'webgpu',
       };
     } catch (err) {
-      // If interrupted mid-batch, decode any already-generated tokens or preserve completed chunks cleanly!
+      if (useIsolatedMobile) {
+        this.unload('omnivoice');
+        this.unload('decoder');
+      }
       if (completedChunks.length > 0 && completedChunks.length < totalChunks) {
         await saveCheckpoint('paused').catch(() => {});
         err.resumable = true;

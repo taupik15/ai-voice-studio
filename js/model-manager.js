@@ -351,6 +351,21 @@ export function isModelDownloading(modelId) {
   return activeDownloads.has(modelId) || downloadQueue.some((q) => !q.cancelled && q.modelId === modelId);
 }
 
+/**
+ * Terminates the idle model-download-worker on low-memory phones before heavy WebGPU TTS
+ * runs so zero unnecessary background workers consume WebKit memory. Transparently
+ * respawned on demand whenever Models & Settings or downloads are used.
+ */
+export function releaseIdleDownloadWorker() {
+  if (!dlWorker) return false;
+  if (activeDownloads.size > 0 || downloadQueue.some((q) => !q.cancelled) || pendingWorkerReqs.size > 0) {
+    return false;
+  }
+  try { dlWorker.terminate(); } catch { /* ignore */ }
+  dlWorker = null;
+  return true;
+}
+
 export function cancelModelDownload(modelId) {
   let cancelled = false;
 
