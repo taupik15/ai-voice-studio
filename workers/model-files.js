@@ -1,13 +1,15 @@
 /**
- * Model File Storage, Chunked Ranged Download, Integrity Verification & Per-File Cleanup (V2)
+ * Model File Storage, Chunked Ranged Download, Integrity Verification & Per-File Cleanup (V2.1)
  *
- * Supports:
- *  - OPFS (`vl-models/`) for zero-copy streaming weight reads (`openDiskFile`)
- *  - Cache API chunked & whole storage (`downloadFileToStorage`, `loadFile`, `openCacheSource`)
- *  - Dedicated Manifest Cache (`ai-voice-studio-manifests-v2`) for offline JSON manifests
- *  - Per-file integrity inspection (chunk bitmap verification — never trusts truncated file.size!)
- *  - Per-file deletion (`deleteDiskUrls`, `deleteCacheUrls`, `deleteManifestUrls`)
- *  - AbortSignal cancellation, adaptive concurrency for mobile RAM safety, and retry with backoff
+ * Key guarantees:
+ *  - Separates `minBytes` (tensor bound from manifest JSON) from `exactSize` (real server Content-Length).
+ *    Binary weight files with EOF alignment padding (e.g. decoder-f32.bin 89,344,256 vs tensor end 89,344,004)
+ *    are NEVER falsely flagged as corrupted.
+ *  - OPFS (`vl-models/`) zero-copy streaming weight reads (`openDiskFile`) with `.parts` bitmap verification.
+ *  - Seamless OPFS <-> Cache API inspection: a valid Cache API fallback is never shadowed by a stale OPFS entry.
+ *  - Dedicated Manifest Cache (`ai-voice-studio-manifests-v2`) for offline JSON manifests.
+ *  - Atomic AbortSignal cancellation (`Promise.allSettled` before handle close) so rapid cancel -> resume never races.
+ *  - Independent per-file deletion (`deleteDiskUrls`, `deleteCacheUrls`, `deleteManifestUrls`).
  */
 
 export const PART_BYTES = 32 * 1024 * 1024;
@@ -95,10 +97,32 @@ function sleepAbortable(ms, signal) {
   });
 }
 
+/** Exact file size in bytes from a HEAD request (0 if unknown). */
 export async function headSize(url, { signal = null } = {}) {
-  const r = await fetch(url, { method: 'HEAD', signal });
-  if (!r.ok) return 0;
-  return parseInt(r.headers.get('Content-Length') || r.headers.get('X-Linked-Size') || '0', 10);
+  try {
+    const r = await fetch(url, { method: 'HEAD', signal });
+    if (r.ok) {
+      const len = parseInt(r.headers.get('Content-Length') || r.headers.get('X-Linked-Size') || '0', 10);
+      if (len > 0) return len;
+    }
+  } catch (e) {
+    if (e?.name === 'AbortError') throw e;
+  }
+  // Fallback: 1-byte Range probe parses total size from Content-Range: bytes 0-0/<total>
+  try {
+    const r2 = await fetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' }, signal });
+    const cr = r2.headers.get('Content-Range') || '';
+    r2.body?.cancel?.().catch(() => {});
+    const m = cr.match(/\/(\d+)$/);
+    if (m) return parseInt(m[1], 10);
+    if (r2.ok) {
+      const cl = parseInt(r2.headers.get('Content-Length') || '0', 10);
+      if (cl > 1) return cl;
+    }
+  } catch (e) {
+    if (e?.name === 'AbortError') throw e;
+  }
+  return 0;
 }
 
 // ─── Manifest / JSON Cache Helpers (Offline-First) ──────────────────────────
@@ -335,7 +359,24 @@ export async function inspectDiskFileReadOnly(url) {
   }
 }
 
-// ─── Inspection & Deep Integrity Verification (Phase 10) ────────────────────
+// ─── Inspection & Deep Integrity Verification (Phase 10 / V2.1) ─────────────
+
+/**
+ * Helper to check whether a stored file size satisfies constraints:
+ *  - If `exactSize > 0` (authoritative server Content-Length): must equal exactSize.
+ *  - If `minBytes > 0` (manifest tensor end or catalog minimum): must be >= minBytes.
+ * Never rejects valid EOF-aligned padding bytes when exactSize is unknown!
+ */
+function checkSizeValidity(actualSize, { exactSize = 0, minBytes = 0 } = {}) {
+  if (actualSize <= 0) return { ok: false, reason: 'File kosong (0 bytes)' };
+  if (exactSize > 0 && actualSize !== exactSize) {
+    return { ok: false, reason: `Ukuran file tidak sesuai server (${actualSize} vs ${exactSize})` };
+  }
+  if (minBytes > 0 && actualSize < minBytes) {
+    return { ok: false, reason: `Ukuran file terlalu kecil (${actualSize} < minimal ${minBytes})` };
+  }
+  return { ok: true, reason: null };
+}
 
 export async function inspectFile(cache, url, { allowNetwork = true } = {}) {
   const d = await inspectFileDetailed(cache, url, { allowNetwork });
@@ -346,104 +387,36 @@ export async function inspectFile(cache, url, { allowNetwork = true } = {}) {
   };
 }
 
-export async function inspectFileDetailed(cache, url, { allowNetwork = false, expectedSize = 0 } = {}) {
-  const disk = await inspectDiskFileReadOnly(url);
-  if (disk && disk.exists) {
-    const sizeMismatch = expectedSize > 0 && disk.size > 0 && disk.size !== expectedSize;
-    return {
-      url,
-      storage: 'opfs',
-      complete: disk.complete && !sizeMismatch,
-      expectedBytes: expectedSize || disk.size,
-      actualBytes: disk.size,
-      verifiedBytes: sizeMismatch ? 0 : disk.verifiedBytes,
-      totalParts: disk.totalParts,
-      doneParts: sizeMismatch ? 0 : disk.doneParts,
-      missingParts: sizeMismatch ? disk.totalParts : disk.missingParts,
-      corrupted: disk.corrupted || sizeMismatch,
-      reason: sizeMismatch ? `Ukuran file tidak sesuai (${disk.size} vs ${expectedSize})` : disk.reason,
-    };
-  }
-
-  if (cache) {
-    try {
-      const whole = await cache.match(url);
-      if (whole) {
-        let len = parseInt(whole.headers.get('Content-Length') || '0', 10);
-        if (!len) {
-          const blob = await whole.clone().blob();
-          len = blob.size;
-        }
-        const mismatch = expectedSize > 0 && len > 0 && len !== expectedSize;
-        return {
-          url,
-          storage: 'cache-api',
-          complete: len > 0 && !mismatch,
-          expectedBytes: expectedSize || len,
-          actualBytes: len,
-          verifiedBytes: mismatch ? 0 : len,
-          totalParts: 1,
-          doneParts: len > 0 && !mismatch ? 1 : 0,
-          missingParts: len > 0 && !mismatch ? 0 : 1,
-          corrupted: len <= 0 || mismatch,
-          reason: mismatch ? `Ukuran cache tidak sesuai (${len} vs ${expectedSize})` : null,
-        };
+async function inspectCacheOnly(cache, url, { exactSize = 0, minBytes = 0, allowNetwork = false } = {}) {
+  if (!cache) return null;
+  try {
+    const whole = await cache.match(url);
+    if (whole) {
+      let len = parseInt(whole.headers.get('Content-Length') || '0', 10);
+      if (!len) {
+        const blob = await whole.clone().blob();
+        len = blob.size;
       }
+      const sz = checkSizeValidity(len, { exactSize, minBytes });
+      return {
+        url,
+        storage: 'cache-api',
+        complete: sz.ok,
+        expectedBytes: exactSize || len,
+        actualBytes: len,
+        verifiedBytes: sz.ok ? len : 0,
+        totalParts: 1,
+        doneParts: sz.ok ? 1 : 0,
+        missingParts: sz.ok ? 0 : 1,
+        corrupted: !sz.ok,
+        reason: sz.reason,
+      };
+    }
 
-      const idx = await cache.match(indexKey(url));
-      if (idx) {
-        const meta = await idx.json().catch(() => null);
-        const size = meta?.size || 0;
-        if (size > 0) {
-          const n = partCount(size);
-          let doneParts = 0;
-          let verifiedBytes = 0;
-          for (let i = 0; i < n; i++) {
-            const h = await cache.match(partKey(url, size, i));
-            if (h) {
-              const pLen = parseInt(h.headers.get('Content-Length') || '0', 10);
-              const expPart = partLen(size, i);
-              if (pLen === expPart || pLen === 0) {
-                doneParts++;
-                verifiedBytes += expPart;
-              }
-            }
-          }
-          const complete = doneParts === n && (expectedSize <= 0 || size === expectedSize);
-          return {
-            url,
-            storage: 'cache-api',
-            complete,
-            expectedBytes: expectedSize || size,
-            actualBytes: verifiedBytes,
-            verifiedBytes,
-            totalParts: n,
-            doneParts,
-            missingParts: n - doneParts,
-            corrupted: !complete,
-            reason: complete ? null : `Chunk cache hilang (${doneParts}/${n} bagian)`,
-          };
-        }
-      }
-
-      let size = expectedSize || 0;
-      if (!size && allowNetwork) {
-        size = await headSize(url).catch(() => 0);
-      }
-      if (!size) {
-        const keys = await cache.keys();
-        const prefix = `${url}${url.includes('?') ? '&' : '?'}vl-size=`;
-        for (const req of keys) {
-          if (req.url.startsWith(prefix)) {
-            const m = req.url.match(/vl-size=(\d+)&vl-part=(\d+)/);
-            if (m) {
-              size = parseInt(m[1], 10);
-              break;
-            }
-          }
-        }
-      }
-
+    const idx = await cache.match(indexKey(url));
+    if (idx) {
+      const meta = await idx.json().catch(() => null);
+      const size = meta?.size || 0;
       if (size > 0) {
         const n = partCount(size);
         let doneParts = 0;
@@ -451,46 +424,148 @@ export async function inspectFileDetailed(cache, url, { allowNetwork = false, ex
         for (let i = 0; i < n; i++) {
           const h = await cache.match(partKey(url, size, i));
           if (h) {
-            doneParts++;
-            verifiedBytes += partLen(size, i);
+            const pLen = parseInt(h.headers.get('Content-Length') || '0', 10);
+            const expPart = partLen(size, i);
+            if (pLen === expPart || pLen === 0) {
+              doneParts++;
+              verifiedBytes += expPart;
+            }
           }
         }
-        if (doneParts > 0) {
-          return {
-            url,
-            storage: 'cache-api',
-            complete: false,
-            expectedBytes: size,
-            actualBytes: verifiedBytes,
-            verifiedBytes,
-            totalParts: n,
-            doneParts,
-            missingParts: n - doneParts,
-            corrupted: false,
-            reason: `Unduhan parsial (${doneParts}/${n} bagian)`,
-          };
+        const sz = checkSizeValidity(size, { exactSize, minBytes });
+        const complete = doneParts === n && sz.ok;
+        return {
+          url,
+          storage: 'cache-api',
+          complete,
+          expectedBytes: exactSize || size,
+          actualBytes: verifiedBytes,
+          verifiedBytes: sz.ok ? verifiedBytes : 0,
+          totalParts: n,
+          doneParts: sz.ok ? doneParts : 0,
+          missingParts: sz.ok ? n - doneParts : n,
+          corrupted: !complete,
+          reason: !sz.ok ? sz.reason : complete ? null : `Chunk cache hilang (${doneParts}/${n} bagian)`,
+        };
+      }
+    }
+
+    // Check partial cache parts (offline-safe scan of vl-size)
+    let size = exactSize || 0;
+    if (!size) {
+      const keys = await cache.keys();
+      const prefix = `${url}${url.includes('?') ? '&' : '?'}vl-size=`;
+      for (const req of keys) {
+        if (req.url.startsWith(prefix)) {
+          const m = req.url.match(/vl-size=(\d+)&vl-part=(\d+)/);
+          if (m) {
+            size = parseInt(m[1], 10);
+            break;
+          }
         }
       }
-    } catch (e) {
-      return {
-        url,
-        storage: 'cache-api',
-        complete: false,
-        expectedBytes: expectedSize,
-        actualBytes: 0,
-        verifiedBytes: 0,
-        totalParts: partCount(expectedSize),
-        doneParts: 0,
-        missingParts: partCount(expectedSize),
-        corrupted: true,
-        reason: e.message,
-      };
     }
+    if (!size && allowNetwork) {
+      size = await headSize(url).catch(() => 0);
+    }
+
+    if (size > 0) {
+      const n = partCount(size);
+      let doneParts = 0;
+      let verifiedBytes = 0;
+      for (let i = 0; i < n; i++) {
+        const h = await cache.match(partKey(url, size, i));
+        if (h) {
+          doneParts++;
+          verifiedBytes += partLen(size, i);
+        }
+      }
+      if (doneParts > 0) {
+        return {
+          url,
+          storage: 'cache-api',
+          complete: false,
+          expectedBytes: size,
+          actualBytes: verifiedBytes,
+          verifiedBytes,
+          totalParts: n,
+          doneParts,
+          missingParts: n - doneParts,
+          corrupted: false,
+          reason: `Unduhan parsial (${doneParts}/${n} bagian)`,
+        };
+      }
+    }
+  } catch (e) {
+    return {
+      url,
+      storage: 'cache-api',
+      complete: false,
+      expectedBytes: exactSize || minBytes,
+      actualBytes: 0,
+      verifiedBytes: 0,
+      totalParts: partCount(exactSize || minBytes),
+      doneParts: 0,
+      missingParts: partCount(exactSize || minBytes),
+      corrupted: true,
+      reason: e.message,
+    };
+  }
+  return null;
+}
+
+/**
+ * Inspects a stored file across OPFS and Cache API without false positives or shadowing.
+ * - Accepts `exactSize` (ONLY real server Content-Length) and `minBytes` (manifest/catalog floor).
+ * - Legacy `expectedSize` alias is mapped safely to `exactSize` only when explicitly passed.
+ */
+export async function inspectFileDetailed(
+  cache,
+  url,
+  { allowNetwork = false, exactSize = 0, minBytes = 0, expectedSize = 0 } = {}
+) {
+  const effectiveExact = exactSize || expectedSize || 0;
+  let opfsReport = null;
+
+  const disk = await inspectDiskFileReadOnly(url);
+  if (disk && disk.exists) {
+    const sz = checkSizeValidity(disk.size, { exactSize: effectiveExact, minBytes });
+    const isComplete = disk.complete && sz.ok;
+    const isCorrupted = disk.corrupted || !sz.ok;
+    opfsReport = {
+      url,
+      storage: 'opfs',
+      complete: isComplete,
+      expectedBytes: effectiveExact || disk.size,
+      actualBytes: disk.size,
+      verifiedBytes: sz.ok ? disk.verifiedBytes : 0,
+      totalParts: disk.totalParts,
+      doneParts: sz.ok ? disk.doneParts : 0,
+      missingParts: sz.ok ? disk.missingParts : disk.totalParts,
+      corrupted: isCorrupted,
+      reason: !sz.ok ? sz.reason : disk.reason,
+    };
+    if (opfsReport.complete) return opfsReport;
   }
 
-  let netSize = expectedSize || 0;
-  if (!netSize && allowNetwork) {
-    netSize = await headSize(url).catch(() => 0);
+  // Always check Cache API if OPFS is absent OR incomplete/corrupted so Cache fallback isn't shadowed!
+  const cacheReport = await inspectCacheOnly(cache, url, {
+    exactSize: effectiveExact,
+    minBytes,
+    allowNetwork,
+  });
+
+  if (cacheReport?.complete) return cacheReport;
+  if (opfsReport && cacheReport) {
+    // Prefer whichever non-complete copy has more verified bytes
+    return cacheReport.verifiedBytes > opfsReport.verifiedBytes ? cacheReport : opfsReport;
+  }
+  if (opfsReport) return opfsReport;
+  if (cacheReport) return cacheReport;
+
+  let netSize = effectiveExact || minBytes || 0;
+  if (!effectiveExact && allowNetwork) {
+    netSize = (await headSize(url).catch(() => 0)) || netSize;
   }
   return {
     url,
@@ -540,6 +615,11 @@ export function validateJsonStructure(obj, jsonType) {
   return { ok: true };
 }
 
+/**
+ * Returns the minimum binary byte span required by all tensors in an engine manifest.
+ * Note: Actual remote .bin files often include EOF alignment padding (e.g. 256-byte alignment),
+ * so this value MUST be used as `minBytes` (a lower bound), NEVER as an exact equality check!
+ */
 export function expectedBinSizeFromManifest(manifest) {
   if (!manifest?.tensors) return 0;
   let maxEnd = 0;
@@ -552,7 +632,13 @@ export function expectedBinSizeFromManifest(manifest) {
   return maxEnd;
 }
 
-export async function verifyStoredFile(cache, url, { kind = 'binary', jsonType = null, expectedMinBytes = 1, expectedSize = 0 } = {}) {
+export async function verifyStoredFile(
+  cache,
+  url,
+  { kind = 'binary', jsonType = null, expectedMinBytes = 1, exactSize = 0, minBytes = 0 } = {}
+) {
+  const effectiveMin = Math.max(expectedMinBytes || 0, minBytes || 0);
+
   if (kind === 'json' && !cache) {
     const info = await inspectManifestCacheFile(url);
     if (!info.complete) return { ...info, verified: false, reason: info.reason || 'Manifest belum tersimpan' };
@@ -562,16 +648,20 @@ export async function verifyStoredFile(cache, url, { kind = 'binary', jsonType =
     return { ...info, verified: check.ok, corrupted: !check.ok, reason: check.reason || null };
   }
 
-  const info = await inspectFileDetailed(cache, url, { allowNetwork: false, expectedSize });
+  const info = await inspectFileDetailed(cache, url, {
+    allowNetwork: false,
+    exactSize,
+    minBytes: effectiveMin,
+  });
   if (!info.complete) {
     return { ...info, verified: false, reason: info.reason || 'File belum lengkap' };
   }
-  if (expectedMinBytes > 0 && info.verifiedBytes < expectedMinBytes) {
+  if (effectiveMin > 0 && info.verifiedBytes < effectiveMin) {
     return {
       ...info,
       verified: false,
       corrupted: true,
-      reason: `Ukuran file terlalu kecil (${info.verifiedBytes} < ${expectedMinBytes} bytes)`,
+      reason: `Ukuran file terlalu kecil (${info.verifiedBytes} < ${effectiveMin} bytes)`,
     };
   }
 
@@ -594,7 +684,7 @@ export async function verifyStoredFile(cache, url, { kind = 'binary', jsonType =
     if (info.storage === 'cache-api' && cache) {
       if (kind === 'json') {
         const buf = await readCached(cache, url);
-        if (!buf || buf.byteLength < expectedMinBytes) {
+        if (!buf || buf.byteLength < effectiveMin) {
           return { ...info, verified: false, corrupted: true, reason: 'File JSON di Cache API rusak' };
         }
         const parsed = JSON.parse(new TextDecoder().decode(buf));
@@ -605,8 +695,9 @@ export async function verifyStoredFile(cache, url, { kind = 'binary', jsonType =
       const whole = await cache.match(url);
       if (whole) {
         const blob = await whole.blob();
-        if (blob.size < expectedMinBytes || (expectedSize > 0 && blob.size !== expectedSize)) {
-          return { ...info, verified: false, corrupted: true, reason: 'Ukuran file Cache API tidak sesuai' };
+        const sz = checkSizeValidity(blob.size, { exactSize, minBytes: effectiveMin });
+        if (!sz.ok) {
+          return { ...info, verified: false, corrupted: true, reason: sz.reason };
         }
         const slice = await blob.slice(0, Math.min(64, blob.size)).arrayBuffer();
         if (slice.byteLength === 0) {
@@ -618,6 +709,8 @@ export async function verifyStoredFile(cache, url, { kind = 'binary', jsonType =
       const idx = await cache.match(indexKey(url));
       if (!idx) return { ...info, verified: false, corrupted: true, reason: 'Index part Cache API hilang' };
       const { size } = await idx.json();
+      const sz = checkSizeValidity(size, { exactSize, minBytes: effectiveMin });
+      if (!sz.ok) return { ...info, verified: false, corrupted: true, reason: sz.reason };
       const n = partCount(size);
       for (let i = 0; i < n; i++) {
         const r = await cache.match(partKey(url, size, i));
@@ -828,43 +921,53 @@ async function downloadWhole(cache, url, onBytes, { signal = null, maxConnection
 async function downloadPartsToCacheOnly(cache, url, size, onBytes, { signal = null, maxConnections = DEFAULT_MAX_CONNECTIONS } = {}) {
   const n = partCount(size);
   let rangeCount = 0;
-  try {
-    await Promise.all(
-      Array.from({ length: n }, async (_, i) => {
-        const key = partKey(url, size, i);
-        const off = i * PART_BYTES;
-        const len = partLen(size, i);
-        const hit = await cache.match(key);
-        if (hit) {
-          const blob = await hit.blob();
-          if (blob.size === len) return;
+  let noRangeHit = false;
+
+  const settled = await Promise.allSettled(
+    Array.from({ length: n }, async (_, i) => {
+      if (signal?.aborted) throw createAbortError();
+      const key = partKey(url, size, i);
+      const off = i * PART_BYTES;
+      const len = partLen(size, i);
+      const hit = await cache.match(key);
+      if (hit) {
+        const blob = await hit.blob();
+        if (blob.size === len) return;
+      }
+      await withConnection(async () => {
+        const partBuf = new Uint8Array(len);
+        await fetchRange(
+          url,
+          off,
+          len,
+          (chunk, pos) => partBuf.set(chunk, pos - off),
+          onBytes,
+          { signal }
+        );
+        rangeCount++;
+        try {
+          await cache.put(key, new Response(partBuf, { headers: { 'Content-Length': String(len) } }));
+        } catch (e) {
+          throw diskError(e);
         }
-        await withConnection(async () => {
-          const partBuf = new Uint8Array(len);
-          await fetchRange(
-            url,
-            off,
-            len,
-            (chunk, pos) => partBuf.set(chunk, pos - off),
-            onBytes,
-            { signal }
-          );
-          rangeCount++;
-          try {
-            await cache.put(key, new Response(partBuf, { headers: { 'Content-Length': String(len) } }));
-          } catch (e) {
-            throw diskError(e);
-          }
-        }, maxConnections, signal);
-      })
-    );
-  } catch (e) {
-    if (e instanceof NoRangeSupport && rangeCount === 0) {
-      await downloadWhole(cache, url, onBytes, { signal, maxConnections });
-      return;
+      }, maxConnections, signal);
+    })
+  );
+
+  let firstErr = null;
+  for (const r of settled) {
+    if (r.status === 'rejected') {
+      if (r.reason instanceof NoRangeSupport) noRangeHit = true;
+      else if (!firstErr) firstErr = r.reason;
     }
-    throw e;
   }
+
+  if (noRangeHit && rangeCount === 0 && !firstErr) {
+    await downloadWhole(cache, url, onBytes, { signal, maxConnections });
+    return;
+  }
+  if (firstErr) throw firstErr;
+  if (noRangeHit) throw new NoRangeSupport();
 
   try {
     await cache.put(indexKey(url), new Response(JSON.stringify({ size }), { headers: { 'Content-Type': 'application/json' } }));
@@ -927,12 +1030,12 @@ function diskError(e) {
 
 async function openSyncHandleWithRetry(dir, fileName) {
   let lastErr = null;
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 6; i++) {
     try {
       return await (await dir.getFileHandle(fileName, { create: true })).createSyncAccessHandle();
     } catch (e) {
       lastErr = e;
-      if (e?.name !== 'NoModificationAllowedError' || i === 3) throw e;
+      if (e?.name !== 'NoModificationAllowedError' || i === 5) throw e;
       await new Promise((r) => setTimeout(r, 150 * (i + 1)));
     }
   }
@@ -945,7 +1048,7 @@ async function downloadToDisk(dir, name, url, size, onBytes, { signal = null, ma
   try {
     marks = await openSyncHandleWithRetry(dir, `${name}.parts`);
   } catch (e) {
-    await data.close();
+    try { await data.close(); } catch { /* ignore */ }
     throw e;
   }
   try {
@@ -988,9 +1091,11 @@ async function downloadToDisk(dir, name, url, size, onBytes, { signal = null, ma
     };
 
     const missing = Array.from({ length: n }, (_, i) => i).filter((i) => !done[i]);
-    try {
-      await Promise.all(
+    if (missing.length > 0) {
+      // Use allSettled so all in-flight writes finish cleanly BEFORE finally closes handles!
+      const settled = await Promise.allSettled(
         missing.map(async (i) => {
+          if (signal?.aborted) throw createAbortError();
           await withConnection(
             () => fetchRange(url, i * PART_BYTES, partLen(size, i), write, onBytes, { signal }),
             maxConnections,
@@ -999,19 +1104,32 @@ async function downloadToDisk(dir, name, url, size, onBytes, { signal = null, ma
           await markDone(i);
         })
       );
-    } catch (e) {
-      if (!(e instanceof NoRangeSupport)) throw e;
-      const resp = await withConnection(() => fetch(url, { signal }), maxConnections, signal);
-      if (!resp.ok) throw httpError(resp.status, url);
-      await streamTo(resp, write, size, onBytes, signal);
-      for (let i = 0; i < n; i++) if (!done[i]) await markDone(i);
+
+      let firstErr = null;
+      let sawNoRange = false;
+      for (const r of settled) {
+        if (r.status === 'rejected') {
+          if (r.reason instanceof NoRangeSupport) sawNoRange = true;
+          else if (!firstErr) firstErr = r.reason;
+        }
+      }
+
+      if (firstErr) {
+        throw firstErr;
+      }
+      if (sawNoRange) {
+        const resp = await withConnection(() => fetch(url, { signal }), maxConnections, signal);
+        if (!resp.ok) throw httpError(resp.status, url);
+        await streamTo(resp, write, size, onBytes, signal);
+        for (let i = 0; i < n; i++) if (!done[i]) await markDone(i);
+      }
     }
     return size;
   } catch (e) {
     throw new DownloadError(e.message, { cause: e });
   } finally {
-    await marks.close().catch(() => {});
-    await data.close().catch(() => {});
+    try { await marks.close(); } catch { /* ignore */ }
+    try { await data.close(); } catch { /* ignore */ }
   }
 }
 
@@ -1037,7 +1155,8 @@ export async function downloadFileToStorage(
   url,
   {
     preferDisk = true,
-    expectedSize = 0,
+    exactSize = 0,
+    minBytes = 0,
     onBytes = () => {},
     signal = null,
     maxConnections = DEFAULT_MAX_CONNECTIONS,
@@ -1050,10 +1169,15 @@ export async function downloadFileToStorage(
       const dir = await diskDir(true);
       const name = diskName(url);
       const st = await inspectDiskFileReadOnly(url);
-      if (st?.complete && (expectedSize <= 0 || st.size === expectedSize)) {
+      if (st?.complete && checkSizeValidity(st.size, { exactSize, minBytes }).ok) {
         return { storage: 'opfs', size: st.size, alreadyComplete: true };
       }
-      const size = await downloadToDisk(dir, name, url, expectedSize || st?.size || 0, onBytes, {
+      // For incomplete files, ALWAYS prefer authoritative server Content-Length
+      let targetSize = exactSize || 0;
+      if (!targetSize) {
+        targetSize = (await headSize(url, { signal }).catch(() => 0)) || st?.size || 0;
+      }
+      const size = await downloadToDisk(dir, name, url, targetSize, onBytes, {
         signal,
         maxConnections,
       });
@@ -1069,19 +1193,23 @@ export async function downloadFileToStorage(
     throw Object.assign(new Error('OPFS dan Cache API tidak tersedia di browser ini.'), { code: 'storage-unavailable' });
   }
   const cache = await caches.open(cacheName);
-  const existing = await inspectFileDetailed(cache, url, { allowNetwork: false, expectedSize });
-  if (existing.complete) {
+  const existing = await inspectCacheOnly(cache, url, { allowNetwork: false, exactSize, minBytes });
+  if (existing?.complete) {
+    // Clean any stale broken OPFS remnant so it never shadows this complete Cache API file
+    await deleteDiskUrls([url]).catch(() => {});
     return { storage: 'cache-api', size: existing.verifiedBytes, alreadyComplete: true };
   }
 
-  let size = expectedSize || existing.expectedBytes || 0;
+  let size = exactSize || existing?.expectedBytes || 0;
   if (!size) size = await headSize(url, { signal }).catch(() => 0);
 
   if (size > PART_BYTES) {
     await downloadPartsToCacheOnly(cache, url, size, onBytes, { signal, maxConnections });
+    await deleteDiskUrls([url]).catch(() => {});
     return { storage: 'cache-api', size, alreadyComplete: false };
   } else {
     const ab = await downloadWhole(cache, url, onBytes, { signal, maxConnections });
+    await deleteDiskUrls([url]).catch(() => {});
     return { storage: 'cache-api', size: ab.byteLength, alreadyComplete: false };
   }
 }
