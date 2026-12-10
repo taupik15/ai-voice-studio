@@ -7,7 +7,7 @@
  *   without ever intercepting Hugging Face weights.
  */
 
-const SHELL_CACHE = 'ai-voice-studio-shell-v9';
+const SHELL_CACHE = 'ai-voice-studio-shell-v10';
 const RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
 
 const SHELL_ASSETS = [
@@ -35,6 +35,7 @@ const SHELL_ASSETS = [
   './workers/model-download-worker.js',
   './workers/arbo-worker.js',
   './workers/tts-worker.js',
+  './workers/decoder-worker.js',
   './workers/encoder-worker.js',
   './workers/asr-worker.js',
   './workers/export-worker.js',
