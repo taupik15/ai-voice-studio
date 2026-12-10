@@ -95,11 +95,20 @@ export function calculateTotalWeight(text) {
   return total;
 }
 
+// Realistic human speech rate bounds in phonetic-weight per audio token (25 tokens ≈ 1 s).
+// Default baseline: 'Nice to meet you.' (weight ~14.1) / 25 tokens ≈ 0.564 weight/token.
+// Prevents untrimmed silence or short transcripts in cloned references from inflating a 2s phrase into 12+ seconds!
+const DEFAULT_REF_TEXT = 'Nice to meet you.';
+const DEFAULT_REF_TOKENS = 25;
+const MIN_SPEED_FACTOR = 0.34; // ~8.5 Latin chars/s (very slow, deliberate speech)
+const MAX_SPEED_FACTOR = 1.08; // ~27 Latin chars/s (very fast speech)
+
 export function estimateDuration(targetText, refText, refDuration, lowThreshold = 50, boostStrength = 3) {
   if (refDuration <= 0 || !refText) return 0;
   const refWeight = calculateTotalWeight(refText);
   if (refWeight === 0) return 0;
-  const speedFactor = refWeight / refDuration;
+  const rawSpeedFactor = refWeight / refDuration;
+  const speedFactor = Math.min(MAX_SPEED_FACTOR, Math.max(MIN_SPEED_FACTOR, rawSpeedFactor));
   const targetWeight = calculateTotalWeight(targetText);
   const estimated = targetWeight / speedFactor;
   if (lowThreshold !== null && estimated < lowThreshold) {
@@ -110,13 +119,13 @@ export function estimateDuration(targetText, refText, refDuration, lowThreshold 
 }
 
 export function estimateTargetTokens(text, refText = null, numRefAudioTokens = null, speed = 1.0) {
-  let rText = refText;
-  let rTokens = numRefAudioTokens;
-  if (rTokens === null || rText === null || rText.length === 0) {
-    rText = 'Nice to meet you.';
-    rTokens = 25;
+  const hasRef = numRefAudioTokens !== null && numRefAudioTokens > 0 && refText !== null && refText.length > 0;
+  const defaultEst = estimateDuration(text, DEFAULT_REF_TEXT, DEFAULT_REF_TOKENS);
+  let est = hasRef ? estimateDuration(text, refText, numRefAudioTokens) : defaultEst;
+  // Hard safety ceiling: even with a very slow cloned voice, never exceed 1.55x default human duration
+  if (hasRef && defaultEst > 0) {
+    est = Math.min(est, defaultEst * 1.55);
   }
-  let est = estimateDuration(text, rText, rTokens);
   if (speed > 0 && speed !== 1.0) est = est / speed;
   return Math.max(1, Math.floor(est)); // int() upstream
 }

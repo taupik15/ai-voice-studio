@@ -45,13 +45,95 @@ export function findSpeechBounds(pcm, sr, thresholdDb = -50, minRunMs = 0) {
 function fadeGain(i, n) { return 0.5 - 0.5 * Math.cos(Math.PI * i / n); }
 
 /**
+ * Adaptive speech bounds that handle cloned-voice noise floors (-35..-45 dBFS)
+ * and strip long trailing dead-air gaps (>= 0.95 s) followed only by short/weak
+ * residual clicks, breaths, or decoder hiss.
+ */
+export function findAdaptiveSpeechBounds(pcm, sr, { thresholdDb = -50, minRunMs = 60, maxTrailingGapMs = 950 } = {}) {
+  const frameMs = 20;
+  const frame = Math.max(1, Math.round(sr * frameMs / 1000));
+  const n = Math.ceil(pcm.length / frame);
+  if (n === 0) return null;
+
+  const dbs = new Float32Array(n);
+  for (let f = 0; f < n; f++) {
+    dbs[f] = frameDb(pcm, f * frame, Math.min(pcm.length, (f + 1) * frame));
+  }
+
+  // Estimate noise floor (15th percentile) and speech level (95th percentile)
+  const sorted = Float32Array.from(dbs).sort();
+  const noiseFloor = sorted[Math.floor(n * 0.15)];
+  const speechP95 = sorted[Math.min(n - 1, Math.floor(n * 0.95))];
+  if (!Number.isFinite(speechP95) || speechP95 < -52) {
+    return findSpeechBounds(pcm, sr, thresholdDb, minRunMs);
+  }
+
+  // Adaptive threshold: safely above room-tone hiss (+10 dB over noise floor) and within 26 dB of speech peak
+  const floorCut = Number.isFinite(noiseFloor) ? noiseFloor + 10 : thresholdDb;
+  const relCut = speechP95 - 26;
+  const effThresh = Math.max(thresholdDb, Math.min(-24, Math.max(floorCut, relCut)));
+  const minRunFrames = Math.max(1, Math.round(minRunMs / frameMs));
+
+  const loud = new Uint8Array(n);
+  for (let f = 0; f < n; f++) loud[f] = dbs[f] >= effThresh ? 1 : 0;
+
+  // Find first sustained speech frame
+  let first = -1;
+  for (let f = 0, run = 0; f < n; f++) {
+    run = loud[f] ? run + 1 : 0;
+    if (run >= minRunFrames) { first = f - run + 1; break; }
+  }
+  if (first < 0) return findSpeechBounds(pcm, sr, thresholdDb, 0);
+
+  // Find last sustained speech frame
+  let last = first;
+  for (let f = n - 1, run = 0; f >= first; f--) {
+    run = loud[f] ? run + 1 : 0;
+    if (run >= minRunFrames) { last = f + run - 1; break; }
+  }
+
+  // Scan forward from first speech: if a long dead-air gap (>= maxTrailingGapMs) occurs
+  // and everything after that gap has < 280 ms of sustained speech (just a stray breath/click),
+  // cut cleanly before that dead-air gap!
+  const gapFrames = Math.max(10, Math.round(maxTrailingGapMs / frameMs));
+  const minRealTailFrames = Math.max(4, Math.round(280 / frameMs));
+  let silentRun = 0;
+  for (let f = first; f <= last; f++) {
+    if (loud[f]) {
+      silentRun = 0;
+    } else {
+      silentRun++;
+      if (silentRun >= gapFrames) {
+        const gapStart = f - silentRun + 1;
+        // Count how many loud frames exist in the remainder [f+1 .. last]
+        let tailLoud = 0;
+        let maxTailRun = 0;
+        let curRun = 0;
+        for (let j = f + 1; j <= last; j++) {
+          if (loud[j]) { tailLoud++; curRun++; if (curRun > maxTailRun) maxTailRun = curRun; }
+          else curRun = 0;
+        }
+        if (tailLoud < minRealTailFrames && maxTailRun < minRealTailFrames) {
+          last = Math.max(first, gapStart - 1);
+          break;
+        }
+      }
+    }
+  }
+
+  return { start: first * frame, end: Math.min(pcm.length, (last + 1) * frame) };
+}
+
+/**
  * Trim edge silence, keeping up to `leadMs`/`trailMs` of it, and fade in/out
  * over the kept silence (at least `minFadeMs`, so a chunk whose speech starts
  * at sample 0 still gets a click-free edge).
  * Returns { pcm, speechStart, speechEnd } with bounds relative to the output.
  */
-export function trimAndFade(pcm, sr, { thresholdDb = -50, leadMs = 100, trailMs = 100, minFadeMs = 10, minRunMs = 0 } = {}) {
-  const b = findSpeechBounds(pcm, sr, thresholdDb, minRunMs) || { start: 0, end: pcm.length };
+export function trimAndFade(pcm, sr, { thresholdDb = -50, leadMs = 100, trailMs = 100, minFadeMs = 10, minRunMs = 0, smartTrim = false } = {}) {
+  const b = (smartTrim
+    ? findAdaptiveSpeechBounds(pcm, sr, { thresholdDb, minRunMs: Math.max(60, minRunMs) })
+    : findSpeechBounds(pcm, sr, thresholdDb, minRunMs)) || { start: 0, end: pcm.length };
   const start = Math.max(0, b.start - Math.round(sr * leadMs / 1000));
   const end = Math.min(pcm.length, b.end + Math.round(sr * trailMs / 1000));
   const out = pcm.slice(start, end);

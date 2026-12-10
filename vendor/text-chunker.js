@@ -62,7 +62,7 @@ function pauseSeconds(num, unit) {
  * (or before the first one); without it the app picks a natural pause.
  * Returns [] when the text contains nothing speakable.
  */
-export function chunkText(fullText, { refText = null, refTokens = null } = {}) {
+export function chunkText(fullText, { refText = null, refTokens = null, budget = CHUNK_TOKEN_BUDGET, minTail = MIN_TAIL_TOKENS, mergeStretch = MERGE_STRETCH } = {}) {
   // A cloned voice's own pace (its transcript and token count, as the worker estimates):
   // at the default pace a slow voice's merged last part went past the 700 tokens the
   // worker allows and was spoken faster (a 1935 speech, 26 s reference: up to 759 tokens, cut to 700)
@@ -82,7 +82,7 @@ export function chunkText(fullText, { refText = null, refTokens = null } = {}) {
   }
   segments.push([norm.slice(from), 0]);
   for (const [text, pause] of segments) {
-    const chunks = chunkSegment(text.replace(/^[\s.,;:!?…]+/, '').trim(), est); // a tag set before "." leaves it here
+    const chunks = chunkSegment(text.replace(/^[\s.,;:!?…]+/, '').trim(), est, { budget, minTail, mergeStretch }); // a tag set before "." leaves it here
     out.push(...chunks);
     if (!pause) continue;
     if (out.length) out[out.length - 1].pauseAfter = (chunks.length ? 0 : out[out.length - 1].pauseAfter || 0) + pause;
@@ -92,7 +92,7 @@ export function chunkText(fullText, { refText = null, refTokens = null } = {}) {
   return out;
 }
 
-function chunkSegment(norm, est) {
+function chunkSegment(norm, est, { budget = CHUNK_TOKEN_BUDGET, minTail = MIN_TAIL_TOKENS, mergeStretch = MERGE_STRETCH } = {}) {
   if (!/[\p{L}\p{N}]/u.test(norm)) return []; // e.g. the "." after a pause tag
 
   // Sentence collection (abbreviation-aware, markdown-cleaned). The trailing
@@ -108,7 +108,7 @@ function chunkSegment(norm, est) {
   const chunks = [];
   const queue = [...units];
   let current = '';
-  const budgetFor = () => CHUNK_TOKEN_BUDGET;
+  const budgetFor = () => budget;
   while (queue.length) {
     const unit = queue[0];
     const candidate = current ? current + ' ' + unit : unit;
@@ -127,9 +127,9 @@ function chunkSegment(norm, est) {
 
   if (chunks.length > 1) {
     const last = chunks[chunks.length - 1], prev = chunks[chunks.length - 2];
-    const prevBudget = CHUNK_TOKEN_BUDGET;
+    const prevBudget = budget;
     const merged = prev + ' ' + last;
-    if (est(last) < MIN_TAIL_TOKENS && est(merged) <= prevBudget * MERGE_STRETCH) chunks.splice(-2, 2, merged);
+    if (est(last) < minTail && est(merged) <= prevBudget * mergeStretch) chunks.splice(-2, 2, merged);
   }
 
   return chunks
