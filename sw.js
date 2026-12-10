@@ -7,7 +7,7 @@
  *   without ever intercepting Hugging Face weights.
  */
 
-const SHELL_CACHE = 'ai-voice-studio-shell-v11';
+const SHELL_CACHE = 'ai-voice-studio-shell-v12';
 const RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
 
 const SHELL_ASSETS = [

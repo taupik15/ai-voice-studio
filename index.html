@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Voice Studio" />
-  <meta name="description" content="AI Voice Studio v3.2 lokal di browser: Model Manager V2, TTS multilingual, Neural Zero-Shot Voice Cloning, Voice Studio, dan Audio Production Studio tanpa server." />
+  <meta name="description" content="AI Voice Studio v3.3 lokal di browser: Model Manager V2, TTS multilingual, Neural Zero-Shot Voice Cloning, Voice Studio, dan Audio Production Studio tanpa server." />
   <title>AI Voice Studio — Local Browser AI</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
@@ -22,7 +22,7 @@
         <img class="brand-icon" src="./icons/icon.svg" alt="AI Voice Studio" />
         <div>
           <div class="brand-title">AI Voice Studio</div>
-          <div class="brand-sub">v3.2 • High-Speed Studio</div>
+          <div class="brand-sub">v3.3 • High-Speed Studio</div>
         </div>
       </div>
 
@@ -57,12 +57,13 @@
           <img class="brand-icon" src="./icons/icon.svg" alt="AI Voice Studio" />
           <div>
             <div class="brand-title">AI Voice Studio</div>
-            <div class="brand-sub" id="mobile-engine-badge">Local Browser AI v3.2</div>
+            <div class="brand-sub" id="mobile-engine-badge">Local Browser AI v3.3</div>
           </div>
         </div>
         <div class="btn-row" style="gap:6px;">
           <span class="badge amber hidden" id="mobile-offline-pill">Offline</span>
-          <button class="badge accent" data-view="settings" id="mobile-storage-pill">Model Manager</button>
+          <button type="button" class="badge" data-open-perf id="mobile-perf-pill">Performa</button>
+          <button class="badge accent" data-view="settings" id="mobile-storage-pill">Models</button>
         </div>
       </header>
 
@@ -78,7 +79,10 @@
           <div class="card">
             <div class="card-header">
               <h2 class="card-title">Pilih &amp; Kelola Mesin AI</h2>
-              <span class="badge" id="tts-engine-status-badge">Memeriksa...</span>
+              <div class="btn-row" style="gap:6px;">
+                <button type="button" class="chip" data-open-perf id="btn-tts-open-perf" style="margin:0;padding:4px 10px;">⚙ Pengaturan Lanjutan</button>
+                <span class="badge" id="tts-engine-status-badge">Memeriksa...</span>
+              </div>
             </div>
 
             <div class="engine-switcher">
@@ -577,7 +581,10 @@
               </div>
               <input type="checkbox" id="pref-notify-complete" />
             </label>
-            <button id="btn-unload-ram" class="btn btn-secondary btn-sm">Unload Semua Model dari RAM/GPU Sekarang</button>
+            <div class="btn-row">
+              <button type="button" data-open-perf id="btn-settings-open-perf" class="btn btn-primary btn-sm">⚙ Pengaturan Lanjutan &amp; Performa</button>
+              <button id="btn-unload-ram" class="btn btn-secondary btn-sm">Unload Semua Model dari RAM/GPU</button>
+            </div>
           </div>
 
           <div class="card">
@@ -594,7 +601,7 @@
               <h2 class="card-title">Lisensi &amp; Privasi</h2>
             </div>
             <p style="font-size: 13px; color: var(--text-muted); margin: 0;">
-              AI Voice Studio v3.2 berjalan 100% statis di GitHub Pages tanpa backend. Kode engine WebGPU berlisensi <strong>Apache 2.0</strong> (VocoLoco). Bobot <strong>OmniVoice</strong> berlisensi <strong>CC BY-NC</strong> (non-komersial), <strong>Higgs Audio v2 Tokenizer</strong> mengikuti <strong>Boson Higgs Audio 2 Community License</strong>, dan <strong>Whisper</strong> berlisensi <strong>MIT</strong>. Lihat <code>LICENSES.md</code>.
+              AI Voice Studio v3.3 berjalan 100% statis di GitHub Pages tanpa backend. Kode engine WebGPU berlisensi <strong>Apache 2.0</strong> (VocoLoco). Bobot <strong>OmniVoice</strong> berlisensi <strong>CC BY-NC</strong> (non-komersial), <strong>Higgs Audio v2 Tokenizer</strong> mengikuti <strong>Boson Higgs Audio 2 Community License</strong>, dan <strong>Whisper</strong> berlisensi <strong>MIT</strong>. Lihat <code>LICENSES.md</code>.
             </p>
           </div>
         </section>
@@ -620,6 +627,153 @@
         <span>Models</span>
       </button>
     </nav>
+  </div>
+
+  <!-- Modal: Pengaturan Lanjutan & Performa (v3.3) -->
+  <div id="perf-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="perf-modal-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 class="modal-title" id="perf-modal-title">Pengaturan Lanjutan &amp; Performa</h2>
+        <button type="button" id="btn-close-perf-modal" class="btn btn-secondary btn-xs">Tutup</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- 1. BACKEND & AKSELERASI GPU -->
+        <div class="perf-section">
+          <div class="perf-section-label">1. Backend &amp; Akselerasi GPU</div>
+
+          <label class="perf-toggle-card">
+            <div class="perf-control-group">
+              <span class="perf-control-title">WebGPU (percepat dengan GPU)</span>
+              <p class="perf-help" id="perf-webgpu-note">
+                WebGPU nyala. OmniVoice Pro berjalan penuh di GPU (f16). Mengubah saklar ini melepas model dari RAM/GPU dan memuat ulang saat proses berikutnya.
+              </p>
+            </div>
+            <input type="checkbox" id="pref-use-webgpu" checked />
+          </label>
+
+          <div class="perf-control-group">
+            <label class="perf-control-title" for="pref-gpu-pacing">Mode Pacing GPU (Anti-Macet WebGPU)</label>
+            <select id="pref-gpu-pacing" class="select">
+              <option value="auto">Otomatis — Cepat di 12–20 steps, Ketat di 32 steps (bawaan)</option>
+              <option value="safe">Ketat Anti-Macet — Sinkronisasi 10 segmen (paling stabil di iPhone)</option>
+              <option value="fast">Cepat Tanpa Jeda — 6 segmen tanpa pause</option>
+            </select>
+            <p class="perf-help">
+              Pilih <strong>Ketat Anti-Macet</strong> bila sering muncul <em>WebGPU Device Lost</em> atau perangkat cepat panas pada naskah panjang.
+            </p>
+          </div>
+        </div>
+
+        <!-- 2. PIPELINE GPU & ISOLASI MEMORI -->
+        <div class="perf-section">
+          <div class="perf-section-label">2. Pipeline GPU &amp; Isolasi Memori</div>
+
+          <div class="perf-control-group">
+            <label class="perf-control-title" for="pref-isolated-decoder">Isolasi AudioDecoder Terpisah (decoder-worker)</label>
+            <select id="pref-isolated-decoder" class="select">
+              <option value="auto">Otomatis — Aktif di HP/iPhone, Mati di Desktop (bawaan)</option>
+              <option value="on">Selalu Aktif — Paling hemat VRAM (rekomendasi Safari)</option>
+              <option value="off">Mati — Gabung 1 worker (lebih cepat di Desktop / HP RAM ≥ 8 GB)</option>
+            </select>
+            <p class="perf-help">
+              Memisahkan bobot AudioDecoder (85 MB) ke worker tersendiri setelah diffusion selesai agar memori Metal WebKit kembali 100% dan mencegah tab Safari muat ulang.
+            </p>
+          </div>
+
+          <div class="perf-control-group">
+            <label class="perf-control-title" for="pref-chunk-budget">Ukuran Segmen / Plan GPU (Token Budget)</label>
+            <select id="pref-chunk-budget" class="select">
+              <option value="eco">Hemat Memori (~150 token — paling aman jika Safari refresh)</option>
+              <option value="balanced">Seimbang (~190–235 token — bawaan)</option>
+              <option value="fast">Cepat / Panjang (~280 token — lebih sedikit jeda, butuh RAM besar)</option>
+            </select>
+            <p class="perf-help">
+              Mengatur ukuran buffer attention GPU per bagian. Pilih <strong>Hemat Memori</strong> bila tab Safari muat ulang sendiri saat memakai Voice Clone panjang.
+            </p>
+          </div>
+
+          <div class="perf-control-group">
+            <label class="perf-control-title" for="pref-wave-size">Batas Gelombang Reset Worker GPU</label>
+            <select id="pref-wave-size" class="select">
+              <option value="8">8 bagian per gelombang (sangat hemat RAM)</option>
+              <option value="18">18 bagian per gelombang (seimbang — bawaan)</option>
+              <option value="30">30 bagian per gelombang (cepat — naskah ribuan kata)</option>
+            </select>
+            <p class="perf-help">
+              Jumlah bagian yang diproses dalam 1 sesi worker sebelum model di-reset bersih dan didekode sekaligus.
+            </p>
+          </div>
+        </div>
+
+        <!-- 3. WORKER CPU (ARBOTTS) & POTONG HASIL -->
+        <div class="perf-section">
+          <div class="perf-section-label">3. Worker CPU (ArboTTS) &amp; Potong Hasil</div>
+
+          <div class="perf-control-group">
+            <label class="perf-control-title" for="pref-arbo-workers">Jumlah Worker Paralel ArboTTS (CPU WASM)</label>
+            <select id="pref-arbo-workers" class="select">
+              <option value="0">Otomatis sesuai perangkat (bawaan)</option>
+              <option value="1">1 worker (hemat baterai &amp; suhu dingin)</option>
+              <option value="2">2 worker paralel (seimbang untuk HP)</option>
+              <option value="3">3 worker paralel (cepat)</option>
+              <option value="4">4 worker paralel (maksimal — Desktop / HP flagship)</option>
+            </select>
+            <p class="perf-help" id="perf-cpu-note">
+              Memproses beberapa bagian naskah secara paralel di ArboTTS Fast tanpa memerlukan COOP/COEP. Kecepatan &amp; suhu bergantung perangkat.
+            </p>
+          </div>
+
+          <div class="perf-control-group">
+            <label class="perf-control-title" for="pref-export-split">Potong Hasil Per Bagian (Export)</label>
+            <select id="pref-export-split" class="select">
+              <option value="none">Tanpa pecah (satu hasil utuh)</option>
+              <option value="3m">Pecah per 3 menit (Arsip ZIP)</option>
+              <option value="5m">Pecah per 5 menit (Arsip ZIP)</option>
+              <option value="10m">Pecah per 10 menit (Arsip ZIP)</option>
+              <option value="paragraph">Pecah per paragraf / bab (Arsip ZIP)</option>
+            </select>
+            <p class="perf-help">
+              Tanpa pecah menghasilkan 1 file WAV/MP3 utuh. Opsi pecah mengaktifkan tombol <strong>Export ZIP</strong> otomatis di pemutar hasil untuk naskah panjang/audiobook.
+            </p>
+          </div>
+
+          <div class="perf-control-group">
+            <label class="perf-control-title" for="pref-export-zip-format">Format Audio dalam Arsip ZIP</label>
+            <select id="pref-export-zip-format" class="select">
+              <option value="mp3">MP3 (128 kbps + tag AI — ukuran ringkas)</option>
+              <option value="wav">WAV (16-bit PCM — kualitas asli tanpa kompresi)</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- 4. MANAJEMEN RAM & NOTIFIKASI -->
+        <div class="perf-section">
+          <div class="perf-section-label">4. Manajemen RAM &amp; Notifikasi</div>
+
+          <label class="perf-toggle-card">
+            <div class="perf-control-group">
+              <span class="perf-control-title">Otomatis kosongkan RAM/GPU setelah selesai</span>
+              <p class="perf-help">Melepas model dari RAM/GPU sesudah generate selesai. Tidak menghapus file model tersimpan.</p>
+            </div>
+            <input type="checkbox" id="modal-pref-auto-unload" />
+          </label>
+
+          <label class="perf-toggle-card">
+            <div class="perf-control-group">
+              <span class="perf-control-title">Notifikasi &amp; bunyi saat render selesai</span>
+              <p class="perf-help">Memberi bunyi lembut, getar (Android), dan notifikasi saat naskah panjang selesai diproduksi.</p>
+            </div>
+            <input type="checkbox" id="modal-pref-notify-complete" />
+          </label>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" id="btn-reset-perf-prefs" class="btn btn-secondary btn-xs">Reset Bawaan</button>
+        <button type="button" id="btn-done-perf-modal" class="btn btn-primary btn-xs">Simpan &amp; Tutup</button>
+      </div>
+    </div>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
