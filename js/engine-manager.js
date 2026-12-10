@@ -261,13 +261,14 @@ export class EngineManager {
     sampleRate = 24000,
     format = 'mp3',
     partMinutes = 5,
+    splitMode = null,
     baseName = 'ai-voice',
     meta = {},
     onProgress = null,
   }) {
     const gains = computeLevelingGains(chunksMeta);
     const res = await this._callExportWorker(
-      { type: 'export-zip-job', jobId, chunksMeta, gains, sampleRate, format, partMinutes, baseName, meta },
+      { type: 'export-zip-job', jobId, chunksMeta, gains, sampleRate, format, partMinutes, splitMode, baseName, meta },
       { onProgress }
     );
     return res.blob;
@@ -364,6 +365,7 @@ export class EngineManager {
     customDsp = null,
     speed = 1.0,
     pauseMs = 300,
+    perfPrefs = null,
     resumeJob = null,
     onChunkReady = null,
     onProgress = null,
@@ -383,11 +385,17 @@ export class EngineManager {
     const tStart = performance.now();
     let renderedAudioSec = 0;
 
-    // Spin up Multi-Worker Pool for long texts (>= 4 remaining chunks) — inspired by dsp-pool.js!
+    // Spin up Multi-Worker Pool respecting user's Pengaturan Lanjutan (arboWorkers: 0=auto, 1..4)
     const remaining = totalChunks - startIdx;
-    const desiredWorkers = remaining >= 4
+    const prefWorkers = parseInt(perfPrefs?.arboWorkers, 10) || 0;
+    const autoWorkers = remaining >= 4
       ? (this.capabilities.lowMemory ? 2 : Math.min(4, Math.max(2, (this.capabilities.cores || 2) - 1)))
       : 1;
+    const desiredWorkers = remaining <= 1
+      ? 1
+      : prefWorkers > 0
+      ? Math.min(remaining, Math.max(1, Math.min(4, prefWorkers)))
+      : autoWorkers;
 
     const workers = [this.arboWorker];
     if (desiredWorkers > 1) {
@@ -442,6 +450,7 @@ export class EngineManager {
           sampleRate: 24000,
           pauseAfterMs: res.pauseAfterMs,
           crossfadeMs: 0,
+          boundary: rawChunks[nextToCommit]?.boundary || 'sentence',
         });
         completedChunks.push(meta);
         renderedAudioSec += meta.duration;
@@ -567,7 +576,7 @@ export class EngineManager {
 
   // ─── OmniVoice (WebGPU Custom Engine + Micro-Batch Decode + Disk Streaming V3) ─
 
-  async ensureOmniVoiceReady({ forceCPU = false, localOnly = true, onStatus } = {}) {
+  async ensureOmniVoiceReady({ forceCPU = false, localOnly = true, skipDecoder = null, onStatus } = {}) {
     if (this.omniReady && this.omniWorker) {
       return { backend: this.omniBackend };
     }
@@ -659,9 +668,10 @@ export class EngineManager {
         };
 
         worker.addEventListener('message', onMsg);
-        // V3.1 iPhone Anti-Crash: on lowMemory WebGPU, skip loading AudioDecoder inside tts-worker
-        // so tts-worker stays diffusion-only and decoding runs in isolated workers/decoder-worker.js!
-        const skipDecoder = !!(this.capabilities.lowMemory && this.capabilities.canRunOmniVoiceWebGPU && !forceCPU);
+        // V3.3: Respect explicit skipDecoder preference (defaults to ON on lowMemory WebGPU)
+        const resolvedSkipDecoder = skipDecoder !== null
+          ? !!(skipDecoder && this.capabilities.canRunOmniVoiceWebGPU && !forceCPU)
+          : !!(this.capabilities.lowMemory && this.capabilities.canRunOmniVoiceWebGPU && !forceCPU);
         worker.postMessage({
           type: 'init',
           modelBaseUrl: HF_OMNIVOICE_BASE,
@@ -670,7 +680,7 @@ export class EngineManager {
           lowMemory: this.capabilities.lowMemory,
           probeBytes: 0,
           localOnly,
-          skipDecoder,
+          skipDecoder: resolvedSkipDecoder,
         });
       });
 
@@ -862,6 +872,7 @@ export class EngineManager {
     speed = 1.0,
     pauseMs = 350,
     numStep = 20,
+    perfPrefs = null,
     resumeJob = null,
     onRefInfo = null,
     onChunkReady = null,
@@ -869,10 +880,13 @@ export class EngineManager {
   }) {
     this.activeSynthesisAbort = false;
 
-    // V3.1 Isolated Phase-Swapped Mobile Pipeline: on lowMemory WebGPU (iPhone/Android),
-    // NEVER hold AudioDecoder (85 MB) + Export Worker + Download Worker next to OmniVoice (1.08 GB),
-    // and ALWAYS terminate tts-worker between small batches so WebKit frees 100% of Metal GPU memory!
-    const useIsolatedMobile = !!(this.capabilities.lowMemory && this.capabilities.canRunOmniVoiceWebGPU);
+    // V3.3: Resolve user performance preferences safely
+    const forceCPU = !this.capabilities.lowMemory && perfPrefs?.useWebGpu === false;
+    const gpuPacing = perfPrefs?.gpuPacing || 'auto';
+    const isoPref = perfPrefs?.isolatedDecoder || 'auto';
+    const canIsolate = !forceCPU && !!this.capabilities.canRunOmniVoiceWebGPU;
+    const useIsolatedMobile = canIsolate && (isoPref === 'on' || (isoPref === 'auto' && !!this.capabilities.lowMemory));
+
     if (useIsolatedMobile) {
       await this.releaseOmniWorkerCleanly(this.omniWorker ? 300 : 0);
       this.unload('all');
@@ -880,9 +894,20 @@ export class EngineManager {
     }
 
     const refTokenFrames = refTokens ? Math.floor(refTokens.length / 8) : 0;
-    const baseMobileBudget = numStep >= 28 ? 190 : 235;
-    const vramSafeBudget = refTokenFrames > 260 ? Math.max(165, 590 - refTokenFrames) : baseMobileBudget;
-    const mobileBudget = Math.min(baseMobileBudget, vramSafeBudget);
+    const budgetMode = perfPrefs?.chunkBudgetMode || 'balanced';
+    const useCompactBudget = this.capabilities.lowMemory || budgetMode !== 'balanced';
+    let targetBudget;
+    if (budgetMode === 'eco') {
+      targetBudget = this.capabilities.lowMemory ? 150 : 260;
+    } else if (budgetMode === 'fast') {
+      targetBudget = this.capabilities.lowMemory ? 280 : 480;
+    } else {
+      targetBudget = this.capabilities.lowMemory ? (numStep >= 28 ? 190 : 235) : 450;
+    }
+    const vramSafeBudget = this.capabilities.lowMemory && refTokenFrames > 260
+      ? Math.max(150, 590 - refTokenFrames)
+      : targetBudget;
+    const resolvedBudget = Math.min(targetBudget, vramSafeBudget);
 
     let items;
     if (resumeJob?.chunks) {
@@ -890,7 +915,7 @@ export class EngineManager {
     } else {
       const chunkOpts = {
         ...(refTokens && refText ? { refText, refTokens: refTokenFrames } : {}),
-        ...(this.capabilities.lowMemory ? { budget: mobileBudget, minTail: 70, mergeStretch: 1.2 } : {}),
+        ...(useCompactBudget ? { budget: resolvedBudget, minTail: 70, mergeStretch: 1.2 } : {}),
       };
       const chunks = chunkText(text, chunkOpts);
       items = chunks.length > 0 ? chunks : [{ text: text.trim(), boundary: 'sentence', pauseAfter: 0, estTokens: 60 }];
@@ -935,13 +960,12 @@ export class EngineManager {
     }
 
     if (!useIsolatedMobile) {
-      await this.ensureOmniVoiceReady({ localOnly: true, onStatus: onProgress });
+      await this.ensureOmniVoiceReady({ forceCPU, localOnly: true, skipDecoder: false, onStatus: onProgress });
     }
 
-    // V3.2 Zero-Churn Architecture: on isolated mobile, diffuse up to 18 chunks in ONE single tts-worker
-    // lifetime using ONE reusable Plan (ZERO GPUBuffer/BindGroup leaks, ZERO 1.08 GB reload thrashing!),
-    // then cleanly destroy & terminate tts-worker ONCE, wait 350 ms, and decode ALL chunks in ONE decoder-worker!
-    const DIFFUSION_WAVE_SIZE = 18;
+    // V3.3: Configurable wave reset size (default 18, eco 8, fast 30)
+    const prefWave = parseInt(perfPrefs?.waveSize, 10) || 18;
+    const DIFFUSION_WAVE_SIZE = Math.max(4, Math.min(40, prefWave));
     const maxEstT = items.reduce((mx, c) => Math.max(mx, (c.estTokens || 100) + 20), 64);
     const planTmax = useIsolatedMobile ? Math.min(260, Math.ceil(maxEstT / 32) * 32) : 0;
     const estTextPromptTokens = Math.min(180, Math.ceil(((refText || '').length + 260) / 3) + 24);
@@ -995,6 +1019,7 @@ export class EngineManager {
         sampleRate,
         pauseAfterMs: gapMs,
         crossfadeMs,
+        boundary: items[chunkIndex]?.boundary || 'sentence',
       });
       if (!completedChunkSet.has(chunkIndex)) {
         completedChunks.push(meta);
@@ -1070,7 +1095,7 @@ export class EngineManager {
         const subJobId = ++this.jobSeq;
 
         if (!this.omniReady || !this.omniWorker) {
-          await this.ensureOmniVoiceReady({ localOnly: true, onStatus: onProgress });
+          await this.ensureOmniVoiceReady({ forceCPU, localOnly: true, skipDecoder: useIsolatedMobile, onStatus: onProgress });
         }
 
         const elapsedSec = (performance.now() - t0) / 1000;
@@ -1115,6 +1140,7 @@ export class EngineManager {
             trailMs,
             isContinuation: isContOut,
             numStep,
+            gpuPacing,
             guidanceScale: 2.0,
             tShift: 0.1,
             speed: 1.0,
@@ -1400,8 +1426,11 @@ function splitArboText(raw) {
       if (buf.trim()) chunks.push({ text: buf.trim(), pauseMs: null });
     }
 
-    if (p < paragraphs.length - 1 && chunks.length > 0 && chunks[chunks.length - 1].pauseMs === null) {
-      chunks[chunks.length - 1].pauseMs = 550;
+    if (p < paragraphs.length - 1 && chunks.length > 0) {
+      chunks[chunks.length - 1].boundary = 'paragraph';
+      if (chunks[chunks.length - 1].pauseMs === null) {
+        chunks[chunks.length - 1].pauseMs = 550;
+      }
     }
   }
 

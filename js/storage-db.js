@@ -300,17 +300,30 @@ export async function clearAudioHistory() {
 
 const PREFS_KEY = 'ai_voice_studio_prefs_v1';
 
+export const DEFAULT_PREFS = {
+  autoUnloadRam: false,
+  omniQuality: 20,
+  notifyComplete: false,
+  // V3.3 Advanced Performance Settings
+  useWebGpu: true,
+  gpuPacing: 'auto',         // 'auto' | 'safe' | 'fast'
+  isolatedDecoder: 'auto',   // 'auto' | 'on' | 'off'
+  chunkBudgetMode: 'balanced', // 'eco' | 'balanced' | 'fast'
+  waveSize: 18,              // 8 | 18 | 30
+  arboWorkers: 0,            // 0 (auto) | 1 | 2 | 3 | 4
+  exportSplitMode: 'none',   // 'none' | '3m' | '5m' | '10m' | 'paragraph'
+  exportZipFormat: 'mp3',    // 'mp3' | 'wav'
+};
+
 export function loadPrefs() {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     return {
-      autoUnloadRam: false,
-      omniQuality: 20,
-      notifyComplete: false,
+      ...DEFAULT_PREFS,
       ...JSON.parse(raw || '{}'),
     };
   } catch {
-    return { autoUnloadRam: false, omniQuality: 20, notifyComplete: false };
+    return { ...DEFAULT_PREFS };
   }
 }
 
@@ -320,4 +333,12 @@ export function savePrefs(partial) {
     localStorage.setItem(PREFS_KEY, JSON.stringify(next));
   } catch { /* ignore */ }
   return next;
+}
+
+export function resetPerfPrefs() {
+  const cur = loadPrefs();
+  return savePrefs({
+    ...DEFAULT_PREFS,
+    omniQuality: cur.omniQuality,
+  });
 }

@@ -168,6 +168,7 @@ export async function writeJobChunk(jobId, chunkIndex, pcmOrInt16, meta = {}) {
     duration: pcm16.length / sampleRate,
     pauseAfterMs: meta.pauseAfterMs ?? 250,
     crossfadeMs: meta.crossfadeMs || 0,
+    boundary: meta.boundary || 'sentence',
     rms: stats.rms,
     peak: stats.peak,
     peaks,

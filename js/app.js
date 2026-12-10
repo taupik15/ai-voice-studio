@@ -49,6 +49,7 @@ import {
   clearAudioHistory,
   loadPrefs,
   savePrefs,
+  resetPerfPrefs,
 } from './storage-db.js';
 import {
   getLatestIncompleteJob,
@@ -788,6 +789,7 @@ async function executeJob(job, { autoPlay = true } = {}) {
       customDsp: job.customDsp,
       speed: job.speed,
       pauseMs: job.pauseMs,
+      perfPrefs: prefs,
       resumeJob: job.resumeJob || null,
       onChunkReady: handleChunkReady,
       onProgress: (p) => setProgress(true, p.detail, p.percent),
@@ -805,6 +807,7 @@ async function executeJob(job, { autoPlay = true } = {}) {
       speed: job.speed,
       pauseMs: job.pauseMs,
       numStep: job.numStep,
+      perfPrefs: prefs,
       resumeJob: job.resumeJob || null,
       onChunkReady: handleChunkReady,
       onRefInfo: async (measured) => {
@@ -1029,11 +1032,7 @@ function loadAudioIntoPlayer({
   $('player-metrics').textContent = `${fmtTime(dur)}${latencyMs ? ` • ${(latencyMs / 1000).toFixed(1)} dtk` : ''}${speedHint}`;
   $('player-time').textContent = `0:00 / ${fmtTime(dur)}`;
 
-  const zipBtn = $('btn-dl-zip');
-  if (zipBtn) {
-    const showZip = !!(jobId && chunksMeta && chunksMeta.length >= 4);
-    zipBtn.classList.toggle('hidden', !showZip);
-  }
+  updateZipExportButtonUI();
 
   drawWaveform($('waveform-canvas'), finalPeaks, 0);
   if (autoPlay) audioEl.play().catch(() => {});
@@ -1760,6 +1759,86 @@ async function handleRunStorageDiagnostics() {
 
 // ─── Initialization & Event Wiring ──────────────────────────────────────────
 
+function updateZipExportButtonUI() {
+  const zipBtn = $('btn-dl-zip');
+  if (!zipBtn) return;
+  const hasChunks = !!(currentAudio?.jobId && currentAudio?.chunksMeta?.length);
+  const splitPref = prefs.exportSplitMode || 'none';
+  const showZip = hasChunks && (splitPref !== 'none' || currentAudio.chunksMeta.length >= 4);
+  zipBtn.classList.toggle('hidden', !showZip);
+  if (showZip) {
+    const fmt = (prefs.exportZipFormat || 'mp3').toUpperCase();
+    const modeLabel =
+      splitPref === '3m' ? 'Per 3 mnt' :
+      splitPref === '10m' ? 'Per 10 mnt' :
+      splitPref === 'paragraph' ? 'Per Paragraf' :
+      'Per 5 mnt';
+    zipBtn.textContent = `Export ZIP (${modeLabel} · ${fmt})`;
+  }
+}
+
+function syncPerfModalUI() {
+  const isLowMem = !!capabilities?.lowMemory;
+  const hasWebGpu = !!capabilities?.canRunOmniVoiceWebGPU;
+  const cores = capabilities?.cores || navigator.hardwareConcurrency || 4;
+
+  const gpuChk = $('pref-use-webgpu');
+  const gpuNote = $('perf-webgpu-note');
+  if (gpuChk) {
+    if (isLowMem) {
+      gpuChk.checked = hasWebGpu;
+      gpuChk.disabled = true;
+      if (gpuNote) {
+        gpuNote.textContent = hasWebGpu
+          ? 'WebGPU f16 aktif wajib di iPhone/HP (mode CPU ONNX ~2,4 GB tidak muat di RAM HP). Gunakan Mode Pacing GPU di bawah untuk mengatur stabilitas vs kecepatan.'
+          : 'Browser perangkat ini belum mendukung WebGPU shader-f16. OmniVoice tidak tersedia; gunakan ArboTTS Fast (CPU WASM).';
+      }
+    } else {
+      gpuChk.disabled = !hasWebGpu;
+      gpuChk.checked = hasWebGpu && prefs.useWebGpu !== false;
+      if (gpuNote) {
+        gpuNote.textContent = hasWebGpu
+          ? 'WebGPU nyala. OmniVoice berjalan di GPU; matikan saklar ini bila ingin memaksa fallback ONNX CPU di Desktop. Mengubah saklar melepas model dan memuat ulang saat proses berikutnya.'
+          : 'WebGPU f16 tidak terdeteksi di Desktop ini; OmniVoice otomatis memakai backend ONNX CPU/WebGPU.';
+      }
+    }
+  }
+
+  if ($('pref-gpu-pacing')) $('pref-gpu-pacing').value = prefs.gpuPacing || 'auto';
+  if ($('pref-isolated-decoder')) $('pref-isolated-decoder').value = prefs.isolatedDecoder || 'auto';
+  if ($('pref-chunk-budget')) $('pref-chunk-budget').value = prefs.chunkBudgetMode || 'balanced';
+  if ($('pref-wave-size')) $('pref-wave-size').value = String(prefs.waveSize || 18);
+  if ($('pref-arbo-workers')) $('pref-arbo-workers').value = String(prefs.arboWorkers ?? 0);
+  if ($('pref-export-split')) $('pref-export-split').value = prefs.exportSplitMode || 'none';
+  if ($('pref-export-zip-format')) $('pref-export-zip-format').value = prefs.exportZipFormat || 'mp3';
+
+  const cpuNote = $('perf-cpu-note');
+  if (cpuNote) {
+    cpuNote.textContent = `Pilihan 1–4 worker paralel tersedia. Browser melaporkan ${cores} logical processor; hasil kecepatan dan suhu bergantung perangkat.`;
+  }
+
+  if ($('pref-auto-unload')) $('pref-auto-unload').checked = !!prefs.autoUnloadRam;
+  if ($('modal-pref-auto-unload')) $('modal-pref-auto-unload').checked = !!prefs.autoUnloadRam;
+  if ($('pref-notify-complete')) $('pref-notify-complete').checked = !!prefs.notifyComplete;
+  if ($('modal-pref-notify-complete')) $('modal-pref-notify-complete').checked = !!prefs.notifyComplete;
+  updateZipExportButtonUI();
+}
+
+function openPerfModal() {
+  syncPerfModalUI();
+  const modal = $('perf-modal');
+  if (!modal) return;
+  modal.classList.remove('hidden');
+  document.body.style.overflow = 'hidden';
+}
+
+function closePerfModal() {
+  const modal = $('perf-modal');
+  if (!modal) return;
+  modal.classList.add('hidden');
+  document.body.style.overflow = '';
+}
+
 async function init() {
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
@@ -2070,15 +2149,18 @@ async function init() {
     if (!currentAudio?.jobId || !currentAudio?.chunksMeta?.length || isExporting) return;
     isExporting = true;
     $('btn-dl-zip').disabled = true;
-    setExportProgress(true, 'Mengemas bagian MP3 ke arsip ZIP...', 5);
+    const fmt = prefs.exportZipFormat === 'wav' ? 'wav' : 'mp3';
+    const splitMode = prefs.exportSplitMode && prefs.exportSplitMode !== 'none' ? prefs.exportSplitMode : '5m';
+    setExportProgress(true, `Mengemas bagian ${fmt.toUpperCase()} ke arsip ZIP...`, 5);
     try {
       const safeName = currentAudio.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28) || 'ai-voice';
       const zipBlob = await engineManager.exportSplitZipFromJob({
         jobId: currentAudio.jobId,
         chunksMeta: currentAudio.chunksMeta,
         sampleRate: currentAudio.sampleRate,
-        format: 'mp3',
-        partMinutes: 5,
+        format: fmt,
+        partMinutes: splitMode === '3m' ? 3 : splitMode === '10m' ? 10 : 5,
+        splitMode,
         baseName: safeName,
         meta: { title: currentAudio.title, artist: 'AI Voice Studio' },
         onProgress: (pct, det) => setExportProgress(true, det, pct),
@@ -2312,17 +2394,97 @@ async function init() {
 
   $('btn-refresh-storage').addEventListener('click', refreshAllModelUI);
   $('btn-diagnose-storage').addEventListener('click', handleRunStorageDiagnostics);
-  $('pref-auto-unload').addEventListener('change', (e) => {
-    prefs = savePrefs({ autoUnloadRam: e.target.checked });
-    showToast(e.target.checked ? 'Auto-unload RAM aktif.' : 'Auto-unload RAM dimatikan.');
-  });
-  $('pref-notify-complete')?.addEventListener('change', async (e) => {
-    const on = e.target.checked;
-    prefs = savePrefs({ notifyComplete: on });
+  const setAutoUnload = (on) => {
+    prefs = savePrefs({ autoUnloadRam: !!on });
+    if ($('pref-auto-unload')) $('pref-auto-unload').checked = !!on;
+    if ($('modal-pref-auto-unload')) $('modal-pref-auto-unload').checked = !!on;
+    showToast(on ? 'Auto-unload RAM aktif.' : 'Auto-unload RAM dimatikan.');
+  };
+  const setNotifyComplete = async (on) => {
+    prefs = savePrefs({ notifyComplete: !!on });
+    if ($('pref-notify-complete')) $('pref-notify-complete').checked = !!on;
+    if ($('modal-pref-notify-complete')) $('modal-pref-notify-complete').checked = !!on;
     if (on && typeof Notification !== 'undefined' && Notification.permission === 'default') {
       try { await Notification.requestPermission(); } catch { /* ignore */ }
     }
     showToast(on ? 'Notifikasi & bunyi selesai aktif.' : 'Notifikasi selesai dimatikan.');
+  };
+
+  $('pref-auto-unload').addEventListener('change', (e) => setAutoUnload(e.target.checked));
+  $('modal-pref-auto-unload')?.addEventListener('change', (e) => setAutoUnload(e.target.checked));
+  $('pref-notify-complete')?.addEventListener('change', (e) => setNotifyComplete(e.target.checked));
+  $('modal-pref-notify-complete')?.addEventListener('change', (e) => setNotifyComplete(e.target.checked));
+
+  // V3.3 Pengaturan Lanjutan & Performa Modal Triggers & Handlers
+  document.querySelectorAll('[data-open-perf]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openPerfModal();
+    });
+  });
+  $('btn-close-perf-modal')?.addEventListener('click', closePerfModal);
+  $('btn-done-perf-modal')?.addEventListener('click', closePerfModal);
+  $('perf-modal')?.addEventListener('click', (e) => {
+    if (e.target === $('perf-modal')) closePerfModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('perf-modal')?.classList.contains('hidden')) {
+      closePerfModal();
+    }
+  });
+
+  const resetGpuWorkerNotice = async (msg) => {
+    if (engineManager && !isGenerating) {
+      await engineManager.releaseOmniWorkerCleanly(0).catch(() => {});
+      updateEngineStatusUI();
+      updateActiveRamBadge();
+    }
+    showToast(msg);
+  };
+
+  $('pref-use-webgpu')?.addEventListener('change', async (e) => {
+    prefs = savePrefs({ useWebGpu: e.target.checked });
+    await resetGpuWorkerNotice(
+      e.target.checked
+        ? 'WebGPU diaktifkan. Model akan dimuat ulang di GPU saat proses berikutnya.'
+        : 'WebGPU dimatikan (fallback CPU Desktop). Model akan dimuat ulang saat proses berikutnya.'
+    );
+  });
+  $('pref-gpu-pacing')?.addEventListener('change', (e) => {
+    prefs = savePrefs({ gpuPacing: e.target.value });
+    showToast(`Mode Pacing GPU diatur ke: ${e.target.options[e.target.selectedIndex].text.split('—')[0].trim()}`);
+  });
+  $('pref-isolated-decoder')?.addEventListener('change', async (e) => {
+    prefs = savePrefs({ isolatedDecoder: e.target.value });
+    await resetGpuWorkerNotice('Mode isolasi AudioDecoder diperbarui; berlaku pada proses berikutnya.');
+  });
+  $('pref-chunk-budget')?.addEventListener('change', (e) => {
+    prefs = savePrefs({ chunkBudgetMode: e.target.value });
+    showToast('Ukuran segmen / Plan GPU diperbarui.');
+  });
+  $('pref-wave-size')?.addEventListener('change', (e) => {
+    prefs = savePrefs({ waveSize: parseInt(e.target.value, 10) || 18 });
+    showToast(`Batas gelombang reset GPU diatur ke ${prefs.waveSize} bagian.`);
+  });
+  $('pref-arbo-workers')?.addEventListener('change', (e) => {
+    const val = parseInt(e.target.value, 10) || 0;
+    prefs = savePrefs({ arboWorkers: val });
+    showToast(val === 0 ? 'Worker ArboTTS diatur ke Otomatis.' : `Worker paralel ArboTTS diatur ke ${val} worker.`);
+  });
+  $('pref-export-split')?.addEventListener('change', (e) => {
+    prefs = savePrefs({ exportSplitMode: e.target.value });
+    updateZipExportButtonUI();
+    showToast('Pengaturan potong hasil export diperbarui.');
+  });
+  $('pref-export-zip-format')?.addEventListener('change', (e) => {
+    prefs = savePrefs({ exportZipFormat: e.target.value });
+    updateZipExportButtonUI();
+    showToast(`Format arsip ZIP diatur ke ${e.target.value.toUpperCase()}.`);
+  });
+  $('btn-reset-perf-prefs')?.addEventListener('click', async () => {
+    prefs = resetPerfPrefs();
+    syncPerfModalUI();
+    await resetGpuWorkerNotice('Pengaturan performa dikembalikan ke bawaan perangkat.');
   });
   $('btn-unload-ram').addEventListener('click', () => handleUnloadModel('all'));
 
@@ -2365,13 +2527,14 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.2';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.3';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.2';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.3';
     }
 
+    syncPerfModalUI();
     await refreshAllModelUI();
     await refreshResumableJobBanner();
     pruneStaleJobStores().catch(() => {});
