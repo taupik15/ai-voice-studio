@@ -1,18 +1,22 @@
 /**
- * SentenceBuffer — port of assistant/sentence_buffer.py
- * Splits streamed text into complete sentences for TTS.
+ * SentenceBuffer — multilingual sentence splitter for TTS (v2.4)
+ * Supports Latin (.!?;:) and CJK/Japanese (。！？；：) sentence endings without
+ * splitting mid-word, while respecting abbreviations and decimal numbers.
  */
 
 const ABBREVS = new Set([
   'mr', 'mrs', 'ms', 'dr', 'prof', 'sr', 'jr', 'st',
   'vs', 'etc', 'approx', 'dept', 'est', 'govt',
   'i.e', 'e.g', 'al', 'fig', 'vol', 'no',
+  // Indonesian
+  'drg', 'drs', 'ir', 'hj', 'ust', 'dll', 'dsb', 'dst', 'dkk', 'hlm', 'no', 'rp', 'jl',
   // German
   'z.b', 'd.h', 'usw', 'bzw', 'ca', 'evtl', 'ggf', 'inkl',
   'nr', 'tel', 'str',
 ]);
 
-const SENTENCE_END = /([.!?;:])\s/g;
+// Matches either Latin sentence punctuation followed by whitespace OR CJK sentence punctuation directly
+const SENTENCE_END = /([.!?;:])\s+|([。！？；：])(?:\s*)/g;
 
 const MD_PATTERNS = [
   [/\*\*(.+?)\*\*/g, '$1'],
@@ -22,15 +26,13 @@ const MD_PATTERNS = [
   [/`(.+?)`/g, '$1'],
 ];
 
-// Port of OmniVoice's add_punctuation (omnivoice/utils/text.py, Copyright 2026 Xiaomi Corp.,
-// Apache License 2.0; translated to JavaScript): a reference transcript must end in
-// punctuation, otherwise the model runs it straight into the target text.
 const END_PUNCTUATION = new Set(';:,.!?…)]}"\'“”‘’；：，。！？、）】');
+const CJK_KANA_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/;
 
 export function addEndPunctuation(text) {
   const t = String(text || '').trim();
   if (!t || END_PUNCTUATION.has(t[t.length - 1])) return t;
-  return t + (/[\u4e00-\u9fff]/.test(t) ? '。' : '.');
+  return t + (CJK_KANA_RE.test(t) ? '。' : '.');
 }
 
 function cleanForTts(text) {
@@ -54,7 +56,7 @@ function isNumberContext(text, dotPos) {
 }
 
 export class SentenceBuffer {
-  constructor({ minChars = 20, maxChars = 250, onSentence } = {}) {
+  constructor({ minChars = 20, maxChars = 280, onSentence } = {}) {
     this.minChars = minChars;
     this.maxChars = maxChars;
     this.onSentence = onSentence || (() => {});
@@ -81,16 +83,20 @@ export class SentenceBuffer {
 
       const pos = match.index + match[0].length;
       const dotPos = match.index;
+      const latinPunct = match[1];
+      const cjkPunct = match[2];
 
-      if (match[1] === '.') {
+      if (latinPunct === '.') {
         if (isAbbreviation(this.buf.slice(0, dotPos))) { searchStart = pos; continue; }
         if (isNumberContext(this.buf, dotPos)) { searchStart = pos; continue; }
       }
 
       const candidate = this.buf.slice(0, pos).trim();
       const cleaned = cleanForTts(candidate);
+      // CJK/Japanese sentences carry 2-3x more syllables per character than Latin
+      const effectiveMin = cjkPunct || CJK_KANA_RE.test(cleaned) ? Math.min(this.minChars, 6) : this.minChars;
 
-      if (cleaned.length >= this.minChars) {
+      if (cleaned.length >= effectiveMin) {
         this.onSentence(cleaned);
         this.buf = this.buf.slice(pos);
         searchStart = 0;
@@ -99,19 +105,21 @@ export class SentenceBuffer {
       }
     }
 
-    // Force-split long buffers
+    // Force-split long buffers at natural punctuation before falling back to space
     if (this.buf.length >= this.maxChars) {
       let splitPos = -1;
-      for (const delim of ['. ', '! ', '? ', '; ', ', ', ' - ']) {
+      const delims = ['。', '！', '？', '；', '、', '，', '. ', '! ', '? ', '; ', ', ', ' — ', ' - '];
+      const effMin = CJK_KANA_RE.test(this.buf) ? Math.min(this.minChars, 6) : this.minChars;
+      for (const delim of delims) {
         const idx = this.buf.lastIndexOf(delim, this.maxChars);
-        if (idx >= this.minChars) {
+        if (idx >= effMin) {
           splitPos = idx + delim.length;
           break;
         }
       }
       if (splitPos < 0) {
         const idx = this.buf.lastIndexOf(' ', this.maxChars);
-        splitPos = idx > this.minChars ? idx + 1 : this.maxChars;
+        splitPos = idx > effMin ? idx + 1 : this.maxChars;
       }
 
       const cleaned = cleanForTts(this.buf.slice(0, splitPos));

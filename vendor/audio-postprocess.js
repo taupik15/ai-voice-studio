@@ -1,10 +1,12 @@
 /**
- * audio-postprocess.js — cleanup of decoded audio before chunks are joined.
- * Mirrors OmniVoice's post-processing: edge silence is detected on 10 ms
- * frames at -50 dBFS and trimmed down to a short natural lead/tail (instead
- * of cutting right at the first/last loud sample), then faded across that
- * kept silence. Speech onsets are never attenuated, and every chunk starts
- * and ends at exactly zero, so joins are click-free.
+ * audio-postprocess.js — anti-clipping edge cleanup & reference audio preparation (v2.4)
+ *
+ * Key guarantees:
+ *  - NEVER uses relative peak thresholds (like speechP95 - 26 dB) that accidentally clip
+ *    soft opening words ("Welcome") or quiet endings ("API.") on loud/dramatic voices.
+ *  - Uses an Outer-Edge Noise-Floor Trimmer clamped strictly to [-48 dBFS, -36 dBFS].
+ *  - Only trims trailing dead-air when pure silence >= 1.40 s is followed solely by
+ *    trivial clicks/hiss (< 120 ms), never cutting real words or mid-sentence pauses.
  */
 
 const FRAME_MS = 10;
@@ -16,12 +18,6 @@ function frameDb(pcm, start, end) {
   return rms > 0 ? 20 * Math.log10(rms) : -Infinity;
 }
 
-/**
- * First/last sample of the region louder than `thresholdDb` (10 ms frames),
- * or null if all silent. With `minRunMs`, only sustained sound counts: short
- * isolated blips at the edges (a mic pop, the click of the stop button) are
- * left out.
- */
 export function findSpeechBounds(pcm, sr, thresholdDb = -50, minRunMs = 0) {
   const frame = Math.max(1, Math.round(sr * FRAME_MS / 1000));
   const n = Math.ceil(pcm.length / frame);
@@ -41,15 +37,17 @@ export function findSpeechBounds(pcm, sr, thresholdDb = -50, minRunMs = 0) {
   return { start: first * frame, end: Math.min(pcm.length, (last + 1) * frame) };
 }
 
-// Raised-cosine gain: 0 at i = 0, approaching 1 at i = n.
 function fadeGain(i, n) { return 0.5 - 0.5 * Math.cos(Math.PI * i / n); }
 
 /**
- * Adaptive speech bounds that handle cloned-voice noise floors (-35..-45 dBFS)
- * and strip long trailing dead-air gaps (>= 0.95 s) followed only by short/weak
- * residual clicks, breaths, or decoder hiss.
+ * Outer-Edge Noise-Floor Speech Bounds (Anti-Clipping v2.4):
+ *  - Measures noise floor (15th percentile of 20 ms frames) and clamps edge threshold strictly
+ *    within [-48, -36] dBFS so loud/shouting voices NEVER push the threshold up into soft words.
+ *  - Scans strictly from outer edges inward (first & last sustained >= 40 ms speech).
+ *  - Strips trailing dead-air ONLY if there is a pure silence gap >= 1.40 s near the tail
+ *    followed by < 120 ms of brief residual click/breath noise.
  */
-export function findAdaptiveSpeechBounds(pcm, sr, { thresholdDb = -50, minRunMs = 60, maxTrailingGapMs = 950 } = {}) {
+export function findAdaptiveSpeechBounds(pcm, sr, { thresholdDb = -48, minRunMs = 40, maxTrailingGapMs = 1400 } = {}) {
   const frameMs = 20;
   const frame = Math.max(1, Math.round(sr * frameMs / 1000));
   const n = Math.ceil(pcm.length / frame);
@@ -60,7 +58,6 @@ export function findAdaptiveSpeechBounds(pcm, sr, { thresholdDb = -50, minRunMs 
     dbs[f] = frameDb(pcm, f * frame, Math.min(pcm.length, (f + 1) * frame));
   }
 
-  // Estimate noise floor (15th percentile) and speech level (95th percentile)
   const sorted = Float32Array.from(dbs).sort();
   const noiseFloor = sorted[Math.floor(n * 0.15)];
   const speechP95 = sorted[Math.min(n - 1, Math.floor(n * 0.95))];
@@ -68,56 +65,48 @@ export function findAdaptiveSpeechBounds(pcm, sr, { thresholdDb = -50, minRunMs 
     return findSpeechBounds(pcm, sr, thresholdDb, minRunMs);
   }
 
-  // Adaptive threshold: safely above room-tone hiss (+10 dB over noise floor) and within 26 dB of speech peak
-  const floorCut = Number.isFinite(noiseFloor) ? noiseFloor + 10 : thresholdDb;
-  const relCut = speechP95 - 26;
-  const effThresh = Math.max(thresholdDb, Math.min(-24, Math.max(floorCut, relCut)));
+  // Strictly clamped outer-edge threshold: protects quiet syllables even if peak speech is 0 dBFS!
+  const rawFloorCut = Number.isFinite(noiseFloor) ? noiseFloor + 6 : thresholdDb;
+  const effThresh = Math.max(thresholdDb, Math.min(-36, Math.max(-48, rawFloorCut)));
   const minRunFrames = Math.max(1, Math.round(minRunMs / frameMs));
 
   const loud = new Uint8Array(n);
   for (let f = 0; f < n; f++) loud[f] = dbs[f] >= effThresh ? 1 : 0;
 
-  // Find first sustained speech frame
   let first = -1;
   for (let f = 0, run = 0; f < n; f++) {
     run = loud[f] ? run + 1 : 0;
     if (run >= minRunFrames) { first = f - run + 1; break; }
   }
-  if (first < 0) return findSpeechBounds(pcm, sr, thresholdDb, 0);
+  if (first < 0) return findSpeechBounds(pcm, sr, -50, 0);
 
-  // Find last sustained speech frame
   let last = first;
   for (let f = n - 1, run = 0; f >= first; f--) {
     run = loud[f] ? run + 1 : 0;
     if (run >= minRunFrames) { last = f + run - 1; break; }
   }
 
-  // Scan forward from first speech: if a long dead-air gap (>= maxTrailingGapMs) occurs
-  // and everything after that gap has < 280 ms of sustained speech (just a stray breath/click),
-  // cut cleanly before that dead-air gap!
-  const gapFrames = Math.max(10, Math.round(maxTrailingGapMs / frameMs));
-  const minRealTailFrames = Math.max(4, Math.round(280 / frameMs));
+  // Trailing dead-air cleanup (backward from end):
+  // If the very end has only brief residual noise (< 120 ms total) separated from real speech
+  // by a pure silence gap >= maxTrailingGapMs (1.40 s), trim that empty tail cleanly.
+  const gapFrames = Math.max(20, Math.round(maxTrailingGapMs / frameMs));
+  const maxResidualTailFrames = Math.max(2, Math.round(120 / frameMs));
+
+  let tailLoudFrames = 0;
   let silentRun = 0;
-  for (let f = first; f <= last; f++) {
+  for (let f = last; f >= first; f--) {
     if (loud[f]) {
+      if (silentRun >= gapFrames && tailLoudFrames <= maxResidualTailFrames) {
+        // Found real speech before a >= 1.4s empty tail!
+        last = f;
+        break;
+      }
+      tailLoudFrames++;
       silentRun = 0;
+      // Once we have accumulated > 120 ms of real speech at the end, stop scanning — never touch real speech!
+      if (tailLoudFrames > maxResidualTailFrames) break;
     } else {
       silentRun++;
-      if (silentRun >= gapFrames) {
-        const gapStart = f - silentRun + 1;
-        // Count how many loud frames exist in the remainder [f+1 .. last]
-        let tailLoud = 0;
-        let maxTailRun = 0;
-        let curRun = 0;
-        for (let j = f + 1; j <= last; j++) {
-          if (loud[j]) { tailLoud++; curRun++; if (curRun > maxTailRun) maxTailRun = curRun; }
-          else curRun = 0;
-        }
-        if (tailLoud < minRealTailFrames && maxTailRun < minRealTailFrames) {
-          last = Math.max(first, gapStart - 1);
-          break;
-        }
-      }
     }
   }
 
@@ -125,14 +114,15 @@ export function findAdaptiveSpeechBounds(pcm, sr, { thresholdDb = -50, minRunMs 
 }
 
 /**
- * Trim edge silence, keeping up to `leadMs`/`trailMs` of it, and fade in/out
- * over the kept silence (at least `minFadeMs`, so a chunk whose speech starts
- * at sample 0 still gets a click-free edge).
- * Returns { pcm, speechStart, speechEnd } with bounds relative to the output.
+ * Trim edge silence safely with natural lead/trail and raised-cosine fade-in/out.
  */
-export function trimAndFade(pcm, sr, { thresholdDb = -50, leadMs = 100, trailMs = 100, minFadeMs = 10, minRunMs = 0, smartTrim = false } = {}) {
+export function trimAndFade(
+  pcm,
+  sr,
+  { thresholdDb = -48, leadMs = 120, trailMs = 180, minFadeMs = 12, minRunMs = 0, smartTrim = false } = {}
+) {
   const b = (smartTrim
-    ? findAdaptiveSpeechBounds(pcm, sr, { thresholdDb, minRunMs: Math.max(60, minRunMs) })
+    ? findAdaptiveSpeechBounds(pcm, sr, { thresholdDb, minRunMs: Math.max(40, minRunMs) })
     : findSpeechBounds(pcm, sr, thresholdDb, minRunMs)) || { start: 0, end: pcm.length };
   const start = Math.max(0, b.start - Math.round(sr * leadMs / 1000));
   const end = Math.min(pcm.length, b.end + Math.round(sr * trailMs / 1000));
@@ -147,7 +137,6 @@ export function trimAndFade(pcm, sr, { thresholdDb = -50, leadMs = 100, trailMs 
   return { pcm: out, speechStart: b.start - start, speechEnd: b.end - start };
 }
 
-/** Sample at the centre of the quietest 10 ms frame in [from, to) — a safe place to cut. */
 export function quietestPoint(pcm, sr, from, to) {
   const frame = Math.max(1, Math.round(sr * FRAME_MS / 1000));
   from = Math.max(0, Math.floor(from));
@@ -161,17 +150,9 @@ export function quietestPoint(pcm, sr, from, to) {
   return best + (frame >> 1);
 }
 
-/**
- * A cut point in the longest pause in [from, to): runs of 50 ms frames within 6 dB
- * of the stretch's noise floor (its 10th percentile, so hiss or room noise doesn't
- * hide pauses), the longest one (the later on ties), cut up to 300 ms into it. A
- * sentence ends in a longer pause than a breath inside it, and a reference cut
- * mid-sentence makes every generation start by finishing that sentence (a short
- * unintelligible sound and a pause). Without a pause of >= 100 ms: quietestPoint.
- */
 export function longestPause(pcm, sr, from, to) {
-  const FRAME_MS = 50; // 10 ms frames: noise splits a pause into short runs
-  const frame = Math.max(1, Math.round(sr * FRAME_MS / 1000));
+  const FRAME_MS_50 = 50;
+  const frame = Math.max(1, Math.round(sr * FRAME_MS_50 / 1000));
   from = Math.max(0, Math.floor(from));
   to = Math.min(pcm.length, Math.ceil(to));
   const db = [];
@@ -184,16 +165,10 @@ export function longestPause(pcm, sr, from, to) {
     if (run && (!best || run >= best.len)) best = { at: i - run, len: run };
     run = 0;
   }
-  if (!best || best.len * FRAME_MS < 100) return quietestPoint(pcm, sr, from, to);
-  return from + (best.at + Math.min(best.len / 2, 300 / FRAME_MS)) * frame;
+  if (!best || best.len * FRAME_MS_50 < 100) return quietestPoint(pcm, sr, from, to);
+  return from + (best.at + Math.min(best.len / 2, 300 / FRAME_MS_50)) * frame;
 }
 
-/**
- * Default voice-reference selection in a longer clip: skip leading silence,
- * keep the whole speech if it fits in `maxS`, otherwise end in the longest
- * pause in the last few seconds before `maxS` (like OmniVoice's
- * trim_long_audio, which splits at a pause). Returns { start, end } in samples.
- */
 export function defaultSelection(pcm, sr, { minS = 3, maxS = 15 } = {}) {
   const b = findSpeechBounds(pcm, sr, -50, 100) || { start: 0, end: pcm.length };
   const start = Math.max(0, b.start - Math.round(sr * 0.1));
@@ -204,31 +179,33 @@ export function defaultSelection(pcm, sr, { minS = 3, maxS = 15 } = {}) {
   return { start, end: longestPause(pcm, sr, searchFrom, start + max) };
 }
 
-/**
- * Prepare a voice-cloning reference like OmniVoice does: quiet recordings are
- * raised to 0.1 RMS, edge silence is trimmed to 100 ms lead / 200 ms tail and
- * faded, and the tail is padded so the clip always ends in >= 200 ms of
- * silence. Every generated chunk continues from the end of the reference, so
- * an abrupt cut there gets reproduced as a small sound at the start of each
- * chunk. The length is padded to a multiple of `hop` so the encoder's frame
- * alignment never cuts into the audio.
- */
-export const REF_PREP_VERSION = 2;
+export const REF_PREP_VERSION = 3;
 
 export function prepareReference(pcm, sr, { hop = 960 } = {}) {
   let src = pcm;
   let sum = 0, peak = 0;
-  for (let i = 0; i < src.length; i++) { sum += src[i] * src[i]; peak = Math.max(peak, Math.abs(src[i])); }
+  for (let i = 0; i < src.length; i++) {
+    sum += src[i] * src[i];
+    peak = Math.max(peak, Math.abs(src[i]));
+  }
   const rms = Math.sqrt(sum / Math.max(1, src.length));
   if (rms > 0 && rms < 0.1) {
-    const g = Math.min(0.1 / rms, 0.99 / Math.max(peak, 1e-9));
+    const g = Math.min(0.1 / rms, 0.95 / Math.max(peak, 1e-9));
+    src = src.map((v) => v * g);
+  } else if (peak > 0.95) {
+    const g = 0.95 / peak;
     src = src.map((v) => v * g);
   }
-  const { pcm: trimmed, speechEnd } = trimAndFade(src, sr, { leadMs: 100, trailMs: 200, minRunMs: 100 });
+  const { pcm: trimmed, speechEnd } = trimAndFade(src, sr, {
+    smartTrim: true,
+    leadMs: 100,
+    trailMs: 200,
+    minRunMs: 60,
+  });
   const tail = Math.round(sr * 0.2);
   let len = Math.max(trimmed.length, speechEnd + tail);
   len = Math.ceil(len / hop) * hop;
-  const out = new Float32Array(len); // zero-padded
+  const out = new Float32Array(len);
   out.set(trimmed);
   return out;
 }

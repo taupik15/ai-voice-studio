@@ -1,7 +1,7 @@
 /**
- * RuleDurationEstimator: port of omnivoice/utils/duration.py (OmniVoice, Copyright 2026
- * Xiaomi Corp., Apache License 2.0), translated to JavaScript.
- * Estimates audio token count from text using character phonetic weights.
+ * RuleDurationEstimator (v2.4 — Calibrated Human Speech Bounds & Short-Ref Blending)
+ * Port of omnivoice/utils/duration.py (OmniVoice, Copyright 2026 Xiaomi Corp.,
+ * Apache License 2.0), enhanced for cloned voice stability.
  */
 
 const WEIGHTS = {
@@ -12,7 +12,6 @@ const WEIGHTS = {
   punctuation: 0.5, space: 0.2, digit: 3.5, mark: 0.0, default: 1.0,
 };
 
-// (end_codepoint, type_key) — binary search table
 const RANGES = [
   [0x02AF, 'latin'], [0x03FF, 'greek'], [0x052F, 'cyrillic'],
   [0x058F, 'armenian'], [0x05FF, 'hebrew'],
@@ -58,9 +57,6 @@ function bisectLeft(arr, val) {
   return lo;
 }
 
-// Unicode general categories like upstream's unicodedata.category (M*, P*/S*, Z*, N*):
-// the hand-written ranges this replaces weighed e.g. "€" as kana (2.2), "½" and
-// emoji as letters, no-break and thin spaces as punctuation, Indic vowel signs as letters
 const CATEGORY = [[/\p{M}/u, 'M'], [/[\p{P}\p{S}]/u, 'P'], [/\p{Z}/u, 'Z'], [/\p{N}/u, 'N']];
 function getCharCategory(char) {
   for (const [re, cat] of CATEGORY) if (re.test(char)) return cat;
@@ -71,7 +67,7 @@ function getCharWeight(char) {
   const code = char.codePointAt(0);
   if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) return WEIGHTS.latin;
   if (code === 32) return WEIGHTS.space;
-  if (code === 0x0640) return WEIGHTS.mark; // Arabic Tatweel
+  if (code === 0x0640) return WEIGHTS.mark;
 
   const cat = getCharCategory(char);
   if (cat === 'M') return WEIGHTS.mark;
@@ -96,19 +92,27 @@ export function calculateTotalWeight(text) {
 }
 
 // Realistic human speech rate bounds in phonetic-weight per audio token (25 tokens ≈ 1 s).
-// Default baseline: 'Nice to meet you.' (weight ~14.1) / 25 tokens ≈ 0.564 weight/token.
-// Prevents untrimmed silence or short transcripts in cloned references from inflating a 2s phrase into 12+ seconds!
 const DEFAULT_REF_TEXT = 'Nice to meet you.';
 const DEFAULT_REF_TOKENS = 25;
-const MIN_SPEED_FACTOR = 0.34; // ~8.5 Latin chars/s (very slow, deliberate speech)
-const MAX_SPEED_FACTOR = 1.08; // ~27 Latin chars/s (very fast speech)
+const DEFAULT_SPEED_FACTOR = calculateTotalWeight(DEFAULT_REF_TEXT) / DEFAULT_REF_TOKENS; // ~0.564
+const MIN_SPEED_FACTOR = 0.38; // ~9.5 Latin chars/s (slow deliberate speech)
+const MAX_SPEED_FACTOR = 1.05; // ~26 Latin chars/s (fast speech)
 
 export function estimateDuration(targetText, refText, refDuration, lowThreshold = 50, boostStrength = 3) {
   if (refDuration <= 0 || !refText) return 0;
   const refWeight = calculateTotalWeight(refText);
   if (refWeight === 0) return 0;
+
   const rawSpeedFactor = refWeight / refDuration;
-  const speedFactor = Math.min(MAX_SPEED_FACTOR, Math.max(MIN_SPEED_FACTOR, rawSpeedFactor));
+  let speedFactor = Math.min(MAX_SPEED_FACTOR, Math.max(MIN_SPEED_FACTOR, rawSpeedFactor));
+
+  // If the reference transcript is very short (< 25 non-space chars), blend 70% clamped ref pace
+  // with 30% natural baseline so short/noisy reference prompts cannot skew pacing wildly.
+  const refNonSpaceLen = refText.replace(/\s+/g, '').length;
+  if (refText !== DEFAULT_REF_TEXT && refNonSpaceLen < 25) {
+    speedFactor = 0.7 * speedFactor + 0.3 * DEFAULT_SPEED_FACTOR;
+  }
+
   const targetWeight = calculateTotalWeight(targetText);
   const estimated = targetWeight / speedFactor;
   if (lowThreshold !== null && estimated < lowThreshold) {
@@ -122,10 +126,12 @@ export function estimateTargetTokens(text, refText = null, numRefAudioTokens = n
   const hasRef = numRefAudioTokens !== null && numRefAudioTokens > 0 && refText !== null && refText.length > 0;
   const defaultEst = estimateDuration(text, DEFAULT_REF_TEXT, DEFAULT_REF_TOKENS);
   let est = hasRef ? estimateDuration(text, refText, numRefAudioTokens) : defaultEst;
-  // Hard safety ceiling: even with a very slow cloned voice, never exceed 1.55x default human duration
+
+  // Guardrails: never inflate > 1.45x default human duration, nor compress below 0.72x
   if (hasRef && defaultEst > 0) {
-    est = Math.min(est, defaultEst * 1.55);
+    est = Math.min(est, defaultEst * 1.45);
+    est = Math.max(est, defaultEst * 0.72);
   }
   if (speed > 0 && speed !== 1.0) est = est / speed;
-  return Math.max(1, Math.floor(est)); // int() upstream
+  return Math.max(1, Math.floor(est));
 }
