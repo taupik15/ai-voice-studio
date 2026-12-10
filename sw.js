@@ -1,19 +1,26 @@
 /**
- * AI Voice Studio Service Worker
- * Network-first for app shell so updates on GitHub Pages arrive immediately,
- * with automatic offline cache fallback. External model downloads are never
- * intercepted here (handled directly by IndexedDB & OPFS Model Manager).
+ * AI Voice Studio Service Worker (V2 — Phase 12 Offline PWA & Persistence)
+ *
+ * - Keeps all AI model weights strictly OUTSIDE the app shell cache.
+ * - Precaches ALL local JS, workers, WebGPU engines, and vendor modules.
+ * - Caches external onnxruntime-web scripts/WASM separately in `ai-voice-studio-runtime-v1`
+ *   without ever intercepting Hugging Face weights.
  */
 
-const SHELL_CACHE = 'ai-voice-studio-shell-v3';
+const SHELL_CACHE = 'ai-voice-studio-shell-v4';
+const RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
+
 const SHELL_ASSETS = [
   './',
   './index.html',
   './styles.css',
   './manifest.json',
   './icons/icon.svg',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
   './js/app.js',
   './js/device.js',
+  './js/model-registry.js',
   './js/model-manager.js',
   './js/engine-manager.js',
   './js/audio-utils.js',
@@ -22,19 +29,39 @@ const SHELL_ASSETS = [
   './js/arbo/g2p.js',
   './js/arbo/en_dict.js',
   './js/arbo/dsp.js',
+  './workers/model-files.js',
+  './workers/model-download-worker.js',
   './workers/arbo-worker.js',
   './workers/tts-worker.js',
   './workers/encoder-worker.js',
   './workers/asr-worker.js',
+  './workers/gpu-postprocess.js',
+  './workers/unmask-schedule.js',
+  './workers/voice-pitch.js',
+  './workers/engine/omnivoice-engine.js',
+  './workers/engine/audio-decoder.js',
+  './workers/engine/audio-encoder.js',
+  './workers/engine/whisper-engine.js',
+  './workers/engine/qwen2-tokenizer.js',
+  './workers/engine/gelu.js',
   './vendor/lamejs.min.js',
   './vendor/text-chunker.js',
   './vendor/sentence-buffer.js',
   './vendor/duration-estimator.js',
+  './vendor/audio-postprocess.js',
+  './vendor/time-stretch.js',
 ];
+
+function isOrtRuntimeAsset(url) {
+  const hostOk = url.hostname === 'cdn.jsdelivr.net' || url.hostname === 'unpkg.com';
+  return hostOk && url.pathname.includes('onnxruntime-web@') && /\.(mjs|js|wasm)$/i.test(url.pathname);
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(SHELL_CACHE).then((cache) => cache.addAll(SHELL_ASSETS).catch(() => {}))
+    caches.open(SHELL_CACHE).then((cache) =>
+      Promise.allSettled(SHELL_ASSETS.map((asset) => cache.add(asset)))
+    )
   );
   self.skipWaiting();
 });
@@ -53,19 +80,43 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  const url = new URL(event.request.url);
-  if (event.request.method !== 'GET') return;
-  if (url.origin !== self.location.origin) return;
+  const req = event.request;
+  if (req.method !== 'GET') return;
 
-  event.respondWith(
-    fetch(event.request)
-      .then((resp) => {
+  const url = new URL(req.url);
+
+  if (url.origin !== self.location.origin) {
+    if (!isOrtRuntimeAsset(url)) return; // Never intercept Hugging Face or model weights
+    event.respondWith(
+      caches.open(RUNTIME_CACHE).then(async (cache) => {
+        const hit = await cache.match(req);
+        if (hit) return hit;
+        const resp = await fetch(req);
         if (resp && resp.status === 200) {
-          const clone = resp.clone();
-          caches.open(SHELL_CACHE).then((c) => c.put(event.request, clone)).catch(() => {});
+          cache.put(req, resp.clone()).catch(() => {});
         }
         return resp;
       })
-      .catch(() => caches.match(event.request))
+    );
+    return;
+  }
+
+  event.respondWith(
+    fetch(req)
+      .then((resp) => {
+        if (resp && resp.status === 200) {
+          const clone = resp.clone();
+          caches.open(SHELL_CACHE).then((c) => c.put(req, clone)).catch(() => {});
+        }
+        return resp;
+      })
+      .catch(async () => {
+        const cached = await caches.match(req);
+        if (cached) return cached;
+        if (req.mode === 'navigate') {
+          return caches.match('./index.html');
+        }
+        throw new Error('Offline dan aset belum tersedia di cache');
+      })
   );
 });

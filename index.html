@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Voice Studio" />
-  <meta name="description" content="AI Voice Studio lokal di browser: TTS multilingual, Neural Zero-Shot Voice Cloning, Voice Studio, dan Audio Production Studio tanpa server." />
+  <meta name="description" content="AI Voice Studio v2.0 lokal di browser: Model Manager V2, TTS multilingual, Neural Zero-Shot Voice Cloning, Voice Studio, dan Audio Production Studio tanpa server." />
   <title>AI Voice Studio — Local Browser AI</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
@@ -22,7 +22,7 @@
         <img class="brand-icon" src="./icons/icon.svg" alt="AI Voice Studio" />
         <div>
           <div class="brand-title">AI Voice Studio</div>
-          <div class="brand-sub">v1.0 • 100% Lokal</div>
+          <div class="brand-sub">v2.0 • Model Manager V2</div>
         </div>
       </div>
 
@@ -45,6 +45,7 @@
 
       <div class="sidebar-footer" id="sidebar-device-status">
         <div><span class="status-dot" id="sidebar-dot"></span><span id="sidebar-status-text">Mendeteksi perangkat...</span></div>
+        <div id="sidebar-net-status" style="margin-top:4px;font-size:11px;color:var(--text-dim);">Status jaringan: Online</div>
       </div>
     </aside>
 
@@ -56,10 +57,13 @@
           <img class="brand-icon" src="./icons/icon.svg" alt="AI Voice Studio" />
           <div>
             <div class="brand-title">AI Voice Studio</div>
-            <div class="brand-sub" id="mobile-engine-badge">Local Browser AI</div>
+            <div class="brand-sub" id="mobile-engine-badge">Local Browser AI v2</div>
           </div>
         </div>
-        <button class="badge accent" data-view="settings" id="mobile-storage-pill">Model Manager</button>
+        <div class="btn-row" style="gap:6px;">
+          <span class="badge amber hidden" id="mobile-offline-pill">Offline</span>
+          <button class="badge accent" data-view="settings" id="mobile-storage-pill">Model Manager</button>
+        </div>
       </header>
 
       <main class="main-content">
@@ -67,32 +71,52 @@
         <section id="view-tts" class="view">
           <div class="page-header">
             <h1 class="page-title">Text to Speech</h1>
-            <p class="page-desc">Studio produksi suara lokal di browser — mendukung teks panjang, antrean, suara kloning, dan export WAV/MP3.</p>
+            <p class="page-desc">Studio produksi suara lokal di browser — kelola mesin AI secara mandiri, teks panjang, antrean, suara kloning, dan export WAV/MP3.</p>
           </div>
 
-          <!-- Engine Switcher Card -->
+          <!-- Engine Switcher & Direct Management Card (Phase 8) -->
           <div class="card">
             <div class="card-header">
-              <h2 class="card-title">Pilih Mesin AI</h2>
-              <span class="badge" id="tts-engine-status-badge">Siap</span>
+              <h2 class="card-title">Pilih &amp; Kelola Mesin AI</h2>
+              <span class="badge" id="tts-engine-status-badge">Memeriksa...</span>
             </div>
+
             <div class="engine-switcher">
-              <button class="engine-option active" id="btn-engine-arbo" data-engine="arbo">
+              <div class="engine-option active" id="btn-engine-arbo" data-engine="arbo" role="button" tabindex="0">
                 <div class="engine-option-top">
                   <span class="engine-option-name">ArboTTS Fast</span>
-                  <span class="badge green" id="badge-arbo-state">9 MB</span>
+                  <span class="badge" id="badge-arbo-state">Memeriksa...</span>
                 </div>
-                <div class="engine-option-meta">ID &amp; EN • WASM SIMD • Semua HP</div>
-              </button>
-              <button class="engine-option" id="btn-engine-omni" data-engine="omnivoice">
+                <div class="engine-option-meta" id="tts-arbo-meta">ID &amp; EN • WASM SIMD • ~9 MB</div>
+                <div class="progress-wrap hidden" id="tts-dl-wrap-arbo-paradee-8m" style="margin-top:8px;padding:8px;">
+                  <div class="progress-head" style="font-size:11px;margin-bottom:5px;">
+                    <span id="tts-dl-detail-arbo-paradee-8m">Mengunduh...</span>
+                    <span id="tts-dl-pct-arbo-paradee-8m">0%</span>
+                  </div>
+                  <div class="progress-track"><div class="progress-fill" id="tts-dl-bar-arbo-paradee-8m"></div></div>
+                </div>
+                <div class="engine-inline-actions" id="tts-actions-arbo"></div>
+              </div>
+
+              <div class="engine-option" id="btn-engine-omni" data-engine="omnivoice" role="button" tabindex="0">
                 <div class="engine-option-top">
                   <span class="engine-option-name">OmniVoice Pro</span>
-                  <span class="badge accent" id="badge-omni-state">1.2 GB</span>
+                  <span class="badge" id="badge-omni-state">Memeriksa...</span>
                 </div>
-                <div class="engine-option-meta">Multilingual &amp; Neural Clone • WebGPU</div>
-              </button>
+                <div class="engine-option-meta" id="tts-omni-meta">Multilingual &amp; Clone • WebGPU • ~1.2 GB</div>
+                <div class="progress-wrap hidden" id="tts-dl-wrap-omnivoice-core" style="margin-top:8px;padding:8px;">
+                  <div class="progress-head" style="font-size:11px;margin-bottom:5px;">
+                    <span id="tts-dl-detail-omnivoice-core">Mengunduh...</span>
+                    <span id="tts-dl-pct-omnivoice-core">0%</span>
+                  </div>
+                  <div class="progress-track"><div class="progress-fill" id="tts-dl-bar-omnivoice-core"></div></div>
+                </div>
+                <div class="engine-inline-actions" id="tts-actions-omni"></div>
+              </div>
             </div>
+
             <div class="notice amber hidden" id="omni-compat-warning" style="margin-top: 10px; margin-bottom: 0;"></div>
+            <div class="notice accent hidden" id="tts-model-notice" style="margin-top: 10px; margin-bottom: 0;"></div>
           </div>
 
           <!-- Voice & Language Controls -->
@@ -175,10 +199,8 @@
               <button id="btn-cancel-gen" class="btn btn-danger hidden">Batalkan</button>
             </div>
 
-            <!-- Persistent Error Box -->
             <div id="tts-error-box" class="notice red hidden" style="margin-top: 12px; margin-bottom: 0;"></div>
 
-            <!-- Live Progress -->
             <div id="tts-progress" class="progress-wrap hidden">
               <div class="progress-head">
                 <span id="tts-progress-detail">Menyiapkan model...</span>
@@ -190,7 +212,7 @@
             </div>
           </div>
 
-          <!-- Production Queue (Phase 7) -->
+          <!-- Production Queue -->
           <div id="queue-card" class="card hidden">
             <div class="card-header">
               <h2 class="card-title">Antrean Produksi (<span id="queue-count">0</span>)</h2>
@@ -225,7 +247,7 @@
             </div>
           </div>
 
-          <!-- Persistent Audio History (Phase 7) -->
+          <!-- Persistent Audio History -->
           <div id="history-card" class="card hidden">
             <div class="card-header">
               <h2 class="card-title">Riwayat Audio Tersimpan</h2>
@@ -235,11 +257,11 @@
           </div>
         </section>
 
-        <!-- ═══════════════ VIEW 2: VOICE CLONING (PHASE 6) ═══════════════ -->
+        <!-- ═══════════════ VIEW 2: VOICE CLONING (PHASE 9) ═══════════════ -->
         <section id="view-cloning" class="view hidden">
           <div class="page-header">
             <h1 class="page-title">Voice Cloning</h1>
-            <p class="page-desc">Buat profil suara AI pribadi dari rekaman 5–15 detik langsung di perangkatmu.</p>
+            <p class="page-desc">Siapkan komponen model cloning secara mandiri, lalu buat profil suara AI pribadi dari rekaman 5–15 detik.</p>
           </div>
 
           <div class="notice amber">
@@ -257,27 +279,42 @@
                   <span class="engine-option-name">Neural Zero-Shot</span>
                   <span class="badge accent">OmniVoice</span>
                 </div>
-                <div class="engine-option-meta">Encoder 622 MB • Multilingual • Mirip Asli</div>
+                <div class="engine-option-meta">HiggsAudioV2 Encoder (~622 MB) • Multilingual</div>
               </button>
               <button class="engine-option" id="btn-clone-mode-acoustic" data-clonemode="acoustic">
                 <div class="engine-option-top">
                   <span class="engine-option-name">Acoustic Fast</span>
                   <span class="badge green">ArboTTS</span>
                 </div>
-                <div class="engine-option-meta">Ringan 9 MB • Adaptasi Pitch &amp; EQ</div>
+                <div class="engine-option-meta">Memakai ArboTTS (~9 MB) • Tanpa Encoder Tambahan</div>
               </button>
             </div>
           </div>
 
-          <!-- Step 1: Audio Source + Mic -->
+          <!-- Model Readiness Panel (Phase 9) -->
+          <div class="card" id="clone-readiness-card">
+            <div class="card-header">
+              <h2 class="card-title" id="clone-readiness-title">Kesiapan Model Voice Cloning</h2>
+              <button type="button" class="chip" data-view="settings">Model Manager</button>
+            </div>
+            <div id="clone-readiness-body"></div>
+          </div>
+
+          <!-- Step 1: Audio Source + Mic (iPhone Safari overlay input fix) -->
           <div class="card">
             <div class="card-header">
               <h2 class="card-title">1. Unggah atau Rekam Suara Referensi</h2>
               <span class="badge" id="clone-source-badge">Belum ada</span>
             </div>
 
-            <div class="dropzone" id="clone-dropzone">
-              <input type="file" id="clone-file" accept="audio/*" class="hidden" />
+            <div class="dropzone" id="clone-dropzone" style="position: relative;">
+              <input
+                type="file"
+                id="clone-file"
+                accept="audio/*,.mp3,.m4a,.wav,.aac,.flac,.ogg,.opus,.aif,.aiff,.caf,video/mp4,video/quicktime,.mp4,.mov,.m4v"
+                aria-label="Pilih file audio referensi"
+                style="position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;z-index:2;cursor:pointer;"
+              />
               <div style="font-weight: 600; margin-bottom: 4px;" id="clone-file-label">Ketuk untuk unggah audio (WAV, MP3, M4A)</div>
               <div style="font-size: 12.5px; color: var(--text-muted);">Gunakan rekaman jernih tanpa musik latar (ideal 5–15 detik)</div>
             </div>
@@ -312,7 +349,7 @@
           <!-- Step 3: Neural / Acoustic Profile Creation -->
           <div id="clone-save-card" class="card hidden">
             <div class="card-header">
-              <h2 class="card-title">3. Buat &amp; Simpan Profil Suara</h2>
+              <h2 class="card-title">3. Ekstraksi &amp; Simpan Profil Suara</h2>
             </div>
 
             <div class="grid-2" style="margin-bottom: 12px;">
@@ -326,27 +363,25 @@
               </div>
             </div>
 
-            <!-- Neural Transcript Section -->
             <div id="clone-neural-fields">
               <div class="field" style="margin-bottom: 10px;">
                 <label class="field-label" for="clone-ref-text">
-                  <span>Transkrip Kata-kata pada Potongan Audio</span>
-                  <button type="button" class="chip" id="btn-whisper-asr" style="padding:2px 8px;margin:0;">Auto-Transkrip (Whisper 936 MB)</button>
+                  <span>Transkrip Kata-kata pada Potongan Audio (Manual / Opsional Whisper)</span>
+                  <button type="button" class="chip" id="btn-whisper-asr" style="padding:2px 8px;margin:0;">Auto-Transkrip (Whisper)</button>
                 </label>
-                <textarea id="clone-ref-text" class="textarea" style="min-height: 76px;" placeholder="Ketik persis kalimat yang diucapkan pada potongan rekaman di atas (ketik manual lebih cepat & hemat 936 MB RAM di iPhone)."></textarea>
+                <textarea id="clone-ref-text" class="textarea" style="min-height: 76px;" placeholder="Ketik persis kalimat yang diucapkan pada potongan rekaman di atas (transkrip manual selalu tersedia tanpa perlu mengunduh Whisper)."></textarea>
               </div>
             </div>
 
-            <!-- Acoustic Metrics Preview -->
             <div id="clone-acoustic-metrics" class="model-meta-grid hidden">
               <div class="meta-pill"><span>Pitch (F0)</span><strong id="clone-f0">-</strong></div>
               <div class="meta-pill"><span>Karakter</span><strong id="clone-gender">-</strong></div>
               <div class="meta-pill"><span>Adaptasi Pitch</span><strong id="clone-semi">-</strong></div>
-              <div class="meta-pill"><span>Mode</span><strong>ArboTTS DSP</strong></div>
+              <div class="meta-pill"><span>Mode</span><strong>ArboTTS + DSP</strong></div>
             </div>
 
             <div class="btn-row" style="margin-top: 12px;">
-              <button id="btn-create-clone" class="btn btn-primary" style="flex: 1;">Buat &amp; Simpan Profil Voice Clone</button>
+              <button id="btn-create-clone" class="btn btn-primary" style="flex: 1;">Ekstrak Embedding &amp; Simpan Profil</button>
               <button id="btn-cancel-clone" class="btn btn-danger hidden">Batalkan</button>
             </div>
 
@@ -364,14 +399,13 @@
           </div>
         </section>
 
-        <!-- ═══════════════ VIEW 3: VOICE STUDIO & LIBRARY (PHASE 5) ═══════════════ -->
+        <!-- ═══════════════ VIEW 3: VOICE STUDIO & LIBRARY ═══════════════ -->
         <section id="view-voices" class="view hidden">
           <div class="page-header">
             <h1 class="page-title">Voice Studio &amp; Library</h1>
             <p class="page-desc">Kelola profil suara pribadi, hasil voice cloning, dan koleksi suara bawaan.</p>
           </div>
 
-          <!-- Create Custom Voice Profile Card -->
           <div class="card">
             <div class="card-header">
               <h2 class="card-title">Buat Profil Suara Pribadi (Voice Studio)</h2>
@@ -442,7 +476,6 @@
             </div>
           </div>
 
-          <!-- Saved Personal & Cloned Voices -->
           <div class="card">
             <div class="card-header">
               <h2 class="card-title">Suara Saya (Pribadi &amp; Hasil Cloning)</h2>
@@ -453,7 +486,6 @@
             </div>
           </div>
 
-          <!-- Built-in Voices -->
           <div class="card-header" style="margin-top: 18px;">
             <h2 class="card-title">Suara Bawaan</h2>
           </div>
@@ -467,18 +499,20 @@
           <div id="voice-library-grid" class="voice-grid"></div>
         </section>
 
-        <!-- ═══════════════ VIEW 4: MODELS & SETTINGS (PHASE 2 & 8) ═══════════════ -->
+        <!-- ═══════════════ VIEW 4: MODELS & SETTINGS (MODEL MANAGER V2) ═══════════════ -->
         <section id="view-settings" class="view hidden">
           <div class="page-header">
-            <h1 class="page-title">AI Model Manager &amp; Settings</h1>
-            <p class="page-desc">Kelola unduhan model Hugging Face, memori RAM/GPU, dan diagnostik perangkat.</p>
+            <h1 class="page-title">Model Manager V2 &amp; Settings</h1>
+            <p class="page-desc">Unduh, verifikasi, muat, unload, dan hapus setiap komponen AI secara terpisah. Download tidak menjalankan inference atau memuat GPU.</p>
           </div>
 
-          <!-- Storage Overview -->
           <div class="card">
             <div class="card-header">
               <h2 class="card-title">Penyimpanan Browser Lokal</h2>
-              <button id="btn-refresh-storage" class="chip">Refresh</button>
+              <div class="btn-row" style="gap:6px;">
+                <button id="btn-diagnose-storage" class="chip">Verifikasi Semua</button>
+                <button id="btn-refresh-storage" class="chip">Refresh</button>
+              </div>
             </div>
             <div class="progress-head">
               <span id="storage-usage-text">Menghitung penyimpanan...</span>
@@ -487,45 +521,45 @@
             <div class="progress-track">
               <div class="progress-fill" id="storage-bar"></div>
             </div>
+            <div class="notice accent hidden" id="storage-diagnostic-box" style="margin-top:10px;margin-bottom:0;"></div>
             <p style="font-size: 12px; color: var(--text-muted); margin: 10px 0 0;">
-              Tips Safari iPhone: Pilih <strong>Share → Add to Home Screen</strong> agar aplikasi berjalan sebagai PWA offline dan cache model tidak mudah dihapus otomatis oleh iOS.
+              Catatan: Angka kuota dari browser hanyalah estimasi dan belum tentu mencerminkan kapasitas fisik perangkat secara tepat. Di Safari iPhone, pilih <strong>Share → Add to Home Screen</strong> agar berjalan sebagai PWA offline; penyimpanan iOS tetap tunduk pada kebijakan sistem operasi.
             </p>
           </div>
 
-          <!-- Model Cards Container -->
+          <div id="model-queue-banner" class="notice accent hidden"></div>
           <div id="model-manager-list"></div>
 
-          <!-- Memory Optimization (Phase 8) -->
           <div class="card">
             <div class="card-header">
               <h2 class="card-title">Optimasi RAM &amp; GPU</h2>
+              <span class="badge" id="ram-active-badge">Tidak ada model di RAM</span>
             </div>
             <label class="toggle-row">
               <div>
-                <div style="font-weight: 600; font-size: 13.5px;">Otomatis kosongkan RAM setelah selesai</div>
-                <div style="font-size: 12px; color: var(--text-muted);">Melepas model dari GPU/RAM selesai generate (sangat disarankan di iPhone RAM terbatas).</div>
+                <div style="font-weight: 600; font-size: 13.5px;">Otomatis kosongkan RAM/GPU setelah selesai generate</div>
+                <div style="font-size: 12px; color: var(--text-muted);">Melepas model dari RAM/GPU sesudah selesai (disarankan di iPhone). Unload <strong>tidak menghapus</strong> file model dari penyimpanan browser.</div>
               </div>
               <input type="checkbox" id="pref-auto-unload" />
             </label>
-            <button id="btn-unload-ram" class="btn btn-secondary btn-sm">Kosongkan RAM / Unload Model Aktif Sekarang</button>
+            <button id="btn-unload-ram" class="btn btn-secondary btn-sm">Unload Semua Model dari RAM/GPU Sekarang</button>
           </div>
 
-          <!-- Device Diagnostics -->
           <div class="card">
             <div class="card-header">
-              <h2 class="card-title">Diagnostik Perangkat</h2>
+              <h2 class="card-title">Diagnostik Perangkat &amp; Kompatibilitas</h2>
               <span class="badge" id="diag-platform">-</span>
             </div>
             <div class="model-meta-grid" id="diag-grid"></div>
+            <div id="diag-compat-list" style="margin-top:10px;"></div>
           </div>
 
-          <!-- License Notice -->
           <div class="card">
             <div class="card-header">
               <h2 class="card-title">Lisensi &amp; Privasi</h2>
             </div>
             <p style="font-size: 13px; color: var(--text-muted); margin: 0;">
-              AI Voice Studio v1.0 berjalan 100% statis di GitHub Pages tanpa backend. Kode engine WebGPU berlisensi <strong>Apache 2.0</strong> (VocoLoco). Bobot <strong>OmniVoice</strong> berlisensi <strong>CC BY-NC</strong> (non-komersial), <strong>Higgs Audio v2 Tokenizer</strong> mengikuti <strong>Boson Higgs Audio 2 Community License</strong>, dan <strong>Whisper</strong> berlisensi <strong>MIT</strong>. Lihat <code>LICENSES.md</code>.
+              AI Voice Studio v2.0 berjalan 100% statis di GitHub Pages tanpa backend. Kode engine WebGPU berlisensi <strong>Apache 2.0</strong> (VocoLoco). Bobot <strong>OmniVoice</strong> berlisensi <strong>CC BY-NC</strong> (non-komersial), <strong>Higgs Audio v2 Tokenizer</strong> mengikuti <strong>Boson Higgs Audio 2 Community License</strong>, dan <strong>Whisper</strong> berlisensi <strong>MIT</strong>. Lihat <code>LICENSES.md</code>.
             </p>
           </div>
         </section>
@@ -543,7 +577,7 @@
         <span>Cloning</span>
       </button>
       <button class="bottom-nav-btn" data-view="voices">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
         <span>Studio</span>
       </button>
       <button class="bottom-nav-btn" data-view="settings">
