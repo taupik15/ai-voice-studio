@@ -218,7 +218,12 @@ export async function getLatestIncompleteJob() {
     });
     const incomplete = all
       .filter((j) => j.status === 'paused' || j.status === 'running')
-      .filter((j) => (j.completedChunks?.length || 0) > 0 && (j.completedChunks?.length || 0) < (j.totalChunks || 0))
+      .filter((j) => {
+        const decodedDone = j.completedChunks?.length || 0;
+        const tokenDone = j.completedTokens ? Object.keys(j.completedTokens).length : 0;
+        const total = j.totalChunks || 0;
+        return total > 0 && (decodedDone > 0 || tokenDone > 0) && decodedDone < total;
+      })
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     return incomplete[0] || null;
   } catch {

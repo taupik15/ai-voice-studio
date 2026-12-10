@@ -791,6 +791,37 @@ export class EngineManager {
   /**
    * Measures cloned reference pitch once inside isolated decoder-worker (only when profile has no cached refInfo).
    */
+  /**
+   * Gracefully destroys the GPUDevice & buffers INSIDE tts-worker BEFORE terminating it,
+   * then waits 350 ms so iOS WebKit GPUProcess reclaims 100% of Metal VRAM cleanly.
+   */
+  async releaseOmniWorkerCleanly(cooldownMs = 350) {
+    const w = this.omniWorker;
+    if (!w) {
+      this.unload('omnivoice');
+      return;
+    }
+    try {
+      await Promise.race([
+        new Promise((resolve) => {
+          const onMsg = (e) => {
+            if (e.data?.type === 'released') {
+              w.removeEventListener('message', onMsg);
+              resolve();
+            }
+          };
+          w.addEventListener('message', onMsg);
+          try { w.postMessage({ type: 'release-model' }); } catch { resolve(); }
+        }),
+        new Promise((r) => setTimeout(r, 1500)),
+      ]);
+    } catch { /* ignore */ }
+    this.unload('omnivoice');
+    if (cooldownMs > 0) {
+      await new Promise((r) => setTimeout(r, cooldownMs));
+    }
+  }
+
   async _measureRefPitchIsolated(refTokens, C = 8) {
     const requestId = ++this.jobSeq;
     this.unload('decoder');
@@ -843,13 +874,14 @@ export class EngineManager {
     // and ALWAYS terminate tts-worker between small batches so WebKit frees 100% of Metal GPU memory!
     const useIsolatedMobile = !!(this.capabilities.lowMemory && this.capabilities.canRunOmniVoiceWebGPU);
     if (useIsolatedMobile) {
+      await this.releaseOmniWorkerCleanly(this.omniWorker ? 300 : 0);
       this.unload('all');
       releaseIdleDownloadWorker();
     }
 
     const refTokenFrames = refTokens ? Math.floor(refTokens.length / 8) : 0;
     const baseMobileBudget = numStep >= 28 ? 190 : 235;
-    const vramSafeBudget = refTokenFrames > 260 ? Math.max(145, 580 - refTokenFrames) : baseMobileBudget;
+    const vramSafeBudget = refTokenFrames > 260 ? Math.max(165, 590 - refTokenFrames) : baseMobileBudget;
     const mobileBudget = Math.min(baseMobileBudget, vramSafeBudget);
 
     let items;
@@ -866,7 +898,16 @@ export class EngineManager {
 
     const jobId = resumeJob?.id || externalJobId || `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const completedChunks = resumeJob?.completedChunks ? [...resumeJob.completedChunks] : [];
-    const startIdx = completedChunks.length;
+    const completedChunkSet = new Set(completedChunks.map((c) => c.index));
+    // Token-level resume map: { [chunkIndex]: { tokens: Int32Array, tokenCount, leadMs, trailMs } }
+    const completedTokens = {};
+    if (resumeJob?.completedTokens) {
+      for (const [k, v] of Object.entries(resumeJob.completedTokens)) {
+        if (v?.tokens) {
+          completedTokens[k] = { ...v, tokens: new Int32Array(v.tokens) };
+        }
+      }
+    }
     const totalChunks = items.length;
     const t0 = performance.now();
 
@@ -879,12 +920,11 @@ export class EngineManager {
     let chainedRateTokens = resumeJob?.chainedRateTokens ?? null;
     let knownRefInfo = resumeJob?.knownRefInfo || refInfo || null;
 
-    // Historical ETA baseline before first chunk finishes
     const histRtf = getMedianRtf('omnivoice', numStep);
     const totalEstAudioSec = items.reduce((s, c) => s + (c.estTokens || 100) / 25, 0);
     let renderedAudioSec = 0;
 
-    // If cloned voice lacks cached pitch on isolated mobile, measure it cleanly BEFORE loading the 1.08 GB main model!
+    // Measure cloned voice pitch ONCE in isolated decoder-worker BEFORE loading the 1.08 GB main model
     if (useIsolatedMobile && refTokens && !knownRefInfo) {
       onProgress?.({ stage: 'loading', percent: 3, detail: 'Menganalisis pitch referensi suara (worker terisolasi)...' });
       const measured = await this._measureRefPitchIsolated(refTokens, 8).catch(() => null);
@@ -898,13 +938,24 @@ export class EngineManager {
       await this.ensureOmniVoiceReady({ localOnly: true, onStatus: onProgress });
     }
 
-    // Batch size for isolated mobile: 2 chunks per worker lifetime on Maksimal (32 steps),
-    // 3 chunks per worker lifetime on Turbo/Cepat/Seimbang (12-20 steps) -> prevents WebKit GPU memory accumulation!
-    const ISOLATED_BATCH_SIZE = numStep >= 28 ? 2 : 3;
-    let tokenBatch = [];
+    // V3.2 Zero-Churn Architecture: on isolated mobile, diffuse up to 18 chunks in ONE single tts-worker
+    // lifetime using ONE reusable Plan (ZERO GPUBuffer/BindGroup leaks, ZERO 1.08 GB reload thrashing!),
+    // then cleanly destroy & terminate tts-worker ONCE, wait 350 ms, and decode ALL chunks in ONE decoder-worker!
+    const DIFFUSION_WAVE_SIZE = 18;
+    const maxEstT = items.reduce((mx, c) => Math.max(mx, (c.estTokens || 100) + 20), 64);
+    const planTmax = useIsolatedMobile ? Math.min(260, Math.ceil(maxEstT / 32) * 32) : 0;
+    const estTextPromptTokens = Math.min(180, Math.ceil(((refText || '').length + 260) / 3) + 24);
+    const planLmax = useIsolatedMobile ? Math.ceil((refTokenFrames + estTextPromptTokens + planTmax) / 64) * 64 : 0;
 
     const saveCheckpoint = async (status = 'running') => {
       if (totalChunks < 2) return;
+      // Store lean copies of pending (not-yet-decoded) tokens so resume never redoes diffusion!
+      const tokSnapshot = {};
+      for (const [k, v] of Object.entries(completedTokens)) {
+        if (!completedChunkSet.has(Number(k)) && v?.tokens) {
+          tokSnapshot[k] = { ...v, tokens: new Int32Array(v.tokens) };
+        }
+      }
       await saveJobCheckpoint({
         id: jobId,
         engine: 'omnivoice',
@@ -919,7 +970,8 @@ export class EngineManager {
         numStep,
         totalChunks,
         chunks: items,
-        completedChunks: [...completedChunks],
+        completedChunks: [...completedChunks].sort((a, b) => a.index - b.index),
+        completedTokens: tokSnapshot,
         chainedTokens: !refTokens && chainedTokens ? new Int32Array(chainedTokens) : null,
         chainedText: !refTokens ? chainedText : null,
         chainedRateTokens: !refTokens ? chainedRateTokens : null,
@@ -944,7 +996,11 @@ export class EngineManager {
         pauseAfterMs: gapMs,
         crossfadeMs,
       });
-      completedChunks.push(meta);
+      if (!completedChunkSet.has(chunkIndex)) {
+        completedChunks.push(meta);
+        completedChunkSet.add(chunkIndex);
+      }
+      delete completedTokens[chunkIndex];
       renderedAudioSec += meta.duration;
       onChunkReady?.({
         jobId,
@@ -956,29 +1012,38 @@ export class EngineManager {
       });
     };
 
-    const flushTokenBatch = async () => {
-      if (tokenBatch.length === 0) return;
-      const batchToRun = tokenBatch;
-      tokenBatch = [];
+    const decodePendingTokensIsolated = async () => {
+      const pendingIndices = Object.keys(completedTokens)
+        .map(Number)
+        .filter((idx) => !completedChunkSet.has(idx))
+        .sort((a, b) => a - b);
+      if (pendingIndices.length === 0) return;
 
-      let decodedItems;
-      if (useIsolatedMobile) {
-        // CRITICAL iOS WebKit fix: terminate tts-worker FIRST so 100% of 1.18 GB GPU VRAM returns to OS!
-        this.unload('omnivoice');
-        await new Promise((r) => setTimeout(r, 80));
-        if (this.activeSynthesisAbort) {
-          throw Object.assign(new Error('Dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' });
-        }
-        decodedItems = await this._decodeBatchIsolated(batchToRun, (detail) => {
-          const pct = Math.min(99, Math.round((completedChunks.length / totalChunks) * 100));
-          onProgress?.({ stage: 'decoding', percent: pct, doneChunks: completedChunks.length, totalChunks, detail });
-        });
-      } else {
-        decodedItems = await this._omniDecodeBatch(batchToRun, (detail) => {
-          const pct = Math.min(99, Math.round((completedChunks.length / totalChunks) * 100));
-          onProgress?.({ stage: 'decoding', percent: pct, doneChunks: completedChunks.length, totalChunks, detail });
-        });
+      // Step 1: Explicitly destroy GPUDevice & buffers INSIDE tts-worker, terminate, and wait 350 ms
+      await this.releaseOmniWorkerCleanly(350);
+      if (this.activeSynthesisAbort) {
+        throw Object.assign(new Error('Dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' });
       }
+
+      // Step 2: Decode ALL pending chunks in ONE single isolated decoder-worker (~130 MB GPU total!)
+      const batchToRun = pendingIndices.map((idx) => {
+        const t = completedTokens[idx];
+        return {
+          jobId: ++this.jobSeq,
+          chunkIndex: idx,
+          tokens: t.tokens,
+          tokenCount: t.tokenCount,
+          tempo: speed,
+          leadMs: t.leadMs,
+          trailMs: t.trailMs,
+          normalize: true,
+        };
+      });
+
+      const decodedItems = await this._decodeBatchIsolated(batchToRun, (detail) => {
+        const pct = Math.min(98, 88 + Math.round((completedChunks.length / Math.max(1, totalChunks)) * 10));
+        onProgress?.({ stage: 'decoding', percent: pct, doneChunks: completedChunks.length, totalChunks, detail });
+      });
 
       for (const dec of decodedItems) {
         await commitDecodedChunk(dec.chunkIndex, dec.pcm16, dec.sampleRate);
@@ -987,10 +1052,16 @@ export class EngineManager {
     };
 
     try {
-      for (let i = startIdx; i < totalChunks; i++) {
+      let diffusedThisWave = 0;
+      let diffusedCountRun = 0;
+      const initialDiffused = items.filter((_, idx) => completedChunkSet.has(idx) || !!completedTokens[idx]).length;
+
+      for (let i = 0; i < totalChunks; i++) {
         if (this.activeSynthesisAbort) {
           throw Object.assign(new Error('Dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' });
         }
+        // Skip chunks already decoded OR already diffused on a previous interrupted run!
+        if (completedChunkSet.has(i) || completedTokens[i]) continue;
 
         const chunk = items[i];
         const prevChunk = i > 0 ? items[i - 1] : null;
@@ -998,27 +1069,24 @@ export class EngineManager {
         const isContIn = prevChunk?.boundary === 'continuation';
         const subJobId = ++this.jobSeq;
 
-        // Ensure tts-worker is freshly loaded for this batch (on isolated mobile it reloads cleanly from OPFS after each batch)
         if (!this.omniReady || !this.omniWorker) {
           await this.ensureOmniVoiceReady({ localOnly: true, onStatus: onProgress });
         }
 
-        // On isolated mobile, ALL chunks diffuse with tokensOnly=true and decode in isolated decoder-worker!
-        const deferDecode = useIsolatedMobile;
-
         const elapsedSec = (performance.now() - t0) / 1000;
-        const doneThisRun = i - startIdx;
+        const doneBefore = initialDiffused + diffusedCountRun;
         let etaSec = 0;
-        if (doneThisRun > 0) {
-          etaSec = (elapsedSec / doneThisRun) * (totalChunks - i);
+        if (diffusedCountRun > 0) {
+          etaSec = (elapsedSec / diffusedCountRun) * (totalChunks - doneBefore);
         } else if (histRtf) {
           etaSec = histRtf * totalEstAudioSec;
         }
 
+        const progressScale = useIsolatedMobile ? 88 : 98;
         onProgress?.({
           stage: 'generating',
-          percent: Math.round((i / totalChunks) * 100),
-          doneChunks: completedChunks.length,
+          percent: Math.round((doneBefore / totalChunks) * progressScale),
+          doneChunks: doneBefore,
           totalChunks,
           etaSec,
           detail:
@@ -1052,7 +1120,10 @@ export class EngineManager {
             speed: 1.0,
             tempo: speed,
             returnTokens: !refTokens && i === 0 && totalChunks > 1,
-            tokensOnly: deferDecode,
+            tokensOnly: useIsolatedMobile,
+            keepPlan: useIsolatedMobile,
+            planLmax,
+            planTmax,
             outputInt16: true,
             normalize: true,
           },
@@ -1062,18 +1133,18 @@ export class EngineManager {
               try { onRefInfo?.(info); } catch { /* ignore */ }
             },
             onStepProgress: (msg) => {
-              let pct = Math.round((i / totalChunks) * 100);
+              let pct = Math.round((doneBefore / totalChunks) * progressScale);
               const totalSteps = msg.numStep || msg.totalSteps || numStep;
               if (msg.step && totalSteps) {
-                const frac = (i + msg.step / totalSteps) / totalChunks;
-                pct = Math.min(99, Math.round(frac * 100));
+                const frac = (doneBefore + msg.step / totalSteps) / totalChunks;
+                pct = Math.min(progressScale, Math.round(frac * progressScale));
               }
               const stepLabel = msg.step && totalSteps ? `Langkah ${msg.step}/${totalSteps}` : msg.detail || 'Memproses...';
               const etaTag = etaSec > 2 ? ` • Sisa ${formatEta(etaSec)}` : '';
               onProgress?.({
                 stage: msg.stage || 'generating',
                 percent: pct,
-                doneChunks: completedChunks.length,
+                doneChunks: doneBefore,
                 totalChunks,
                 etaSec,
                 detail: totalChunks > 1 ? `Bagian ${i + 1}/${totalChunks} • ${stepLabel}${etaTag}` : stepLabel,
@@ -1083,46 +1154,42 @@ export class EngineManager {
         );
 
         if (!refTokens && i === 0 && res.tokens) {
-          // Copy tokens so transferring batch buffers never detaches chainedTokens!
           chainedTokens = new Int32Array(res.tokens);
           chainedText = chunk.text;
           chainedRateTokens = res.rateTokens;
         }
 
-        if (deferDecode) {
-          tokenBatch.push({
-            jobId: subJobId,
-            chunkIndex: i,
-            tokens: res.tokens,
+        diffusedCountRun++;
+
+        if (useIsolatedMobile) {
+          completedTokens[i] = {
+            tokens: new Int32Array(res.tokens),
             tokenCount: res.tokenCount,
-            tempo: speed,
             leadMs,
             trailMs,
-            normalize: true,
-          });
-          // For long scripts (>= 4 chunks), decode Chunk 0 immediately so user hears audio right away via Streaming Player;
-          // for short scripts (1-3 chunks), decode the whole batch in 1 single load -> terminate -> decode cycle!
-          const firstStreamFlush = totalChunks >= 4 && i === 0;
-          if (firstStreamFlush || tokenBatch.length >= ISOLATED_BATCH_SIZE || i === totalChunks - 1) {
-            await flushTokenBatch();
+          };
+          diffusedThisWave++;
+          // Save token checkpoint immediately so ZERO diffusion work is ever lost on cancel/reload!
+          await saveCheckpoint('running');
+
+          // For ultra-long scripts (> 18 chunks), decode in waves of 18 chunks (1 clean worker reset per ~2 min audio)
+          if (diffusedThisWave >= DIFFUSION_WAVE_SIZE) {
+            await decodePendingTokensIsolated();
+            diffusedThisWave = 0;
           }
         } else {
           await commitDecodedChunk(i, res.pcm16, res.sampleRate || 24000);
           await saveCheckpoint('running');
         }
-
-        // Brief GC breathing room only between batches on lowMemory phones
-        if (this.capabilities.lowMemory && tokenBatch.length === 0 && i < totalChunks - 1) {
-          await new Promise((r) => setTimeout(r, 40));
-        }
       }
 
-      // Safety flush in case anything remained; on isolated mobile both GPU workers are now 0 MB!
-      await flushTokenBatch();
+      // Decode all remaining pending tokens in ONE single isolated decoder-worker pass
       if (useIsolatedMobile) {
-        this.unload('omnivoice');
+        await decodePendingTokensIsolated();
+        await this.releaseOmniWorkerCleanly(0);
         this.unload('decoder');
       }
+      completedChunks.sort((a, b) => a.index - b.index);
 
       onProgress?.({ stage: 'assembling', percent: 99, detail: 'Menyusun audio WAV akhir (background worker)...' });
       const { wavBlob, totalSamples } = await this.assembleWavFromJob({
@@ -1153,10 +1220,11 @@ export class EngineManager {
       };
     } catch (err) {
       if (useIsolatedMobile) {
-        this.unload('omnivoice');
+        await this.releaseOmniWorkerCleanly(250).catch(() => {});
         this.unload('decoder');
       }
-      if (completedChunks.length > 0 && completedChunks.length < totalChunks) {
+      const hasProgress = completedChunks.length > 0 || Object.keys(completedTokens).length > 0;
+      if (hasProgress && completedChunks.length < totalChunks) {
         await saveCheckpoint('paused').catch(() => {});
         err.resumable = true;
       }

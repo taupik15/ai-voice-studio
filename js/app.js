@@ -1048,7 +1048,9 @@ async function refreshResumableJobBanner() {
     banner.innerHTML = '';
     return;
   }
-  const done = pendingResumableJob.completedChunks?.length || 0;
+  const decodedDone = pendingResumableJob.completedChunks?.length || 0;
+  const tokenDone = pendingResumableJob.completedTokens ? Object.keys(pendingResumableJob.completedTokens).length : 0;
+  const done = Math.min(pendingResumableJob.totalChunks || 0, decodedDone + tokenDone);
   const total = pendingResumableJob.totalChunks || 0;
   const engLabel = pendingResumableJob.engine === 'omnivoice' ? 'OmniVoice Pro' : 'ArboTTS Fast';
   banner.innerHTML = `
@@ -2363,11 +2365,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.1';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.2';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.1';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.2';
     }
 
     await refreshAllModelUI();
