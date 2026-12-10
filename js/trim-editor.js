@@ -1,6 +1,7 @@
 /**
  * Interactive Audio Trim Editor & Resampler (Phase 6 — Voice Cloning)
  * - Decodes uploaded or microphone recordings
+ * - Uses AudioContext.decodeAudioData first, then a native media-element fallback
  * - Renders waveform with highlighted [start, end] selection
  * - Plays trimmed preview & exports resampled mono Float32Array (24 kHz / 16 kHz)
  */
@@ -25,12 +26,38 @@ export class TrimEditor {
   }
 
   async loadBlob(blob) {
+    if (!blob || typeof blob.arrayBuffer !== 'function' || blob.size === 0) {
+      throw new Error('File audio kosong atau tidak valid. Pilih file audio lain.');
+    }
+
     this.stopPreview();
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) throw new Error('Browser ini tidak menyediakan Web Audio API.');
+
     const ctx = new AudioCtx();
+    // Start resuming immediately in the file-picker gesture; iOS Safari may
+    // otherwise block media-element playback after an awaited decode failure.
+    const contextResume = ctx.resume().catch(() => {});
     try {
       const arrayBuf = await blob.arrayBuffer();
-      const audioBuf = await ctx.decodeAudioData(arrayBuf);
+      let audioBuf;
+      let directError = null;
+
+      // Copy the ArrayBuffer because some WebKit versions detach the input buffer
+      // during decodeAudioData(). This also leaves the original bytes available
+      // for the native media-element fallback.
+      try {
+        audioBuf = await ctx.decodeAudioData(arrayBuf.slice(0));
+      } catch (err) {
+        directError = err;
+        await contextResume;
+        audioBuf = await decodeWithMediaElement(blob, ctx, err);
+      }
+
+      if (!audioBuf || !audioBuf.length || !Number.isFinite(audioBuf.duration) || audioBuf.duration <= 0) {
+        throw new Error('Audio berhasil dibuka tetapi tidak berisi data suara yang dapat diproses.');
+      }
+
       this.audioBuffer = audioBuf;
       const mono = mixToMono(audioBuf);
       this.peaks = computeWaveformPeaks(mono, 90);
@@ -54,6 +81,14 @@ export class TrimEditor {
 
       this.render();
       return audioBuf;
+    } catch (err) {
+      // Include the browser's actual decode reason instead of returning a vague
+      // "unsupported format" message. The app displays this in the Cloning panel.
+      if (err?.name === 'NotSupportedError' || /decode|unsupported|media element/i.test(err?.message || '')) {
+        const mime = blob.type || 'tipe file tidak dikenali';
+        throw new Error(`Tidak dapat membaca audio (${mime}). Browser gagal mendekode file ini. Coba file MP3/M4A standar atau WAV PCM. Detail: ${err.message}`);
+      }
+      throw err;
     } finally {
       await ctx.close().catch(() => {});
     }
@@ -204,6 +239,120 @@ export class TrimEditor {
     src.connect(offline.destination);
     src.start(0, this.startSec, dur);
     return await offline.startRendering();
+  }
+}
+
+/**
+ * Safari/WebKit can play some MP3/M4A files through its native media decoder even
+ * when decodeAudioData() rejects their container/metadata. Capture that decoded
+ * stream through Web Audio as a fallback; the output is silenced so it is not
+ * played through the speakers while loading the reference clip.
+ */
+async function decodeWithMediaElement(blob, audioContext, directError) {
+  if (typeof audioContext.createMediaElementSource !== 'function' || typeof audioContext.createScriptProcessor !== 'function') {
+    throw new Error(`Decoder audio browser tidak mendukung file ini. ${directError?.message || ''}`.trim());
+  }
+
+  const objectUrl = URL.createObjectURL(blob);
+  const media = document.createElement('audio');
+  media.preload = 'auto';
+  media.playsInline = true;
+  media.src = objectUrl;
+
+  let source = null;
+  let processor = null;
+  const chunks = [];
+  let channelCount = 0;
+  let totalFrames = 0;
+
+  try {
+    await new Promise((resolve, reject) => {
+      const onReady = () => { cleanup(); resolve(); };
+      const onError = () => { cleanup(); reject(media.error || new Error('Media decoder gagal membuka file.')); };
+      const cleanup = () => {
+        media.removeEventListener('loadedmetadata', onReady);
+        media.removeEventListener('error', onError);
+      };
+      media.addEventListener('loadedmetadata', onReady, { once: true });
+      media.addEventListener('error', onError, { once: true });
+      media.load();
+    });
+
+    if (!Number.isFinite(media.duration) || media.duration <= 0) {
+      throw new Error('Durasi audio tidak terbaca oleh media decoder.');
+    }
+
+    source = audioContext.createMediaElementSource(media);
+    // ScriptProcessorNode is still supported by iOS Safari and provides a
+    // compatibility path while AudioWorklet availability varies by version.
+    processor = audioContext.createScriptProcessor(4096, 2, 2);
+    processor.onaudioprocess = (event) => {
+      const input = event.inputBuffer;
+      const output = event.outputBuffer;
+      for (let ch = 0; ch < output.numberOfChannels; ch++) output.getChannelData(ch).fill(0);
+      if (!input.numberOfChannels) return;
+
+      if (channelCount === 0) channelCount = input.numberOfChannels;
+      const frameCount = input.length;
+      const frame = new Array(channelCount);
+      for (let ch = 0; ch < channelCount; ch++) {
+        const sourceChannel = Math.min(ch, input.numberOfChannels - 1);
+        frame[ch] = new Float32Array(input.getChannelData(sourceChannel));
+      }
+      chunks.push(frame);
+      totalFrames += frameCount;
+    };
+
+    source.connect(processor);
+    processor.connect(audioContext.destination);
+    await audioContext.resume();
+
+    await new Promise(async (resolve, reject) => {
+      let settled = false;
+      const finish = (error = null) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        media.removeEventListener('ended', onEnded);
+        media.removeEventListener('error', onError);
+        error ? reject(error) : resolve();
+      };
+      const onEnded = () => finish();
+      const onError = () => finish(media.error || new Error('Audio berhenti karena kesalahan decoder.'));
+      const timeoutId = window.setTimeout(() => finish(new Error('Waktu pembacaan audio habis.')), Math.max(30000, Math.min(180000, media.duration * 1500 + 15000)));
+      media.addEventListener('ended', onEnded, { once: true });
+      media.addEventListener('error', onError, { once: true });
+      try {
+        await media.play();
+      } catch (err) {
+        finish(new Error(`Browser tidak mengizinkan decoder audio diputar untuk membaca file: ${err.message}`));
+      }
+    });
+
+    if (!channelCount || !totalFrames) throw new Error('Media decoder tidak menghasilkan sampel audio.');
+
+    const decoded = audioContext.createBuffer(channelCount, totalFrames, audioContext.sampleRate);
+    let offset = 0;
+    for (const frame of chunks) {
+      for (let ch = 0; ch < channelCount; ch++) decoded.getChannelData(ch).set(frame[ch], offset);
+      offset += frame[0].length;
+    }
+    return decoded;
+  } catch (fallbackError) {
+    const detail = fallbackError?.message || 'decoder media gagal';
+    throw new Error(`${detail}${directError?.message ? ` (decodeAudioData: ${directError.message})` : ''}`);
+  } finally {
+    if (processor) {
+      processor.onaudioprocess = null;
+      try { processor.disconnect(); } catch { /* ignore */ }
+    }
+    if (source) {
+      try { source.disconnect(); } catch { /* ignore */ }
+    }
+    media.pause();
+    media.removeAttribute('src');
+    media.load();
+    URL.revokeObjectURL(objectUrl);
   }
 }
 
