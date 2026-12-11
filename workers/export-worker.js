@@ -424,28 +424,35 @@ async function buildStreamedWavBlob(jobId, chunksMeta, gains, sampleRate, onProg
 /**
  * Stream MP3 directly from OPFS/IDB job chunks using the EXACT same crossfade/gap joiner as WAV (QA-03)!
  */
-async function exportMp3FromJob(jobId, chunksMeta, gains, sampleRate, meta, onProgress) {
+async function exportMp3FromJob(jobId, chunksMeta, gains, sampleRate, meta, onProgress, requestId = null) {
   const estTotalSamples = estimateJoinedSamples(chunksMeta, sampleRate);
   const stream = encodeMp3FromInt16Stream(sampleRate, meta, onProgress);
+  const checkCancel = () => checkExportCancelled(requestId);
 
   await streamJoinedJobPcm(jobId, chunksMeta, gains, sampleRate, {
+    checkCancel,
     onPcm(pcm16) {
+      checkCancel();
       stream.push(pcm16, estTotalSamples);
     },
     onSilence(samples) {
+      checkCancel();
       stream.pushSilence(samples, estTotalSamples);
     },
   });
+  checkCancel();
   return stream.finish();
 }
 
-async function exportMp3FromSingleBuffer(pcm16, sampleRate, meta, onProgress) {
+async function exportMp3FromSingleBuffer(pcm16, sampleRate, meta, onProgress, requestId = null) {
   const stream = encodeMp3FromInt16Stream(sampleRate, meta, onProgress);
   const step = sampleRate * 4; // 4s slices for smooth progress updates
   for (let off = 0; off < pcm16.length; off += step) {
+    checkExportCancelled(requestId);
     const slice = pcm16.subarray(off, Math.min(pcm16.length, off + step));
     stream.push(slice, pcm16.length);
   }
+  checkExportCancelled(requestId);
   return stream.finish();
 }
 
@@ -892,7 +899,8 @@ self.onmessage = async (e) => {
         msg.gains,
         msg.sampleRate || 24000,
         msg.meta,
-        (pct) => postMessage({ type: 'progress', requestId, percent: pct, detail: `Mengkodekan MP3 (${pct}%)...` })
+        (pct) => postMessage({ type: 'progress', requestId, percent: pct, detail: `Mengkodekan MP3 (${pct}%)...` }),
+        requestId
       );
       postMessage({ type: 'result', requestId, blob });
     } else if (msg.type === 'export-mp3-buffer') {
@@ -906,7 +914,8 @@ self.onmessage = async (e) => {
         pcm16,
         msg.sampleRate || 24000,
         msg.meta,
-        (pct) => postMessage({ type: 'progress', requestId, percent: pct, detail: `Mengkodekan MP3 (${pct}%)...` })
+        (pct) => postMessage({ type: 'progress', requestId, percent: pct, detail: `Mengkodekan MP3 (${pct}%)...` }),
+        requestId
       );
       postMessage({ type: 'result', requestId, blob });
     } else if (msg.type === 'export-zip-job') {
