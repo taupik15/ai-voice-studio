@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Voice Studio" />
-  <meta name="description" content="AI Voice Studio v3.4 lokal di browser: Model Manager V2, TTS multilingual, Neural Zero-Shot Voice Cloning, Voice Studio, dan Audio Production Studio tanpa server." />
+  <meta name="description" content="AI Voice Studio v3.5 lokal di browser: Model Manager V2, TTS multilingual, Neural Zero-Shot Voice Cloning, Voice Studio, dan Audio Production Studio tanpa server." />
   <title>AI Voice Studio — Local Browser AI</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
@@ -22,7 +22,7 @@
         <img class="brand-icon" src="./icons/icon.svg" alt="AI Voice Studio" />
         <div>
           <div class="brand-title">AI Voice Studio</div>
-          <div class="brand-sub">v3.4 • High-Speed Studio</div>
+          <div class="brand-sub">v3.5 • High-Speed Studio</div>
         </div>
       </div>
 
@@ -57,7 +57,7 @@
           <img class="brand-icon" src="./icons/icon.svg" alt="AI Voice Studio" />
           <div>
             <div class="brand-title">AI Voice Studio</div>
-            <div class="brand-sub" id="mobile-engine-badge">Local Browser AI v3.4</div>
+            <div class="brand-sub" id="mobile-engine-badge">Local Browser AI v3.5</div>
           </div>
         </div>
         <div class="btn-row" style="gap:6px;">
@@ -504,14 +504,28 @@
                   </select>
                 </div>
               </div>
-              <button id="btn-save-studio-voice" class="btn btn-primary btn-sm">Simpan Profil Suara</button>
+              <div class="field hidden" id="vs-ref-text-wrap" style="margin-bottom: 12px;">
+                <label class="field-label" for="vs-ref-text">Transkrip Referensi Neural Clone</label>
+                <textarea id="vs-ref-text" class="textarea" style="min-height: 68px;" placeholder="Transkrip persis sesuai potongan audio referensi..."></textarea>
+              </div>
+              <div class="btn-row">
+                <button id="btn-save-studio-voice" class="btn btn-primary btn-sm">Simpan Profil Suara</button>
+                <button id="btn-cancel-edit-voice" type="button" class="btn btn-secondary btn-sm hidden">Batal Edit</button>
+              </div>
             </div>
           </div>
 
           <div class="card">
             <div class="card-header">
-              <h2 class="card-title">Suara Saya (Pribadi &amp; Hasil Cloning)</h2>
-              <span class="badge accent" id="saved-voices-count">0</span>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <h2 class="card-title">Suara Saya (Pribadi &amp; Hasil Cloning)</h2>
+                <span class="badge accent" id="saved-voices-count">0</span>
+              </div>
+              <div class="btn-row" style="gap:6px;">
+                <button type="button" id="btn-export-voices" class="chip" style="margin:0;">Backup JSON</button>
+                <button type="button" id="btn-import-voices" class="chip" style="margin:0;">Impor JSON</button>
+                <input type="file" id="input-import-voices" accept=".json,application/json" class="hidden" />
+              </div>
             </div>
             <div id="saved-voices-grid" class="voice-grid">
               <p style="font-size:13px;color:var(--text-muted);margin:0;">Belum ada profil suara pribadi. Buat di Voice Studio atau di tab Voice Cloning.</p>
@@ -601,7 +615,7 @@
               <h2 class="card-title">Lisensi &amp; Privasi</h2>
             </div>
             <p style="font-size: 13px; color: var(--text-muted); margin: 0;">
-              AI Voice Studio v3.4 berjalan 100% statis di GitHub Pages tanpa backend. Kode engine WebGPU berlisensi <strong>Apache 2.0</strong> (VocoLoco). Bobot <strong>OmniVoice</strong> berlisensi <strong>CC BY-NC</strong> (non-komersial), <strong>Higgs Audio v2 Tokenizer</strong> mengikuti <strong>Boson Higgs Audio 2 Community License</strong>, dan <strong>Whisper</strong> berlisensi <strong>MIT</strong>. Lihat <code>LICENSES.md</code>.
+              AI Voice Studio v3.5 berjalan 100% statis di GitHub Pages tanpa backend. Kode engine WebGPU berlisensi <strong>Apache 2.0</strong> (VocoLoco). Bobot <strong>OmniVoice</strong> berlisensi <strong>CC BY-NC</strong> (non-komersial), <strong>Higgs Audio v2 Tokenizer</strong> mengikuti <strong>Boson Higgs Audio 2 Community License</strong>, dan <strong>Whisper</strong> berlisensi <strong>MIT</strong>. Lihat <code>LICENSES.md</code>.
             </p>
           </div>
         </section>
@@ -778,7 +792,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="./vendor/lamejs.min.js" defer></script>
   <script type="module" src="./js/app.js"></script>
 </body>
 </html>

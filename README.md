@@ -1,36 +1,25 @@
-# AI Voice Studio (v1.0 — Final Release)
+# AI Voice Studio (v3.5 — High-Speed Studio)
 
-Website mandiri **100% statis (GitHub Pages)** untuk Text-to-Speech (TTS) multilingual, Voice Studio, **Neural Zero-Shot Voice Cloning**, dan Audio Production Studio langsung di browser (iPhone, Android, dan Desktop) — **tanpa backend, tanpa Render, tanpa API berbayar**.
+Aplikasi web **100% statis (GitHub Pages)** untuk Text-to-Speech (TTS) multilingual, **Neural Zero-Shot Voice Cloning**, Voice Studio, dan Audio Production Studio langsung di browser (iPhone Safari/PWA, Android Chrome, dan Desktop) — **tanpa backend, tanpa server, dan tanpa API berbayar**.
 
-Seluruh bobot model AI diunduh langsung dari **Hugging Face / CDN** ke penyimpanan lokal browser (IndexedDB / OPFS) dan **tidak dimasukkan ke repository GitHub**.
+Seluruh bobot model AI diunduh langsung dari Hugging Face / CDN ke penyimpanan lokal browser (OPFS / IndexedDB / Cache Storage) dan tidak disimpan di repository GitHub.
 
-## Fitur Lengkap v1.0 (Phase 0 – Phase 9)
+## Fitur Utama (v3.5)
 
-- **Dual Browser AI Engine (Web Worker)**:
-  - **ArboTTS Fast (`Paradee-8M`, ~9 MB INT8 WASM SIMD)**: Bahasa Indonesia (G2P pepet/taling) & Inggris, 7 persona pria & wanita, jalan instan di semua perangkat tanpa butuh WebGPU.
-  - **OmniVoice Pro (~1.2 GB WebGPU f16)**: Multilingual (Indonesia, Inggris, Melayu, Jepang, Mandarin, Spanyol, Prancis, Hindi, Auto), pilihan kualitas diffusion (`16 / 20 / 32 steps`), dan gaya suara kustom.
-- **Voice Studio & Voice Library (Phase 5)**:
-  - Buat, simpan permanen, preview, dan hapus profil suara pribadi (nama, deskripsi, pitch/EQ, gaya, kecepatan default) di IndexedDB.
-- **Neural Zero-Shot Voice Cloning + Trim Editor (Phase 6)**:
-  - Unggah audio atau rekam langsung dari mikrofon → potong bagian 5–15 detik terbaik di **Trim Editor** → ekstrak *voice embedding* lokal via **HiggsAudioV2 Audio Encoder (~622 MB)** di worker terpisah yang aman untuk RAM iPhone.
-  - Mendukung ketik transkrip manual (hemat 936 MB) maupun **Auto-Transkrip Whisper large-v3-turbo (~936 MB, opsional)**.
-  - Tersedia juga mode **Acoustic Fast Clone** (ArboTTS DSP, 9 MB) untuk perangkat tanpa WebGPU.
-- **Audio Production Studio (Phase 7)**:
-  - Chunking teks panjang otomatis + tag `[pause 0.8s]` + jeda antar paragraf.
-  - **Antrean Produksi (Job Queue)** untuk memproses beberapa naskah/suara sekaligus.
-  - **Riwayat Audio Permanen (IndexedDB)** — tidak hilang saat refresh, mendukung **Putar**, **Rename**, **Hapus**, serta export **WAV (24 kHz)** & **MP3 (128 kbps + ID3v2 AI marker)**.
-- **Optimasi Perangkat & PWA Offline (Phase 8 & 9)**:
-  - Isolasi worker otomatis saat cloning agar tab Safari iPhone tidak kehabisan RAM.
-  - Opsi **Auto-Unload RAM** setelah selesai generate.
-  - PWA penuh (`manifest.json` + `sw.js`) untuk **Add to Home Screen** dan pemakaian offline setelah model terunduh.
+- **Dual Local AI Engine (Web Workers):**
+  - **ArboTTS Fast (`Paradee-8M INT8`, ~8,6 MB):** WASM SIMD multi-worker pool (1–4 worker paralel, 45 dtk idle warm reuse di Desktop) + off-thread RBJ Biquad EQ & SOLA pitch-shift, mendukung Bahasa Indonesia & Inggris lengkap dengan ejaan angka, desimal, dan persen.
+  - **OmniVoice Pro (`WebGPU f16`, ~1,21 GB):** Multilingual (ID, EN, MS, JA, ZH, ES, FR, HI, dll.), preset **Turbo (12) / Cepat (16) / Seimbang (20) / Maksimal (32 steps)**, reusable GPU `Plan.reconfigure()`, isolated `decoder-worker.js` anti-refresh iPhone, dan tag ekspresi (`[laughter]`, `[sigh]`, `[pause 0.8s]`, `[pause 500ms]`).
+- **Voice Cloning & Voice Studio:**
+  - **Neural Zero-Shot Cloning (`HiggsAudioV2 Encoder`, ~622 MB)** dengan mode hemat VRAM (`resident: false` di mobile) + opsional **Auto-Transkrip Whisper Large-v3-Turbo (~936 MB)**.
+  - **Acoustic Fast Clone** berbasis ArboTTS tanpa model tambahan.
+  - **Trim Editor** dengan diagnostik kualitas audio real-time, guard ukuran file (80 MB), mikrofon auto-cleanup (maks 60 dtk), **Edit Profil Suara**, serta **Backup & Impor JSON** profil suara.
+- **Long-Form Production & Pengaturan Lanjutan:**
+  - Penyimpanan chunk **Int16 OPFS/IndexedDB**, **O(1) Token Checkpoints** untuk **Stop & Resume**, **Persistent Production Queue** (tahan refresh), **Lazy-Load History** (< 1 MB RAM saat startup), dan **Disk-Backed Live Streaming Player**.
+  - **Background Export Worker (`export-worker.js`):** Export WAV 16-bit, MP3 128 kbps (+ tag ID3v2 AI), dan **Split ZIP** (per 3/5/10 menit atau per paragraf/bab).
+  - **Modal Pengaturan Lanjutan & Performa:** Kontrol WebGPU, Pacing GPU, Isolasi Decoder, Token Budget, Gelombang Reset, Worker ArboTTS, dan Split Export.
+- **Model Manager V2 & Offline PWA:**
+  - Unduh/verifikasi/hapus independen per model, resume **4 MB `.subparts`**, pelacakan versi model, verifikasi SHA-256 opsional, dan pre-warm runtime WASM untuk mode offline.
 
-## Cara Deploy ke GitHub Pages (Langsung dari iPhone)
+## Catatan Lisensi & Privasi
 
-1. Ekstrak `ai-voice-studio-v1.0.zip` di aplikasi **Files** (iPhone).
-2. Unggah seluruh isi folder (termasuk subfolder `js/`, `workers/`, `vendor/`, `icons/`) ke repository GitHub kamu.
-3. Aktifkan **Settings → Pages → Branch `main` / `(root)` → Save**.
-4. Buka URL GitHub Pages di Safari iPhone, lalu pilih **Share → Add to Home Screen** agar cache model lebih awet dan bisa dipakai offline.
-
-## Lisensi
-
-Lihat [`LICENSES.md`](./LICENSES.md) untuk rincian lisensi kode aplikasi (Apache 2.0) dan ketentuan lisensi bobot model eksternal (CC BY-NC untuk OmniVoice, Boson Higgs Audio 2 Community License, Whisper MIT, dll.).
+Seluruh teks, rekaman suara, dan audio hasil diproses **100% lokal di perangkat Anda**. Lihat `LICENSES.md` untuk detail lisensi model eksternal (termasuk lisensi **CC BY-NC** non-komersial untuk bobot OmniVoice).

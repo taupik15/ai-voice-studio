@@ -28,4 +28,5 @@ Model berikut diunduh langsung oleh browser pengguna dan tunduk pada lisensi mas
 - **Qwen2 Tokenizer** (vocabulary & merges)
   - Lisensi: **Apache License 2.0**.
 - **ArboTTS / Paradee-8M INT8 ONNX** (`ARBO-TEAM/arbotts-demo`)
-  - Diunduh dari jsDelivr / GitHub (`ARBO-TEAM/arbotts-demo`).
+  - Sumber: [ARBO-TEAM/arbotts-demo](https://github.com/ARBO-TEAM/arbotts-demo) (diunduh dari jsDelivr / GitHub).
+  - Catatan lisensi: Ikuti ketentuan lisensi pada repository sumber `ARBO-TEAM/arbotts-demo`; verifikasi syarat lisensi terbaru di repository upstream sebelum distribusi komersial.
