@@ -29,15 +29,15 @@ import {
 } from './job-store.js';
 
 export const OMNIVOICE_LANGUAGES = [
-  { code: 'id', label: 'Indonesia', native: 'Bahasa Indonesia' },
-  { code: 'en', label: 'Inggris', native: 'English' },
-  { code: 'ms', label: 'Melayu', native: 'Bahasa Melayu' },
-  { code: 'ja', label: 'Jepang', native: '日本語' },
-  { code: 'zh', label: 'Mandarin', native: '中文' },
-  { code: 'es', label: 'Spanyol', native: 'Español' },
-  { code: 'fr', label: 'Prancis', native: 'Français' },
-  { code: 'hi', label: 'Hindi', native: 'हिन्दी' },
-  { code: '', label: 'Deteksi Otomatis', native: 'Auto-detect' },
+  { code: 'id', label: 'Indonesia', native: 'Bahasa Indonesia', accent: 'Indonesian accent' },
+  { code: 'en', label: 'Inggris', native: 'English', accent: '' },
+  { code: 'ms', label: 'Melayu', native: 'Bahasa Melayu', accent: 'Malay accent' },
+  { code: 'ja', label: 'Jepang', native: '日本語', accent: 'Japanese accent' },
+  { code: 'zh', label: 'Mandarin', native: '中文', accent: 'Chinese accent' },
+  { code: 'es', label: 'Spanyol', native: 'Español', accent: 'Spanish accent' },
+  { code: 'fr', label: 'Prancis', native: 'Français', accent: 'French accent' },
+  { code: 'hi', label: 'Hindi', native: 'हिन्दी', accent: 'Indian accent' },
+  { code: '', label: 'Deteksi Otomatis', native: 'Auto-detect', accent: '' },
 ];
 
 export const OMNIVOICE_VOICES = [
@@ -1267,6 +1267,7 @@ export class EngineManager {
     instruct = 'female, moderate pitch',
     refTokens = null,
     refText = null,
+    refRateTokens = null,
     refInfo = null,
     denoiseRef = false,
     speed = 1.0,
@@ -1343,7 +1344,7 @@ export class EngineManager {
       ? new Int32Array(refTokens)
       : null;
     let chainedText = resumeJob?.chainedText || (refTokens ? refText || null : null);
-    let chainedRateTokens = resumeJob?.chainedRateTokens ?? null;
+    let chainedRateTokens = resumeJob?.chainedRateTokens ?? (refTokens ? refRateTokens : null);
     let knownRefInfo = resumeJob?.knownRefInfo || refInfo || null;
 
     const histRtf = getMedianRtf('omnivoice', numStep);
@@ -1568,7 +1569,8 @@ export class EngineManager {
             tShift: 0.1,
             speed: 1.0,
             tempo: speed,
-            returnTokens: !refTokens && i === 0 && totalChunks > 1,
+            // v3.6.2: Always return chunk-0 tokens on uncloned generations so users can lock any great voice instantly (zero Encoder needed)!
+            returnTokens: !refTokens && i === 0,
             tokensOnly: useIsolatedMobile,
             keepPlan: useIsolatedMobile,
             planLmax,
@@ -1660,6 +1662,18 @@ export class EngineManager {
       await saveCheckpoint('done');
       onProgress?.({ stage: 'done', percent: 100, detail: 'Audio OmniVoice selesai dibuat' });
 
+      const voiceCapture = !refTokens && chainedTokens && chainedTokens.length >= 8 && chainedText
+        ? {
+            tokens: new Int32Array(chainedTokens),
+            tokenCount: Math.floor(chainedTokens.length / 8),
+            rateTokens: chainedRateTokens || Math.floor(chainedTokens.length / 8),
+            refText: chainedText,
+            duration: (chainedRateTokens || Math.floor(chainedTokens.length / 8)) / 25,
+            baseTitle: title,
+            lang: resolvedLang,
+          }
+        : null;
+
       return {
         jobId,
         wavBlob,
@@ -1670,6 +1684,7 @@ export class EngineManager {
         latencyMs: wallMs,
         engine: 'omnivoice',
         backend: this.omniBackend || 'webgpu',
+        voiceCapture,
       };
     } catch (err) {
       if (useIsolatedMobile) {

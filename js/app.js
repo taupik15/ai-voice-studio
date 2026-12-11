@@ -602,26 +602,34 @@ function getSelectedVoiceConfig() {
   return { isSaved: false, builtIn };
 }
 
+function applyAutoAccent(baseInstruct, langCode) {
+  const base = (baseInstruct || '').trim();
+  if (!base || /accent/i.test(base)) return base;
+  const langMeta = OMNIVOICE_LANGUAGES.find((l) => l.code === langCode);
+  return langMeta?.accent ? `${base}, ${langMeta.accent}` : base;
+}
+
 function updateVoiceSelectionDetails() {
   const wrap = $('omni-extra-wrap');
   const instructInput = $('tts-instruct');
   const sel = getSelectedVoiceConfig();
+  const langCode = $('tts-lang')?.value ?? '';
 
   const denoiseWrap = $('tts-denoise-wrap');
   if (activeEngine === 'omnivoice') {
     wrap.classList.remove('hidden');
     if (sel.isSaved && sel.profile.kind === 'neural-clone') {
-      instructInput.value = `(Menggunakan embedding Voice Clone: ${sel.profile.name})`;
+      instructInput.value = `(Menggunakan suara terkunci: ${sel.profile.name})`;
       instructInput.disabled = true;
       denoiseWrap?.classList.remove('hidden');
     } else if (sel.isSaved) {
       instructInput.disabled = false;
-      instructInput.value = sel.profile.instruct || 'female, moderate pitch';
+      instructInput.value = applyAutoAccent(sel.profile.instruct || 'female, moderate pitch', langCode);
       denoiseWrap?.classList.add('hidden');
     } else {
       instructInput.disabled = false;
       if (sel.builtIn && sel.builtIn.id !== 'omni-custom') {
-        instructInput.value = sel.builtIn.instruct;
+        instructInput.value = applyAutoAccent(sel.builtIn.instruct, langCode);
       }
       denoiseWrap?.classList.add('hidden');
     }
@@ -784,6 +792,7 @@ function buildCurrentJobSpec(overrides = {}) {
   let instruct = $('tts-instruct').value.trim();
   let refTokens = null;
   let refText = null;
+  let refRateTokens = null;
   let refInfo = null;
   let savedProfileId = null;
   const denoiseRef = !!$('tts-denoise-ref')?.checked;
@@ -794,6 +803,7 @@ function buildCurrentJobSpec(overrides = {}) {
     instruct = overrides.instruct ?? 'female, moderate pitch';
     refTokens = overrides.refTokens ?? null;
     refText = overrides.refText ?? null;
+    refRateTokens = overrides.refRateTokens ?? null;
     refInfo = overrides.refInfo ?? null;
   } else if (overrides.savedProfile) {
     const p = overrides.savedProfile;
@@ -803,6 +813,7 @@ function buildCurrentJobSpec(overrides = {}) {
     instruct = p.instruct || 'female, moderate pitch';
     refTokens = p.refTokens || null;
     refText = p.refText || null;
+    refRateTokens = p.refRateTokens ?? null;
     refInfo = p.refInfo || null;
     savedProfileId = p.id || null;
   } else if (sel.isSaved) {
@@ -813,6 +824,7 @@ function buildCurrentJobSpec(overrides = {}) {
     instruct = p.instruct || 'female, moderate pitch';
     refTokens = p.refTokens || null;
     refText = p.refText || null;
+    refRateTokens = p.refRateTokens ?? null;
     refInfo = p.refInfo || null;
     savedProfileId = p.id || null;
   } else if (sel.builtIn) {
@@ -833,6 +845,7 @@ function buildCurrentJobSpec(overrides = {}) {
     instruct,
     refTokens,
     refText,
+    refRateTokens,
     refInfo,
     savedProfileId,
     denoiseRef: overrides.denoiseRef ?? denoiseRef,
@@ -908,6 +921,7 @@ async function executeJob(job, { autoPlay = true } = {}) {
       instruct: job.instruct,
       refTokens: job.refTokens,
       refText: job.refText,
+      refRateTokens: job.refRateTokens ?? null,
       refInfo: job.refInfo,
       denoiseRef: job.denoiseRef,
       speed: job.speed,
@@ -966,6 +980,7 @@ async function executeJob(job, { autoPlay = true } = {}) {
     chunksMeta: result.chunksMeta,
     wavBlob: result.wavBlob,
     latencyMs: result.latencyMs,
+    voiceCapture: result.voiceCapture || null,
     autoPlay,
   });
   await refreshResumableJobBanner();
@@ -1142,6 +1157,7 @@ function loadAudioIntoPlayer({
   duration = 0,
   latencyMs = 0,
   engine = 'arbo',
+  voiceCapture = null,
   autoPlay = true,
 }) {
   if (currentAudio?.wavUrl) URL.revokeObjectURL(currentAudio.wavUrl);
@@ -1159,7 +1175,15 @@ function loadAudioIntoPlayer({
   const finalPeaks = peaks || (pcm ? computeWaveformPeaks(pcm, 72) : new Float32Array(72).fill(0.35));
   const dur = duration || Math.max(0.1, (finalWav.size - 44) / (sampleRate * 2));
 
-  currentAudio = { jobId, chunksMeta, pcm16, sampleRate, wavBlob: finalWav, wavUrl, peaks: finalPeaks, title, duration: dur, engine };
+  currentAudio = { jobId, chunksMeta, pcm16, sampleRate, wavBlob: finalWav, wavUrl, peaks: finalPeaks, title, duration: dur, engine, voiceCapture, voiceLocked: false };
+
+  const lockBtn = $('btn-lock-voice');
+  if (lockBtn) {
+    const canLock = !!(voiceCapture && voiceCapture.tokens && voiceCapture.refText);
+    lockBtn.classList.toggle('hidden', !canLock);
+    lockBtn.disabled = false;
+    lockBtn.textContent = 'Kunci Suara Ini';
+  }
 
   const audioEl = $('audio-el');
   audioEl.src = wavUrl;
@@ -2128,6 +2152,7 @@ async function init() {
   });
 
   $('tts-voice').addEventListener('change', updateVoiceSelectionDetails);
+  $('tts-lang').addEventListener('change', updateVoiceSelectionDetails);
   $('tts-quality').addEventListener('change', (e) => {
     prefs = savePrefs({ omniQuality: parseInt(e.target.value, 10) || 20 });
   });
@@ -2145,6 +2170,7 @@ async function init() {
       const k = btn.getAttribute('data-sample');
       $('tts-text').value = SAMPLES[k] || '';
       $('tts-lang').value = k === 'en' ? 'en' : 'id';
+      updateVoiceSelectionDetails();
       updateCharCount();
     });
   });
@@ -2230,6 +2256,39 @@ async function init() {
     const rect = e.currentTarget.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     audioEl.currentTime = ratio * audioEl.duration;
+  });
+
+  $('btn-lock-voice')?.addEventListener('click', async () => {
+    const vc = currentAudio?.voiceCapture;
+    if (!vc || !vc.tokens || !vc.refText || currentAudio.voiceLocked) return;
+    const baseName = (currentAudio.title || 'Suara OmniVoice').split('•')[0].trim() || 'Suara OmniVoice';
+    const suggested = `${baseName} (Terkunci)`;
+    const chosen = window.prompt('Simpan karakter suara ini ke Suara Saya agar konsisten di semua kalimat:', suggested);
+    if (chosen === null) return;
+    const name = chosen.trim() || suggested;
+    try {
+      const profile = await saveVoiceProfile({
+        name,
+        description: `Suara terkunci dari hasil TTS (${vc.duration.toFixed(1)} dtk • instan tanpa Encoder)`,
+        engine: 'omnivoice',
+        kind: 'neural-clone',
+        refTokens: new Int32Array(vc.tokens),
+        refText: vc.refText,
+        refRateTokens: vc.rateTokens || vc.tokenCount,
+        defaultSpeed: parseFloat($('tts-speed')?.value) || 1.0,
+      });
+      currentAudio.voiceLocked = true;
+      const lockBtn = $('btn-lock-voice');
+      if (lockBtn) {
+        lockBtn.disabled = true;
+        lockBtn.textContent = '✓ Suara Dikunci';
+      }
+      await refreshSavedVoices();
+      selectEngine('omnivoice', profile.id);
+      showToast(`Suara "${profile.name}" dikunci & langsung aktif! Coba ketik kalimat pendek sekarang.`);
+    } catch (err) {
+      showToast(`Gagal mengunci suara: ${err.message}`);
+    }
   });
 
   $('btn-dl-wav').addEventListener('click', () => {
@@ -2597,11 +2656,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.1';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.2';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.1';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.2';
     }
 
     perfModal?.syncUI();
