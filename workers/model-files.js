@@ -695,10 +695,29 @@ export function expectedBinSizeFromManifest(manifest) {
   return maxEnd;
 }
 
+const MAX_SHA256_BYTES = 25 * 1024 * 1024;
+
+export async function computeSha256Hex(bufferOrView) {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return null;
+  try {
+    const view =
+      bufferOrView instanceof ArrayBuffer
+        ? new Uint8Array(bufferOrView)
+        : ArrayBuffer.isView(bufferOrView)
+        ? new Uint8Array(bufferOrView.buffer, bufferOrView.byteOffset, bufferOrView.byteLength)
+        : null;
+    if (!view) return null;
+    const digest = await crypto.subtle.digest('SHA-256', view);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return null;
+  }
+}
+
 export async function verifyStoredFile(
   cache,
   url,
-  { kind = 'binary', jsonType = null, expectedMinBytes = 1, exactSize = 0, minBytes = 0 } = {}
+  { kind = 'binary', jsonType = null, expectedMinBytes = 1, exactSize = 0, minBytes = 0, expectedSha256 = null } = {}
 ) {
   const effectiveMin = Math.max(expectedMinBytes || 0, minBytes || 0);
 
@@ -708,7 +727,18 @@ export async function verifyStoredFile(
     const parsed = await readCachedManifestJson(url);
     if (!parsed) return { ...info, verified: false, corrupted: true, reason: 'Manifest gagal diparse sebagai JSON' };
     const check = validateJsonStructure(parsed, jsonType);
-    return { ...info, verified: check.ok, corrupted: !check.ok, reason: check.reason || null };
+    let sha256 = null;
+    if (check.ok && typeof caches !== 'undefined') {
+      try {
+        const mc = await caches.open(MANIFEST_CACHE);
+        const rawResp = await mc.match(url);
+        if (rawResp) sha256 = await computeSha256Hex(await rawResp.arrayBuffer());
+      } catch { /* ignore */ }
+    }
+    if (check.ok && expectedSha256 && sha256 && sha256.toLowerCase() !== expectedSha256.toLowerCase()) {
+      return { ...info, sha256, verified: false, corrupted: true, reason: 'Checksum SHA-256 manifest tidak cocok' };
+    }
+    return { ...info, sha256, verified: check.ok, corrupted: !check.ok, reason: check.reason || null };
   }
 
   const info = await inspectFileDetailed(cache, url, {
@@ -752,7 +782,11 @@ export async function verifyStoredFile(
         }
         const parsed = JSON.parse(new TextDecoder().decode(buf));
         const check = validateJsonStructure(parsed, jsonType);
-        return { ...info, verified: check.ok, corrupted: !check.ok, reason: check.reason || null };
+        const sha256 = buf.byteLength <= MAX_SHA256_BYTES ? await computeSha256Hex(buf) : null;
+        if (check.ok && expectedSha256 && sha256 && sha256.toLowerCase() !== expectedSha256.toLowerCase()) {
+          return { ...info, sha256, verified: false, corrupted: true, reason: 'Checksum SHA-256 JSON tidak cocok' };
+        }
+        return { ...info, sha256, verified: check.ok, corrupted: !check.ok, reason: check.reason || null };
       }
 
       const whole = await cache.match(url);

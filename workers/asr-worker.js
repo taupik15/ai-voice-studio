@@ -2,9 +2,9 @@
  * Optional Whisper Large-v3-Turbo ASR Worker (Phase 6 & 12)
  */
 
-import { inspectFile, openDiskFile, openCacheSource, fetchAndCacheManifestJson } from './model-files.js';
-import { httpSource } from './engine/omnivoice-engine.js';
+import { fetchAndCacheManifestJson } from './model-files.js';
 import { WhisperEngine } from './engine/whisper-engine.js';
+import { resolveWorkerWeights } from './shared-audio.js';
 
 const FILES = 'engine/whisper-i8';
 const CACHE_NAME = 'vocoloco-asr-v2';
@@ -18,27 +18,17 @@ function postProgress(phase, force = false) {
   postMessage({ type: 'progress', phase, loadedBytes: progress.loaded, totalBytes: progress.total || null });
 }
 
-async function resolveWeights(url, localOnly = false) {
-  const diskLocal = await openDiskFile(url, { localOnly: true });
-  if (diskLocal) return diskLocal;
-
-  const cacheLocal = await openCacheSource(CACHE_NAME, url);
-  if (cacheLocal) return cacheLocal;
-
-  if (localOnly) {
-    throw Object.assign(
-      new Error('Whisper Large-v3-Turbo belum terunduh atau file lokal hilang. Unduh Whisper di Model Manager atau gunakan transkrip manual.'),
-      { code: 'models-gone' }
-    );
-  }
-
-  const info = await inspectFile(await caches.open(CACHE_NAME), url, { allowNetwork: true });
-  progress.total = info.size;
-  progress.loaded = info.cachedBytes;
-  if (!info.complete) postProgress('download', true);
-  const onBytes = (n) => { progress.loaded += n; postProgress('download'); };
-  return (await openDiskFile(url, { size: info.size, onBytes })) ?? httpSource(url);
-}
+const resolveWeights = (url, localOnly = false) =>
+  resolveWorkerWeights(url, {
+    cacheName: CACHE_NAME,
+    localOnly,
+    missingMessage: 'Whisper Large-v3-Turbo belum terunduh atau file lokal hilang. Unduh Whisper di Model Manager atau gunakan transkrip manual.',
+    onProgress: (loaded, total) => {
+      progress.loaded = loaded;
+      progress.total = total;
+      postProgress('download', true);
+    },
+  });
 
 let engine = null;
 let gpuDevice = null;

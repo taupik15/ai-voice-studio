@@ -6,7 +6,7 @@
 
 import { estimateTargetTokens } from '../vendor/duration-estimator.js';
 import { addEndPunctuation } from '../vendor/sentence-buffer.js';
-import { trimAndFade, peakAbs } from '../vendor/audio-postprocess.js';
+import { float32ToInt16, postProcessAudio } from './shared-audio.js';
 import { timeStretch } from '../vendor/time-stretch.js';
 import { GpuPostProcessor } from './gpu-postprocess.js';
 import { unmaskSchedule } from './unmask-schedule.js';
@@ -503,28 +503,18 @@ async function decodeTokens(tokens, C, T, { quiet = false } = {}) {
   }
   const codes = new BigInt64Array(C * T);
   codes.set(tokens);
-  const r = await decoderSession.run({ audio_codes: new ort.Tensor('int64', codes, [1, C, T]) });
-  return r.audio_values.data;
-}
-
-function postProcessAudio(pcm, sr, normalize = true, edges = {}) {
-  const out = trimAndFade(pcm, sr, { smartTrim: true, minRunMs: 40, ...edges }).pcm;
-  let peak = peakAbs(out);
-  if (normalize && peak > 1e-6) {
-    const s = 0.5 / peak;
-    for (let i = 0; i < out.length; i++) out[i] *= s;
-    peak = 0.5;
+  const inTensor = new ort.Tensor('int64', codes, [1, C, T]);
+  let r = null;
+  try {
+    r = await decoderSession.run({ audio_codes: inTensor });
+    const raw = r.audio_values.data;
+    const pcmCopy = new Float32Array(raw.length);
+    pcmCopy.set(raw);
+    return pcmCopy;
+  } finally {
+    try { inTensor.dispose?.(); } catch { /* ignore */ }
+    try { r?.audio_values?.dispose?.(); } catch { /* ignore */ }
   }
-  return { pcm: out, peak };
-}
-
-function float32ToInt16(f32) {
-  const out = new Int16Array(f32.length);
-  for (let i = 0; i < f32.length; i++) {
-    const s = Math.max(-1, Math.min(1, f32[i]));
-    out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
-  }
-  return out;
 }
 
 // ─── Init ───────────────────────────────────────────────────────────────────
@@ -831,14 +821,23 @@ async function initOrt(modelBaseUrl, forceCPU, confirmDownload) {
   postMessage({ type: 'progress', stage: 'loading', phase: 'warmup', detail: 'Warming up...' });
   try {
     for (const b of [2, 1]) { // batched and split passes
-      const out = await mainSession.run({
-        input_ids: T_('int64', new BigInt64Array(b * 8 * 4).fill(1024n), [b, 8, 4]),
-        audio_mask: T_('bool', new Uint8Array(b * 4), [b, 4]),
-        attention_mask: T_('bool', new Uint8Array(b * 16).fill(1), [b, 1, 4, 4]),
-      });
-      out.audio_logits.dispose();
+      const tIds = T_('int64', new BigInt64Array(b * 8 * 4).fill(1024n), [b, 8, 4]);
+      const tMask = T_('bool', new Uint8Array(b * 4), [b, 4]);
+      const tAttn = T_('bool', new Uint8Array(b * 16).fill(1), [b, 1, 4, 4]);
+      try {
+        const out = await mainSession.run({ input_ids: tIds, audio_mask: tMask, attention_mask: tAttn });
+        out.audio_logits?.dispose?.();
+      } finally {
+        tIds.dispose?.(); tMask.dispose?.(); tAttn.dispose?.();
+      }
     }
-    await decoderSession.run({ audio_codes: T_('int64', new BigInt64Array(8 * 2), [1, 8, 2]) });
+    const decIn = T_('int64', new BigInt64Array(8 * 2), [1, 8, 2]);
+    try {
+      const decOut = await decoderSession.run({ audio_codes: decIn });
+      decOut.audio_values?.dispose?.();
+    } finally {
+      decIn.dispose?.();
+    }
   } catch (e) { /* warm-up errors are non-fatal */ }
 
   await postReady(modelBaseUrl, actualBackend, `${modelBaseUrl}/omnivoice-encoder-fixed.onnx`);
@@ -945,14 +944,20 @@ async function encodeRefPcm(refAudio) {
     return { tokens: codes, tokenCount: T, numCodebooks: codes.length / T, duration: aligned.length / config.sampling_rate };
   }
   const inputTensor = new ort.Tensor('float32', aligned, [1, 1, aligned.length]);
-  const encResult = await encoderSession.run({ input_values: inputTensor });
-  const codesData = encResult.audio_codes.data; // BigInt64Array
-  const codeDims = encResult.audio_codes.dims; // [1, C, T]
-  const C = Number(codeDims[1]);
-  const tokenCount = Number(codeDims[2]);
-  const tokens = new Int32Array(C * tokenCount);
-  for (let i = 0; i < tokens.length; i++) tokens[i] = Number(codesData[i]);
-  return { tokens, tokenCount, numCodebooks: C, duration: aligned.length / config.sampling_rate };
+  let encResult = null;
+  try {
+    encResult = await encoderSession.run({ input_values: inputTensor });
+    const codesData = encResult.audio_codes.data;
+    const codeDims = encResult.audio_codes.dims;
+    const C = Number(codeDims[1]);
+    const tokenCount = Number(codeDims[2]);
+    const tokens = new Int32Array(C * tokenCount);
+    for (let i = 0; i < tokens.length; i++) tokens[i] = Number(codesData[i]);
+    return { tokens, tokenCount, numCodebooks: C, duration: aligned.length / config.sampling_rate };
+  } finally {
+    try { inputTensor.dispose?.(); } catch { /* ignore */ }
+    try { encResult?.audio_codes?.dispose?.(); } catch { /* ignore */ }
+  }
 }
 
 // Expand a flat Int32Array [C*T] into the nested [C][T] number arrays that

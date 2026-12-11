@@ -374,6 +374,7 @@ async function runInspectOrVerify(modelId, packageKey, { deepVerify = false, sto
             kind: 'json',
             jsonType: f.jsonType,
             expectedMinBytes: f.expectedMinBytes || 10,
+            expectedSha256: f.sha256 || null,
           })
         : await inspectManifestCacheFile(f.url);
     } else {
@@ -385,6 +386,7 @@ async function runInspectOrVerify(modelId, packageKey, { deepVerify = false, sto
             expectedMinBytes: f.expectedMinBytes || 1,
             exactSize: f.serverSize || 0,
             minBytes: f.minBytes || 0,
+            expectedSha256: f.sha256 || null,
           })
         : await inspectFileDetailed(cache, f.url, {
             allowNetwork: false,
@@ -420,6 +422,7 @@ async function runInspectOrVerify(modelId, packageKey, { deepVerify = false, sto
       complete: !!rep.complete,
       verified: deepVerify ? !!rep.verified : !!rep.complete,
       corrupted: !!rep.corrupted,
+      sha256: rep.sha256 || null,
       reason: rep.reason || null,
     });
   }

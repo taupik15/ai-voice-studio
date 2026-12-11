@@ -2,43 +2,25 @@
  * Isolated HiggsAudioV2 Voice Encoder Worker (Phase 5 & 12)
  */
 
-import { inspectFile, openDiskFile, openCacheSource, fetchAndCacheManifestJson } from './model-files.js';
-import { httpSource } from './engine/omnivoice-engine.js';
+import { fetchAndCacheManifestJson } from './model-files.js';
 import { AudioEncoder } from './engine/audio-encoder.js';
+import { resolveWorkerWeights } from './shared-audio.js';
 
 const FILES = 'engine/encoder-f32';
 const CACHE_NAME = 'omnivoice-models-v1';
 const HOP = 960;
 
-async function resolveWeights(url, localOnly = false) {
-  const diskLocal = await openDiskFile(url, { localOnly: true });
-  if (diskLocal) return diskLocal;
-
-  const cacheLocal = await openCacheSource(CACHE_NAME, url);
-  if (cacheLocal) return cacheLocal;
-
-  if (localOnly) {
-    throw Object.assign(
-      new Error('HiggsAudioV2 Voice Encoder belum terunduh atau file lokal hilang. Unduh Encoder terlebih dahulu.'),
-      { code: 'models-gone' }
-    );
-  }
-
-  const info = await inspectFile(await caches.open(CACHE_NAME), url, { allowNetwork: true });
-  let loaded = info.cachedBytes;
-  let lastPost = 0;
-  const post = (force = false) => {
-    const now = performance.now();
-    if (!force && now - lastPost < 250) return;
-    lastPost = now;
-    const amount = info.size ? `${Math.min(100, Math.floor((loaded / info.size) * 100))}%` : `${(loaded / 1e6).toFixed(0)} MB`;
-    postMessage({ type: 'progress', stage: 'encoder-download', loadedBytes: loaded, totalBytes: info.size || null, detail: `Mengunduh voice encoder ${amount}` });
-  };
-  if (!info.complete) post(true);
-  const source = (await openDiskFile(url, { size: info.size, onBytes: (n) => { loaded += n; post(); } })) ?? httpSource(url);
-  if (!info.complete) postMessage({ type: 'progress', stage: 'encoder-download', done: true, detail: 'Voice encoder siap' });
-  return source;
-}
+const resolveWeights = (url, localOnly = false) =>
+  resolveWorkerWeights(url, {
+    cacheName: CACHE_NAME,
+    localOnly,
+    missingMessage: 'HiggsAudioV2 Voice Encoder belum terunduh atau file lokal hilang. Unduh Encoder terlebih dahulu.',
+    onProgress: (loaded, total) => {
+      const amount = total ? `${Math.min(100, Math.floor((loaded / total) * 100))}%` : `${(loaded / 1e6).toFixed(0)} MB`;
+      postMessage({ type: 'progress', stage: 'encoder-download', loadedBytes: loaded, totalBytes: total || null, detail: `Mengunduh voice encoder ${amount}` });
+    },
+    onDone: () => postMessage({ type: 'progress', stage: 'encoder-download', done: true, detail: 'Voice encoder siap' }),
+  });
 
 let encoder = null;
 let gpuDevice = null;

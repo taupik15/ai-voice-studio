@@ -17,12 +17,11 @@
  *  - { type: 'error', batchId?, requestId?, code, message }
  */
 
-import { openDiskFile, openCacheSource, fetchAndCacheManifestJson } from './model-files.js';
-import { httpSource } from './engine/omnivoice-engine.js';
+import { fetchAndCacheManifestJson } from './model-files.js';
 import { AudioDecoder } from './engine/audio-decoder.js';
-import { trimAndFade, peakAbs } from '../vendor/audio-postprocess.js';
 import { timeStretch } from '../vendor/time-stretch.js';
 import { voicePitch, refInfoKey } from './voice-pitch.js';
+import { float32ToInt16, postProcessAudio, resolveWorkerWeights } from './shared-audio.js';
 
 const DECODER_FILES = 'engine/decoder-f32';
 const CACHE_NAME = 'omnivoice-models-v1';
@@ -31,39 +30,12 @@ let gpuDevice = null;
 let audioDecoder = null;
 let loadedSampleRate = 24000;
 
-function postProcessAudio(pcm, sr, normalize = true, edges = {}) {
-  const out = trimAndFade(pcm, sr, { smartTrim: true, minRunMs: 40, ...edges }).pcm;
-  let peak = peakAbs(out);
-  if (normalize && peak > 1e-6) {
-    const s = 0.5 / peak;
-    for (let i = 0; i < out.length; i++) out[i] *= s;
-    peak = 0.5;
-  }
-  return { pcm: out, peak };
-}
-
-function float32ToInt16(f32) {
-  const out = new Int16Array(f32.length);
-  for (let i = 0; i < f32.length; i++) {
-    const s = Math.max(-1, Math.min(1, f32[i]));
-    out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
-  }
-  return out;
-}
-
-async function resolveDecoderSource(url, localOnly = true) {
-  const disk = await openDiskFile(url, { localOnly: true });
-  if (disk) return disk;
-  const cached = await openCacheSource(CACHE_NAME, url);
-  if (cached) return cached;
-  if (localOnly) {
-    throw Object.assign(
-      new Error('Bobot AudioDecoder lokal tidak ditemukan. Verifikasi OmniVoice Pro di Model Manager.'),
-      { code: 'models-gone' }
-    );
-  }
-  return httpSource(url);
-}
+const resolveDecoderSource = (url, localOnly = true) =>
+  resolveWorkerWeights(url, {
+    cacheName: CACHE_NAME,
+    localOnly,
+    missingMessage: 'Bobot AudioDecoder lokal tidak ditemukan. Verifikasi OmniVoice Pro di Model Manager.',
+  });
 
 async function ensureDecoder(base, { localOnly = true, windowSize = 48 } = {}) {
   if (audioDecoder && gpuDevice) return audioDecoder;
