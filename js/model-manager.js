@@ -26,7 +26,7 @@ import {
   getModelSpec,
   resolveComponentBackend,
 } from './model-registry.js';
-import { validateJsonStructure, computeSha256Hex } from '../workers/model-files.js';
+import { validateJsonStructure, evaluateSha256Integrity, MAX_SHA256_BYTES } from '../workers/model-files.js';
 
 export { HF_OMNIVOICE_BASE, MODEL_CATALOG, MODEL_STATUS, STATUS_META, getModelSpec, resolveComponentBackend };
 
@@ -153,6 +153,7 @@ function ensureDownloadWorker() {
         err.code = msg.code || 'download-failed';
         err.status = msg.status || null;
         err.serverSizes = msg.serverSizes || null;
+        err.fileIntegrity = msg.fileIntegrity || null;
         if (err.code === 'aborted') err.name = 'AbortError';
         req.reject(err);
       } else {
@@ -324,6 +325,8 @@ export function classifyModelError(err) {
 
 const activeArboControllers = new Map();
 const activeDownloads = new Map();
+const activeUpdates = new Map(); // modelId -> { stage, percent, detail, targetVersion, installedVersion }
+const updateNotices = new Map(); // modelId -> { state: 'updated'|'failed'|'cancelled', message, recovery?, ts }
 const lastReports = new Map();
 const downloadQueue = [];
 let isQueueProcessing = false;
@@ -341,24 +344,31 @@ function notifyStateChange(modelId, patch = {}) {
 }
 
 export function getDownloadQueueState() {
+  const active = [
+    ...[...activeDownloads.entries()].map(([id, info]) => ({ modelId: id, ...info })),
+    ...[...activeUpdates.entries()].map(([id, info]) => ({ modelId: id, ...info })),
+  ];
   return {
-    active: [...activeDownloads.entries()].map(([id, info]) => ({ modelId: id, ...info })),
+    active,
     queued: downloadQueue.filter((q) => !q.cancelled).map((q) => q.modelId),
   };
 }
 
 export function isModelDownloading(modelId) {
-  return activeDownloads.has(modelId) || downloadQueue.some((q) => !q.cancelled && q.modelId === modelId);
+  return (
+    activeDownloads.has(modelId) ||
+    activeUpdates.has(modelId) ||
+    downloadQueue.some((q) => !q.cancelled && q.modelId === modelId)
+  );
 }
 
-/**
- * Terminates the idle model-download-worker on low-memory phones before heavy WebGPU TTS
- * runs so zero unnecessary background workers consume WebKit memory. Transparently
- * respawned on demand whenever Models & Settings or downloads are used.
- */
+export function isModelUpdating(modelId) {
+  return activeUpdates.has(modelId);
+}
+
 export function releaseIdleDownloadWorker() {
   if (!dlWorker) return false;
-  if (activeDownloads.size > 0 || downloadQueue.some((q) => !q.cancelled) || pendingWorkerReqs.size > 0) {
+  if (activeDownloads.size > 0 || activeUpdates.size > 0 || downloadQueue.some((q) => !q.cancelled) || pendingWorkerReqs.size > 0) {
     return false;
   }
   try { dlWorker.terminate(); } catch { /* ignore */ }
@@ -384,14 +394,17 @@ export function cancelModelDownload(modelId) {
     cancelled = true;
   }
 
-  if (dlWorker && activeDownloads.has(modelId) && modelId !== 'arbo-paradee-8m') {
+  const wasUpdating = activeUpdates.has(modelId);
+  if (dlWorker && (activeDownloads.has(modelId) || wasUpdating) && modelId !== 'arbo-paradee-8m') {
     dlWorker.postMessage({ type: 'cancel', modelId });
     cancelled = true;
   }
 
   if (cancelled) {
     activeDownloads.delete(modelId);
-    notifyStateChange(modelId, { status: MODEL_STATUS.PARTIAL });
+    if (!wasUpdating) {
+      notifyStateChange(modelId, { status: MODEL_STATUS.PARTIAL });
+    }
   }
   return cancelled;
 }
@@ -400,6 +413,46 @@ export function cancelModelDownload(modelId) {
 
 const arboPartKey = (fileId, idx) => `${fileId}::part::${idx}`;
 const arboPartialMetaKey = (fileId) => `${fileId}::partial-meta`;
+const arboStagingKey = (fileId) => `arbo_staging::${fileId}`;
+
+async function cleanupArboStaging() {
+  const keys = await idbKeys(IDB_FILE_STORE);
+  for (const k of keys) {
+    if (typeof k === 'string' && k.startsWith('arbo_staging::')) {
+      await idbDelete(IDB_FILE_STORE, k);
+    }
+  }
+}
+
+async function downloadArboFileToBufferFresh(file, { signal, onProgress }) {
+  let lastErr = null;
+  for (const url of file.urls) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      if (signal?.aborted) {
+        throw Object.assign(new Error('Update dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' });
+      }
+      try {
+        const resp = await fetch(url, { signal, mode: 'cors', cache: 'no-store' });
+        if (!resp.ok) {
+          const err = new Error(`HTTP ${resp.status} (${url})`);
+          err.status = resp.status;
+          throw err;
+        }
+        const contentLen = parseInt(resp.headers.get('Content-Length') || '0', 10);
+        const buf = await streamFullResponse(resp, contentLen, signal, (got, tot) => onProgress?.(got, tot));
+        if (buf.byteLength < (file.expectedMinBytes || 100)) {
+          throw new Error(`Integritas file pembaruan gagal: ukuran hanya ${buf.byteLength} bytes`);
+        }
+        return buf;
+      } catch (err) {
+        if (err.name === 'AbortError' || err.code === 'aborted' || err.code === 'disk-full') throw err;
+        lastErr = err;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 900));
+      }
+    }
+  }
+  throw lastErr || new Error(`Gagal mengunduh pembaruan ${file.name} dari semua mirror`);
+}
 
 async function cleanupArboPartials(fileId) {
   const keys = await idbKeys(IDB_FILE_STORE);
@@ -981,10 +1034,21 @@ async function runArboDownloadOnly(onProgress) {
     });
     const rtWarm = await warmArboOrtRuntimeCache(controller.signal).catch(() => ({ ok: false, complete: false }));
 
+    const fileIntegrity = {};
+    for (const f of verified.files || []) {
+      fileIntegrity[f.id] = {
+        integrityStatus: f.integrityStatus || null,
+        sha256: f.sha256 || null,
+        expectedSha256: f.expectedSha256 || null,
+        sha256SkippedReason: f.sha256SkippedReason || null,
+      };
+    }
+
     await saveModelMeta(spec.id, {
       packageKey: 'idb',
       modelVersion: spec.version,
       serverSizes: fileSizes,
+      fileIntegrity,
       runtimeCacheReady: !!rtWarm?.complete,
       runtimeCdn: rtWarm?.cdn || null,
       verifiedAt: Date.now(),
@@ -1031,6 +1095,16 @@ async function inspectArboLocal({ deepVerify = false } = {}) {
       let ok = true;
       let reason = null;
       let sha256 = null;
+      const savedInt = meta?.fileIntegrity?.[f.id] || null;
+      let integrityStatus = savedInt?.integrityStatus || (buf.byteLength > MAX_SHA256_BYTES ? 'size_structure_valid' : (f.sha256 ? 'size_structure_valid' : 'checksum_unavailable'));
+      let sha256SkippedReason = savedInt?.sha256SkippedReason || null;
+      if (!deepVerify && savedInt?.sha256) sha256 = savedInt.sha256;
+      if (!deepVerify && (savedInt?.integrityStatus === 'sha256_mismatch' || savedInt?.integrityStatus === 'corrupted')) {
+        ok = false;
+        integrityStatus = savedInt.integrityStatus;
+        reason = savedInt.reason || 'Checksum SHA-256 tidak cocok pada verifikasi sebelumnya';
+      }
+
       if (deepVerify) {
         if (f.kind === 'json') {
           try {
@@ -1038,24 +1112,34 @@ async function inspectArboLocal({ deepVerify = false } = {}) {
             const check = validateJsonStructure(parsed, f.jsonType);
             if (!check.ok) {
               ok = false;
+              integrityStatus = 'corrupted';
               reason = check.reason;
             }
           } catch {
             ok = false;
+            integrityStatus = 'corrupted';
             reason = 'File vocab.json rusak / tidak bisa diparse';
           }
         } else if (f.kind === 'onnx') {
           const view = new Uint8Array(buf, 0, Math.min(32, buf.byteLength));
           if (view.every((b) => b === 0)) {
             ok = false;
+            integrityStatus = 'corrupted';
             reason = 'Header file ONNX kosong / rusak';
           }
         }
         if (ok) {
-          sha256 = await computeSha256Hex(buf);
-          if (f.sha256 && sha256 && sha256.toLowerCase() !== f.sha256.toLowerCase()) {
+          const integ = await evaluateSha256Integrity({
+            size: buf.byteLength,
+            expectedSha256: f.sha256 || null,
+            preloadedBuffer: buf,
+          });
+          sha256 = integ.sha256;
+          integrityStatus = integ.integrityStatus;
+          sha256SkippedReason = integ.sha256SkippedReason;
+          if (!integ.ok) {
             ok = false;
-            reason = 'Checksum SHA-256 file tidak cocok';
+            reason = integ.reason;
           }
         }
       }
@@ -1084,6 +1168,9 @@ async function inspectArboLocal({ deepVerify = false } = {}) {
         verified: ok,
         corrupted: !ok,
         sha256,
+        expectedSha256: f.sha256 || null,
+        integrityStatus,
+        sha256SkippedReason,
         reason,
       });
     } else if (f.kind === 'onnx') {
@@ -1105,6 +1192,9 @@ async function inspectArboLocal({ deepVerify = false } = {}) {
         complete: false,
         verified: false,
         corrupted: !!(buf && buf.byteLength > 0 && buf.byteLength < f.expectedMinBytes),
+        sha256: null,
+        expectedSha256: f.sha256 || null,
+        integrityStatus: (buf && buf.byteLength > 0 && buf.byteLength < f.expectedMinBytes) ? 'corrupted' : 'incomplete',
         reason: hasPart ? `Unduhan parsial (${partInfo.doneParts}/${totParts} bagian)` : null,
       });
     } else {
@@ -1121,6 +1211,9 @@ async function inspectArboLocal({ deepVerify = false } = {}) {
         complete: false,
         verified: false,
         corrupted: false,
+        sha256: null,
+        expectedSha256: f.sha256 || null,
+        integrityStatus: 'incomplete',
         reason: null,
       });
     }
@@ -1149,6 +1242,324 @@ async function verifyArboLocal() {
 }
 
 // ─── Unified Public Model Operations (Phase 2) ──────────────────────────────
+
+/**
+ * QA-06: Safely updates an installed model using isolated temporary staging storage.
+ * Lifecycle:
+ *  1. Old model remains untouched & usable while new files download into staging storage.
+ *  2. All staged files are verified using the existing integrity engine (JSON/header/size/SHA-256).
+ *     Never treats `sha256: null` as `sha256_verified`.
+ *  3. Only AFTER verification passes: calls `beforeActivate()` (e.g. unload old model from RAM/GPU),
+ *     commits staged files into live storage, updates `modelVersion` metadata, and removes temp files.
+ *  4. On network error, quota error, mismatch, or cancel: cleans temp files and keeps old model intact.
+ */
+export async function updateModel(
+  modelId,
+  { capabilities = null, onProgress = null, beforeActivate = null } = {}
+) {
+  const spec = getModelSpec(modelId);
+  if (!spec) throw new Error(`Model tidak dikenal: ${modelId}`);
+
+  const compat = resolveComponentBackend(modelId, capabilities);
+  if (!compat.compatible) {
+    throw Object.assign(new Error(compat.reason || 'Perangkat tidak kompatibel'), { code: 'incompatible' });
+  }
+
+  // Prevent concurrent downloads or duplicate updates for the same model
+  if (isModelDownloading(modelId)) {
+    throw Object.assign(
+      new Error(`${spec.shortName} sudah sedang dalam proses unduhan atau pembaruan.`),
+      { code: 'already-running' }
+    );
+  }
+
+  const prevMeta = (await getModelMeta(modelId)) || {};
+  const installedVersion = prevMeta.modelVersion || null;
+  if (!installedVersion || installedVersion === spec.version) {
+    throw Object.assign(
+      new Error(`Tidak ada pembaruan tersedia untuk ${spec.shortName} (versi saat ini v${spec.version}).`),
+      { code: 'no-update' }
+    );
+  }
+
+  const emitUpdateProgress = (payload) => {
+    const info = {
+      modelId,
+      isUpdate: true,
+      installedVersion,
+      targetVersion: spec.version,
+      ...payload,
+    };
+    activeUpdates.set(modelId, info);
+    onProgress?.(info);
+    notifyStateChange(modelId, { updating: true, updateProgress: info });
+  };
+
+  updateNotices.delete(modelId);
+  emitUpdateProgress({
+    stage: 'downloading',
+    loadedBytes: 0,
+    totalBytes: spec.estimatedBytes,
+    percent: 1,
+    detail: `Mengunduh pembaruan ${spec.shortName} v${spec.version} (v${installedVersion} tetap aktif)...`,
+  });
+
+  try {
+    if (modelId === 'arbo-paradee-8m') {
+      const controller = new AbortController();
+      activeArboControllers.set(modelId, controller);
+      const { signal } = controller;
+
+      try {
+        await cleanupArboStaging();
+        const totalExpected = spec.estimatedBytes;
+        const stagedBuffers = new Map();
+        const fileSizes = {};
+        let completedBase = 0;
+
+        // Stage 1: Download all files into isolated `arbo_staging::*` keys in IndexedDB
+        for (const file of spec.files) {
+          const buf = await downloadArboFileToBufferFresh(file, {
+            signal,
+            onProgress: (loaded, total) => {
+              const curLoaded = completedBase + loaded;
+              const denom = Math.max(totalExpected, completedBase + total);
+              const pct = Math.min(92, Math.max(1, Math.round((curLoaded / denom) * 92)));
+              emitUpdateProgress({
+                stage: 'downloading',
+                loadedBytes: curLoaded,
+                totalBytes: denom,
+                percent: pct,
+                detail: `Mengunduh pembaruan ${file.name}...`,
+              });
+            },
+          });
+          await idbPut(IDB_FILE_STORE, arboStagingKey(file.id), buf);
+          stagedBuffers.set(file.id, buf);
+          fileSizes[file.id] = buf.byteLength;
+          completedBase += buf.byteLength;
+        }
+
+        if (signal.aborted) {
+          throw Object.assign(new Error('Update dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' });
+        }
+
+        // Stage 2: Verify staged files BEFORE touching live ArboTTS keys
+        emitUpdateProgress({
+          stage: 'verifying',
+          loadedBytes: completedBase,
+          totalBytes: completedBase,
+          percent: 95,
+          detail: 'Memverifikasi integritas file pembaruan ArboTTS...',
+        });
+
+        const fileIntegrity = {};
+        for (const f of spec.files) {
+          const buf = await idbGet(IDB_FILE_STORE, arboStagingKey(f.id));
+          if (!buf || buf.byteLength < (f.expectedMinBytes || 100)) {
+            throw Object.assign(new Error(`File sementara ${f.name} tidak lengkap atau rusak.`), { code: 'verify-failed' });
+          }
+          if (f.kind === 'json') {
+            let parsed;
+            try {
+              parsed = JSON.parse(new TextDecoder().decode(buf));
+            } catch {
+              throw Object.assign(new Error(`File pembaruan ${f.name} gagal diparse sebagai JSON.`), { code: 'verify-failed' });
+            }
+            const check = validateJsonStructure(parsed, f.jsonType);
+            if (!check.ok) {
+              throw Object.assign(new Error(`${f.name}: ${check.reason}`), { code: 'verify-failed' });
+            }
+          } else if (f.kind === 'onnx') {
+            const view = new Uint8Array(buf, 0, Math.min(32, buf.byteLength));
+            if (view.every((b) => b === 0)) {
+              throw Object.assign(new Error(`Header file ONNX ${f.name} kosong / rusak.`), { code: 'verify-failed' });
+            }
+          }
+          const integ = await evaluateSha256Integrity({
+            size: buf.byteLength,
+            expectedSha256: f.sha256 || null,
+            preloadedBuffer: buf,
+          });
+          if (!integ.ok) {
+            throw Object.assign(new Error(`${f.name}: ${integ.reason}`), { code: 'verify-failed' });
+          }
+          fileIntegrity[f.id] = {
+            integrityStatus: integ.integrityStatus,
+            sha256: integ.sha256,
+            expectedSha256: integ.expectedSha256,
+            sha256SkippedReason: integ.sha256SkippedReason,
+            reason: null,
+          };
+        }
+
+        if (signal.aborted) {
+          throw Object.assign(new Error('Update dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' });
+        }
+
+        // Stage 3: Activate new model (unload old active worker first, promote staged -> live, clean temp)
+        emitUpdateProgress({
+          stage: 'installing',
+          loadedBytes: completedBase,
+          totalBytes: completedBase,
+          percent: 98,
+          detail: `Menginstal ArboTTS v${spec.version}...`,
+        });
+        await beforeActivate?.();
+
+        for (const f of spec.files) {
+          const buf = stagedBuffers.get(f.id) || (await idbGet(IDB_FILE_STORE, arboStagingKey(f.id)));
+          await idbPut(IDB_FILE_STORE, f.id, buf);
+        }
+        await cleanupArboPartials('arbo_paradee_8m.onnx');
+        await cleanupArboStaging();
+
+        const rtWarm = await warmArboOrtRuntimeCache(signal).catch(() => ({ ok: false, complete: false }));
+        await saveModelMeta(modelId, {
+          packageKey: 'idb',
+          modelVersion: spec.version,
+          serverSizes: fileSizes,
+          fileIntegrity,
+          runtimeCacheReady: !!rtWarm?.complete,
+          runtimeCdn: rtWarm?.cdn || null,
+          verifiedAt: Date.now(),
+          lastError: null,
+        });
+
+        activeUpdates.delete(modelId);
+        updateNotices.set(modelId, {
+          state: 'updated',
+          message: `Berhasil diperbarui ke v${spec.version}`,
+          ts: Date.now(),
+        });
+        notifyStateChange(modelId, { status: MODEL_STATUS.READY, updated: true });
+        return { ok: true, modelId, oldVersion: installedVersion, newVersion: spec.version };
+      } catch (err) {
+        await cleanupArboStaging().catch(() => {});
+        throw err;
+      } finally {
+        activeArboControllers.delete(modelId);
+      }
+    }
+
+    // Worker-backed models (OmniVoice / HiggsAudioV2 Encoder / Whisper)
+    const stagedRes = await callDownloadWorker(
+      {
+        type: 'stage-update-component',
+        modelId,
+        packageKey: compat.packageKey,
+        lowMemory: !!capabilities?.lowMemory,
+      },
+      {
+        onProgress: (p) => {
+          emitUpdateProgress({
+            stage: p.stage || 'downloading',
+            loadedBytes: p.loadedBytes ?? 0,
+            totalBytes: p.totalBytes || spec.estimatedBytes,
+            percent: p.percent ?? 0,
+            detail: p.detail || `Mengunduh pembaruan ${spec.shortName}...`,
+          });
+        },
+      }
+    );
+
+    // Stage 3: Unload old model from RAM/GPU only AFTER staged download + verification succeeded!
+    emitUpdateProgress({
+      stage: 'installing',
+      loadedBytes: stagedRes.report?.verifiedBytes || 0,
+      totalBytes: stagedRes.report?.expectedBytes || spec.estimatedBytes,
+      percent: 98,
+      detail: `Menginstal ${spec.shortName} v${spec.version}...`,
+    });
+    await beforeActivate?.();
+
+    await callDownloadWorker(
+      {
+        type: 'commit-staged-update',
+        modelId,
+        stagedFiles: stagedRes.stagedFiles || [],
+        oldShards: prevMeta.onnxShards || [],
+        newShards: stagedRes.onnxShards || [],
+      },
+      {
+        onProgress: (p) => {
+          emitUpdateProgress({
+            stage: 'installing',
+            loadedBytes: stagedRes.report?.verifiedBytes || 0,
+            totalBytes: stagedRes.report?.expectedBytes || spec.estimatedBytes,
+            percent: p.percent ?? 98,
+            detail: p.detail || `Menginstal ${spec.shortName} v${spec.version}...`,
+          });
+        },
+      }
+    );
+
+    let rtWarm = null;
+    if (modelId === 'omnivoice-core' && stagedRes.packageKey === 'onnx') {
+      rtWarm = await warmOmniOrtRuntimeCache().catch(() => ({ ok: false, complete: false }));
+    }
+
+    const fileIntegrity = {};
+    for (const f of stagedRes.report?.files || []) {
+      fileIntegrity[f.id] = {
+        integrityStatus: f.integrityStatus || null,
+        sha256: f.sha256 || null,
+        expectedSha256: f.expectedSha256 || null,
+        sha256SkippedReason: f.sha256SkippedReason || null,
+        reason: null,
+      };
+    }
+
+    await saveModelMeta(modelId, {
+      packageKey: stagedRes.packageKey,
+      modelVersion: spec.version,
+      onnxShards: stagedRes.onnxShards || [],
+      serverSizes: stagedRes.serverSizes || {},
+      fileIntegrity,
+      ...(rtWarm ? { runtimeCacheReady: !!rtWarm.complete, runtimeCdn: rtWarm.cdn || null } : {}),
+      verifiedAt: Date.now(),
+      lastError: null,
+    });
+    if (stagedRes.report) lastReports.set(modelId, stagedRes.report);
+
+    activeUpdates.delete(modelId);
+    updateNotices.set(modelId, {
+      state: 'updated',
+      message: `Berhasil diperbarui ke v${spec.version}`,
+      ts: Date.now(),
+    });
+    notifyStateChange(modelId, { status: MODEL_STATUS.READY, updated: true });
+    return { ok: true, modelId, oldVersion: installedVersion, newVersion: spec.version, report: stagedRes.report };
+  } catch (err) {
+    activeUpdates.delete(modelId);
+    const classified = classifyModelError(err);
+    if (classified.code === 'aborted') {
+      updateNotices.set(modelId, {
+        state: 'cancelled',
+        message: `Update dibatalkan. Model v${installedVersion} tetap tersimpan dan siap digunakan.`,
+        ts: Date.now(),
+      });
+    } else {
+      updateNotices.set(modelId, {
+        state: 'failed',
+        message: `Gagal diperbarui (${classified.title}): ${classified.message} Model v${installedVersion} tetap aman digunakan.`,
+        recovery: classified.recovery,
+        ts: Date.now(),
+      });
+    }
+    notifyStateChange(modelId, { updating: false, updateError: classified });
+    throw err;
+  }
+}
+
+export async function cleanupOrphanedStagedUpdates() {
+  await cleanupArboStaging().catch(() => {});
+  if (dlWorker || (typeof caches !== 'undefined')) {
+    try {
+      await callDownloadWorker({ type: 'cleanup-staged-update', modelId: null });
+    } catch { /* non-fatal */ }
+  }
+}
 
 export function downloadModel(modelId, { capabilities = null, onProgress = null } = {}) {
   const spec = getModelSpec(modelId);
@@ -1245,11 +1656,22 @@ async function processDownloadQueue() {
             rtWarm = await warmOmniOrtRuntimeCache().catch(() => ({ ok: false, complete: false }));
           }
 
+          const fileIntegrity = {};
+          for (const f of res.report?.files || []) {
+            fileIntegrity[f.id] = {
+              integrityStatus: f.integrityStatus || null,
+              sha256: f.sha256 || null,
+              expectedSha256: f.expectedSha256 || null,
+              sha256SkippedReason: f.sha256SkippedReason || null,
+            };
+          }
+
           await saveModelMeta(modelId, {
             packageKey: res.packageKey,
             modelVersion: spec.version,
             onnxShards: res.onnxShards || [],
             serverSizes: res.serverSizes || {},
+            fileIntegrity,
             ...(rtWarm ? { runtimeCacheReady: !!rtWarm.complete, runtimeCdn: rtWarm.cdn || null } : {}),
             verifiedAt: Date.now(),
             lastError: null,
@@ -1267,6 +1689,10 @@ async function processDownloadQueue() {
         if (err?.serverSizes && Object.keys(err.serverSizes).length > 0) {
           const prevMeta = (await getModelMeta(modelId)) || {};
           metaPatch.serverSizes = { ...(prevMeta.serverSizes || {}), ...err.serverSizes };
+        }
+        if (err?.fileIntegrity) {
+          metaPatch.fileIntegrity = err.fileIntegrity;
+          metaPatch.verifiedAt = null;
         }
         if (classified.code !== 'aborted') {
           metaPatch.lastError = classified;
@@ -1293,6 +1719,8 @@ export async function inspectModel(modelId, { capabilities = null, runtimeState 
   const compat = resolveComponentBackend(modelId, capabilities);
   const meta = await getModelMeta(modelId);
   const activeDl = activeDownloads.get(modelId);
+  const activeUpd = activeUpdates.get(modelId) || null;
+  const updNotice = updateNotices.get(modelId) || null;
   const isQueued = downloadQueue.some((q) => !q.cancelled && q.modelId === modelId);
 
   let report;
@@ -1393,8 +1821,11 @@ export async function inspectModel(modelId, { capabilities = null, runtimeState 
     verified: status === MODEL_STATUS.READY || status === MODEL_STATUS.ACTIVE || status === MODEL_STATUS.LOADING,
     partial: status === MODEL_STATUS.PARTIAL || status === MODEL_STATUS.INCOMPLETE,
     downloading: status === MODEL_STATUS.DOWNLOADING,
+    updating: !!activeUpd,
+    updateProgress: activeUpd,
+    updateNotice: updNotice,
     queued: isQueued,
-    downloadProgress: activeDl || null,
+    downloadProgress: activeUpd || activeDl || null,
     cachedBytes: report.verifiedBytes || 0,
     totalBytes,
     storages: report.storages || [],
@@ -1403,7 +1834,7 @@ export async function inspectModel(modelId, { capabilities = null, runtimeState 
     completeFiles: report.completeFiles || 0,
     installedVersion: meta?.modelVersion || (report.allComplete ? spec.version : null),
     catalogVersion: spec.version,
-    updateAvailable: !!(report.allComplete && meta?.modelVersion && meta.modelVersion !== spec.version),
+    updateAvailable: !!(report.allComplete && !report.anyCorrupted && meta?.modelVersion && meta.modelVersion !== spec.version),
     verifiedAt: meta?.verifiedAt || null,
     lastError: meta?.lastError || (report.reason ? { message: report.reason } : null),
   };
@@ -1455,24 +1886,47 @@ export async function verifyModel(modelId, { capabilities = null } = {}) {
   }
 
   if (report) lastReports.set(modelId, report);
+  const fileIntegrity = {};
+  for (const f of report.files || []) {
+    fileIntegrity[f.id] = {
+      integrityStatus: f.integrityStatus || null,
+      sha256: f.sha256 || null,
+      expectedSha256: f.expectedSha256 || null,
+      sha256SkippedReason: f.sha256SkippedReason || null,
+      reason: f.reason || null,
+    };
+  }
+
   if (report.verified) {
     const serverSizes = { ...(storedMeta?.serverSizes || {}) };
     for (const f of report.files || []) {
       if (f.actualBytes > 0) serverSizes[f.id] = f.actualBytes;
     }
+    // QA-06: Preserve previously installed modelVersion during local verification so updateAvailable is never falsely cleared!
     await saveModelMeta(modelId, {
       packageKey: report.packageKey,
-      modelVersion: spec.version,
+      modelVersion: storedMeta?.modelVersion || spec.version,
       onnxShards: report.onnxShards || storedMeta?.onnxShards || [],
       serverSizes,
+      fileIntegrity,
       ...(rtWarm ? { runtimeCacheReady: !!rtWarm.complete, runtimeCdn: rtWarm.cdn || null } : {}),
       verifiedAt: Date.now(),
       lastError: null,
     });
   } else {
+    const hasMismatch = (report.files || []).some((f) => f.integrityStatus === 'sha256_mismatch');
     await saveModelMeta(modelId, {
+      fileIntegrity,
       verifiedAt: null,
-      lastError: report.reason ? { code: 'verify-failed', message: report.reason } : null,
+      lastError: report.reason
+        ? {
+            code: 'verify-failed',
+            title: hasMismatch ? 'Checksum SHA-256 Tidak Cocok' : 'Verifikasi Integritas Gagal',
+            message: report.reason,
+            recovery:
+              'Klik "Hapus Sisa" atau "Hapus Model" lalu unduh ulang model ini saja. Model lain, profil suara, dan riwayat audio tetap aman.',
+          }
+        : null,
     });
   }
 

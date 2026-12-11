@@ -18,9 +18,10 @@ export class StreamAudioPlayer {
     this.loadChunk = loadChunk;
     this.onStateChange = onStateChange;
     this.ctx = null;
-    this.items = []; // [{ jobId, chunkIndex, storage, duration, pauseAfterMs, pcm16? }]
+    this.items = []; // [{ jobId, chunkIndex, storage, duration, pauseAfterMs, crossfadeMs, pcm16? }]
     this.nextIndexToSchedule = 0;
     this.nextStartTime = 0;
+    this._pendingIncomingXfSec = 0;
     this.activeSources = new Set();
     this.playing = false;
     this.finishedStream = false;
@@ -42,9 +43,11 @@ export class StreamAudioPlayer {
   /**
    * Registers a completed disk-backed chunk WITHOUT holding its Int16Array in RAM!
    */
-  pushChunkMeta({ jobId, chunkIndex, storage = null, duration = 0, pauseAfterMs = 200 }) {
-    this.items.push({ jobId, chunkIndex, storage, duration, pauseAfterMs, pcm16: null });
-    this.totalBufferedSec += Math.max(0, duration) + Math.max(0, pauseAfterMs) / 1000;
+  pushChunkMeta({ jobId, chunkIndex, storage = null, duration = 0, pauseAfterMs = 200, crossfadeMs = 0 }) {
+    const gapMs = Math.max(0, pauseAfterMs);
+    const xfMs = gapMs === 0 && crossfadeMs > 0 ? Math.min(crossfadeMs, Math.max(0, duration * 250)) : 0;
+    this.items.push({ jobId, chunkIndex, storage, duration, pauseAfterMs: gapMs, crossfadeMs: xfMs, pcm16: null });
+    this.totalBufferedSec += Math.max(0, duration) + gapMs / 1000 - xfMs / 1000;
     if (this.playing) {
       this._scheduleAvailable();
     }
@@ -55,11 +58,13 @@ export class StreamAudioPlayer {
    * Legacy fallback if called directly with an Int16Array without `loadChunk`:
    * enforces a strict sliding window so RAM never grows unboundedly.
    */
-  pushChunk(pcm16, pauseAfterMs = 200) {
+  pushChunk(pcm16, pauseAfterMs = 200, crossfadeMs = 0) {
     if (!pcm16 || pcm16.length === 0) return;
     const duration = pcm16.length / this.sampleRate;
-    this.items.push({ jobId: null, chunkIndex: this.items.length, storage: null, duration, pauseAfterMs, pcm16 });
-    this.totalBufferedSec += duration + Math.max(0, pauseAfterMs) / 1000;
+    const gapMs = Math.max(0, pauseAfterMs);
+    const xfMs = gapMs === 0 && crossfadeMs > 0 ? Math.min(crossfadeMs, duration * 250) : 0;
+    this.items.push({ jobId: null, chunkIndex: this.items.length, storage: null, duration, pauseAfterMs: gapMs, crossfadeMs: xfMs, pcm16 });
+    this.totalBufferedSec += duration + gapMs / 1000 - xfMs / 1000;
     // Drop old inline PCM references beyond sliding window
     const pruneBefore = Math.max(0, Math.min(this.nextIndexToSchedule, this.items.length - FALLBACK_MAX_INLINE_CHUNKS));
     for (let i = 0; i < pruneBefore; i++) {
@@ -101,6 +106,7 @@ export class StreamAudioPlayer {
   pause() {
     this.playing = false;
     this._sessionGen++;
+    this._pendingIncomingXfSec = 0;
     for (const src of this.activeSources) {
       try { src.onended = null; src.stop(); } catch { /* ignore */ }
     }
@@ -124,6 +130,7 @@ export class StreamAudioPlayer {
     }
     this.nextIndexToSchedule = 0;
     this.nextStartTime = 0;
+    this._pendingIncomingXfSec = 0;
     this._emit();
   }
 
@@ -156,13 +163,41 @@ export class StreamAudioPlayer {
         const ch = buf.getChannelData(0);
         for (let i = 0; i < pcm16.length; i++) ch[i] = pcm16[i] / 32768;
 
+        // QA-03: Smooth Web Audio gain envelope for continuation crossfades & anti-click joins
+        const inXfSec = Math.min(this._pendingIncomingXfSec, buf.duration * 0.25);
+        const gapSec = Math.max(0, item.pauseAfterMs) / 1000;
+        const outXfSec = gapSec === 0 && (item.crossfadeMs || 0) > 0
+          ? Math.min(item.crossfadeMs / 1000, buf.duration * 0.25)
+          : 0;
+
+        const now = this.ctx.currentTime;
+        const canOverlap = inXfSec > 0 && this.nextStartTime > now + 0.02 + inXfSec;
+        const startAt = canOverlap
+          ? this.nextStartTime - inXfSec
+          : Math.max(now + 0.02, this.nextStartTime);
+        const endAt = startAt + buf.duration;
+
+        const gainNode = this.ctx.createGain();
+        const fadeIn = canOverlap ? inXfSec : (inXfSec > 0 ? Math.min(0.005, inXfSec) : 0);
+        if (fadeIn > 0) {
+          gainNode.gain.setValueAtTime(0, startAt);
+          gainNode.gain.linearRampToValueAtTime(1, startAt + fadeIn);
+        } else {
+          gainNode.gain.setValueAtTime(1, startAt);
+        }
+        if (outXfSec > 0 && endAt - outXfSec > startAt + fadeIn) {
+          gainNode.gain.setValueAtTime(1, endAt - outXfSec);
+          gainNode.gain.linearRampToValueAtTime(0, endAt);
+        }
+
         const src = this.ctx.createBufferSource();
         src.buffer = buf;
-        src.connect(this.ctx.destination);
+        src.connect(gainNode);
+        gainNode.connect(this.ctx.destination);
 
-        const startAt = Math.max(this.ctx.currentTime + 0.02, this.nextStartTime);
         src.start(startAt);
-        this.nextStartTime = startAt + buf.duration + Math.max(0, item.pauseAfterMs) / 1000;
+        this.nextStartTime = endAt + gapSec;
+        this._pendingIncomingXfSec = outXfSec;
 
         this.activeSources.add(src);
         src.onended = () => {

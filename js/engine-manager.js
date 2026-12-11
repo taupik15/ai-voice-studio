@@ -78,6 +78,7 @@ export class EngineManager {
     // Active Promise rejectors so terminating a worker on Cancel NEVER leaves awaiting UI deadlocked (BUG-01, BUG-02, QA-05)
     this._omniInitReject = null;
     this._omniActiveReject = null;
+    this._omniReleaseResolve = null;
     this._decoderReject = null;
     this._encoderReject = null;
     this._asrReject = null;
@@ -168,17 +169,20 @@ export class EngineManager {
     }
     if (
       (engineId === 'all' || engineId === 'omnivoice') &&
-      (this.omniWorker || this._omniInitReject || this._omniActiveReject || this.runtimeStates['omnivoice-core'])
+      (this.omniWorker || this._omniInitReject || this._omniActiveReject || this._omniReleaseResolve || this.runtimeStates['omnivoice-core'])
     ) {
       const initRej = this._omniInitReject;
       const activeRej = this._omniActiveReject;
+      const relRes = this._omniReleaseResolve;
       this._omniInitReject = null;
       this._omniActiveReject = null;
+      this._omniReleaseResolve = null;
       try { this.omniWorker?.terminate(); } catch { /* ignore */ }
       this.omniWorker = null;
       this.omniReady = false;
       this.omniBackend = null;
       this._setRuntime('omnivoice-core', null);
+      if (relRes) relRes();
       if (initRej) initRej(this._abortError('Pemuatan OmniVoice dibatalkan oleh pengguna.'));
       if (activeRej) activeRej(this._abortError('Sintesis OmniVoice dibatalkan oleh pengguna.'));
     }
@@ -262,7 +266,10 @@ export class EngineManager {
         req.resolve(msg);
       } else if (msg.type === 'error') {
         this.exportPending.delete(msg.requestId);
-        req.reject(new Error(msg.message || 'Export worker gagal'));
+        const err = new Error(msg.message || 'Export worker gagal');
+        if (msg.code) err.code = msg.code;
+        if (msg.code === 'aborted') err.name = 'AbortError';
+        req.reject(err);
       }
     };
     w.onerror = (err) => {
@@ -342,7 +349,57 @@ export class EngineManager {
       { type: 'export-zip-job', jobId, chunksMeta, gains, sampleRate, format, partMinutes, splitMode, baseName, meta },
       { onProgress }
     );
-    return res.blob;
+    return {
+      blob: res.blob,
+      tempExportFile: res.tempExportFile || null,
+      usedOpfsStreaming: !!res.usedOpfsStreaming,
+      partCount: res.partCount || 1,
+    };
+  }
+
+  cancelExport() {
+    if (!this.exportWorker || this.exportPending.size === 0) return false;
+    const abortErr = this._abortError('Ekspor dibatalkan oleh pengguna.');
+    for (const [reqId, req] of this.exportPending.entries()) {
+      try {
+        this.exportWorker.postMessage({ type: 'cancel-export', targetRequestId: reqId });
+      } catch { /* ignore */ }
+      this.exportPending.delete(reqId);
+      req.reject(abortErr);
+    }
+    // Give worker a short window to close SyncAccessHandle & delete OPFS temp file, then clean up on lowMemory
+    const w = this.exportWorker;
+    setTimeout(() => {
+      if (this.exportWorker === w && this.exportPending.size === 0) {
+        try { w.postMessage({ type: 'cleanup-export-temp', tempExportFile: null }); } catch { /* ignore */ }
+        if (this.capabilities.lowMemory) {
+          setTimeout(() => {
+            if (this.exportWorker === w && this.exportPending.size === 0) this.unload('export');
+          }, 300);
+        }
+      }
+    }, 250);
+    return true;
+  }
+
+  async cleanupExportTemp(tempExportFile = null) {
+    if (this.exportWorker) {
+      try {
+        this.exportWorker.postMessage({ type: 'cleanup-export-temp', tempExportFile });
+        return;
+      } catch { /* fallback to direct OPFS cleanup */ }
+    }
+    if (typeof navigator !== 'undefined' && navigator.storage?.getDirectory) {
+      try {
+        const root = await navigator.storage.getDirectory();
+        if (tempExportFile) {
+          const dir = await root.getDirectoryHandle('studio-exports', { create: false });
+          await dir.removeEntry(tempExportFile);
+        } else {
+          await root.removeEntry('studio-exports', { recursive: true });
+        }
+      } catch { /* not present */ }
+    }
   }
 
   // ─── ArboTTS (Paradee-8M WASM SIMD + Multi-Worker Pool V3) ─────────────────
@@ -632,6 +689,7 @@ export class EngineManager {
           totalChunks,
           pcm16: res.pcm16,
           pauseAfterMs: res.pauseAfterMs,
+          crossfadeMs: 0,
           meta,
         });
 
@@ -664,8 +722,9 @@ export class EngineManager {
       }
     };
     const flushOrdered = () => {
-      flushChain = flushChain.then(_flushOrderedInner);
-      return flushChain;
+      const next = flushChain.then(_flushOrderedInner);
+      flushChain = next.catch(() => {});
+      return next;
     };
 
     try {
@@ -1134,8 +1193,10 @@ export class EngineManager {
           clearTimeout(timer);
           w.removeEventListener('message', onMsg);
           w.removeEventListener('error', onErr);
+          if (this._omniReleaseResolve === finish) this._omniReleaseResolve = null;
           resolve();
         };
+        this._omniReleaseResolve = finish;
         const onMsg = (e) => {
           if (e.data?.type === 'released') finish();
         };
@@ -1352,12 +1413,20 @@ export class EngineManager {
     };
 
     const computeJoinMeta = (chunk) => {
-      let gapMs = pauseMs;
-      let crossfadeMs = 0;
-      if (chunk.pauseAfter) gapMs = Math.round(chunk.pauseAfter * 1000);
-      else if (chunk.boundary === 'continuation') { gapMs = 60; crossfadeMs = 14; }
-      else if (chunk.boundary === 'paragraph') gapMs = Math.max(pauseMs, 480);
-      return { gapMs, crossfadeMs };
+      // QA-03: Explicit custom pause always wins without crossfade (including explicit 0 ms).
+      if (typeof chunk.pauseAfter === 'number' && Number.isFinite(chunk.pauseAfter) && chunk.pauseAfter >= 0) {
+        return { gapMs: Math.round(chunk.pauseAfter * 1000), crossfadeMs: 0 };
+      }
+      // Continuation: seamless 14 ms raised-cosine crossfade with 0 ms artificial dead silence.
+      if (chunk.boundary === 'continuation') {
+        return { gapMs: 0, crossfadeMs: 14 };
+      }
+      // Paragraph: preserve paragraph break (>= 480 ms).
+      if (chunk.boundary === 'paragraph') {
+        return { gapMs: Math.max(pauseMs, 480), crossfadeMs: 0 };
+      }
+      // Sentence: preserve configured sentence pause.
+      return { gapMs: Math.max(0, pauseMs), crossfadeMs: 0 };
     };
 
     const commitDecodedChunk = async (chunkIndex, pcm16, sampleRate = 24000) => {
@@ -1381,6 +1450,7 @@ export class EngineManager {
         totalChunks,
         pcm16,
         pauseAfterMs: gapMs,
+        crossfadeMs,
         meta,
       });
     };

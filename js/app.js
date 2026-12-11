@@ -18,6 +18,9 @@ import {
   getModelSpec,
   inspectModels,
   downloadModel,
+  updateModel,
+  isModelUpdating,
+  cleanupOrphanedStagedUpdates,
   verifyModel,
   cancelModelDownload,
   deleteModel,
@@ -370,6 +373,64 @@ async function triggerIndependentDownload(modelId) {
   } catch (err) {
     const info = classifyModelError(err);
     showToast(`${info.title}: ${info.message}`);
+    await refreshAllModelUI();
+    return false;
+  } finally {
+    releaseDownloadWakeLockIfIdle();
+  }
+}
+
+async function handleUpdateModel(modelId) {
+  const spec = getModelSpec(modelId);
+  if (!spec) return false;
+
+  const st = modelStates[modelId];
+  if (!st || !st.updateAvailable) {
+    showToast(`Tidak ada pembaruan tersedia untuk ${spec.shortName}.`);
+    return false;
+  }
+  if (isModelUpdating(modelId)) {
+    showToast(`Pembaruan ${spec.shortName} sudah sedang berjalan.`);
+    return false;
+  }
+  if (navigator.onLine === false) {
+    showToast('Perangkat sedang offline. Sambungkan internet untuk memperbarui model.');
+    return false;
+  }
+
+  const okSpace = await checkStorageBeforeBigDownload(modelId);
+  if (!okSpace) return false;
+
+  requestPersistentStorage().catch(() => {});
+  acquireDownloadWakeLock();
+  showToast(`Memulai pembaruan ${spec.shortName} (v${st.installedVersion} → v${st.catalogVersion})...`);
+
+  try {
+    const updPromise = updateModel(modelId, {
+      capabilities,
+      onProgress: (p) => {
+        syncProgressBars(modelId, p);
+        renderDownloadQueueBanner();
+      },
+      beforeActivate: async () => {
+        if (modelId === 'omnivoice-core') {
+          await engineManager.releaseOmniWorkerCleanly(0).catch(() => {});
+        }
+        engineManager.unloadModel(modelId);
+      },
+    });
+    await refreshAllModelUI();
+    await updPromise;
+    showToast(`${spec.shortName} berhasil diperbarui ke v${spec.version}!`);
+    await refreshAllModelUI();
+    return true;
+  } catch (err) {
+    const info = classifyModelError(err);
+    if (info.code === 'aborted') {
+      showToast(`Update ${spec.shortName} dibatalkan. Model lama tetap siap digunakan.`);
+    } else {
+      showToast(`Gagal memperbarui ${spec.shortName}: ${info.message}`);
+    }
     await refreshAllModelUI();
     return false;
   } finally {
@@ -782,8 +843,8 @@ async function executeJob(job, { autoPlay = true } = {}) {
   streamPlayer?.reset(24000);
   $('stream-play-row')?.classList.add('hidden');
 
-  // BUG-04: Pass ONLY lightweight metadata (~64 B/chunk) to disk-backed StreamAudioPlayer — zero PCM retained in RAM!
-  const handleChunkReady = ({ jobId, chunkIndex, totalChunks, pauseAfterMs, meta }) => {
+  // BUG-04 + QA-03: Pass ONLY lightweight metadata (~64 B/chunk) + crossfadeMs to disk-backed StreamAudioPlayer
+  const handleChunkReady = ({ jobId, chunkIndex, totalChunks, pauseAfterMs, crossfadeMs = 0, meta }) => {
     if (totalChunks > 1 && streamPlayer) {
       streamPlayer.pushChunkMeta({
         jobId,
@@ -791,6 +852,7 @@ async function executeJob(job, { autoPlay = true } = {}) {
         storage: meta?.storage || null,
         duration: meta?.duration || 0,
         pauseAfterMs,
+        crossfadeMs: meta?.crossfadeMs ?? crossfadeMs ?? 0,
       });
       $('stream-play-row')?.classList.remove('hidden');
     }
@@ -1612,21 +1674,39 @@ async function renderModelManagerView() {
 
     const fileRowsHtml = (st.files || [])
       .map((f) => {
-        const fBadge = f.corrupted
-          ? '<span class="badge red">Rusak</span>'
-          : f.verified || f.complete
-          ? '<span class="badge green">Lengkap</span>'
-          : f.verifiedBytes > 0
-          ? `<span class="badge amber">Sebagian (${f.doneParts}/${f.totalParts})</span>`
-          : '<span class="badge">Belum</span>';
+        const iStatus = f.integrityStatus || (f.corrupted ? 'corrupted' : f.complete ? 'size_structure_valid' : 'incomplete');
+        let fBadge;
+        let integrityNote = '';
+        if (iStatus === 'sha256_mismatch') {
+          fBadge = '<span class="badge red">SHA-256 Mismatch</span>';
+          integrityNote = ' • Checksum tidak cocok';
+        } else if (f.corrupted || iStatus === 'corrupted') {
+          fBadge = '<span class="badge red">Rusak</span>';
+        } else if (!f.complete && !f.verified) {
+          fBadge = f.verifiedBytes > 0
+            ? `<span class="badge amber">Belum Lengkap (${f.doneParts}/${f.totalParts})</span>`
+            : '<span class="badge">Belum Lengkap</span>';
+        } else if (iStatus === 'sha256_verified') {
+          fBadge = '<span class="badge green">SHA-256 Verified</span>';
+          integrityNote = f.sha256 ? ` • SHA-256 ${f.sha256.slice(0, 12)}…` : '';
+        } else if (iStatus === 'checksum_unavailable') {
+          fBadge = '<span class="badge green">Ukuran &amp; Struktur Valid</span>';
+          integrityNote = f.sha256
+            ? ` • Checksum resmi belum tersedia (Lokal ${f.sha256.slice(0, 10)}…)`
+            : ' • Checksum resmi belum tersedia';
+        } else {
+          fBadge = '<span class="badge green">Ukuran &amp; Struktur Valid</span>';
+          integrityNote = f.sha256SkippedReason
+            ? ` • ${f.sha256SkippedReason}`
+            : ' • Pemeriksaan ukuran & struktur';
+        }
         const chunkText = f.totalParts > 1 ? ` • Chunk ${f.doneParts}/${f.totalParts} (kurang ${f.missingParts})` : '';
-        const shaTag = f.sha256 ? ` • SHA-256 ${f.sha256.slice(0, 10)}…` : '';
         return `
           <div class="file-detail-item">
             <div>
               <div class="file-detail-name">${escapeHtml(f.name)}</div>
               <div class="file-detail-meta">
-                ${formatBytes(f.verifiedBytes)} / ${formatBytes(f.expectedBytes || f.actualBytes)} • ${escapeHtml(f.storage)}${escapeHtml(chunkText)}${escapeHtml(shaTag)}
+                ${formatBytes(f.verifiedBytes)} / ${formatBytes(f.expectedBytes || f.actualBytes)} • ${escapeHtml(f.storage)}${escapeHtml(chunkText)}${escapeHtml(integrityNote)}
                 ${f.reason ? ` • <span style="color:#fca5a5;">${escapeHtml(f.reason)}</span>` : ''}
               </div>
             </div>
@@ -1639,19 +1719,24 @@ async function renderModelManagerView() {
     const actionBtns = [];
     if (!st.compatible) {
       actionBtns.push(`<button class="btn btn-secondary btn-sm" disabled>Tidak Kompatibel</button>`);
+    } else if (st.updating) {
+      actionBtns.push(`<button class="btn btn-danger btn-sm" data-cancel-model="${escapeHtml(m.id)}">Batalkan Update</button>`);
     } else if (st.downloading) {
-      actionBtns.push(`<button class="btn btn-danger btn-sm" data-cancel-model="${m.id}">Batalkan Unduhan</button>`);
+      actionBtns.push(`<button class="btn btn-danger btn-sm" data-cancel-model="${escapeHtml(m.id)}">Batalkan Unduhan</button>`);
     } else {
       if (isModelUsable(st)) {
+        if (st.updateAvailable) {
+          actionBtns.push(`<button class="btn btn-primary btn-sm" data-update-model="${escapeHtml(m.id)}">Perbarui Model (v${escapeHtml(st.catalogVersion)})</button>`);
+        }
         if (m.id === 'arbo-paradee-8m' || m.id === 'omnivoice-core') {
           if (st.status === MODEL_STATUS.ACTIVE) {
-            actionBtns.push(`<button class="btn btn-secondary btn-sm" data-unload-model="${m.id}">Unload RAM/GPU</button>`);
+            actionBtns.push(`<button class="btn btn-secondary btn-sm" data-unload-model="${escapeHtml(m.id)}">Unload RAM/GPU</button>`);
           } else {
-            actionBtns.push(`<button class="btn btn-primary btn-sm" data-load-model="${m.id}">Muat ke RAM/GPU</button>`);
+            actionBtns.push(`<button class="btn ${st.updateAvailable ? 'btn-secondary' : 'btn-primary'} btn-sm" data-load-model="${escapeHtml(m.id)}">Muat ke RAM/GPU</button>`);
           }
         }
-        actionBtns.push(`<button class="btn btn-secondary btn-sm" data-verify-model="${m.id}">Verifikasi</button>`);
-        actionBtns.push(`<button class="btn btn-danger btn-sm" data-del-model="${m.id}">Hapus Model</button>`);
+        actionBtns.push(`<button class="btn btn-secondary btn-sm" data-verify-model="${escapeHtml(m.id)}">Verifikasi</button>`);
+        actionBtns.push(`<button class="btn btn-danger btn-sm" data-del-model="${escapeHtml(m.id)}">Hapus Model</button>`);
       } else {
         const dlLabel =
           st.status === MODEL_STATUS.PARTIAL || st.status === MODEL_STATUS.INCOMPLETE
@@ -1659,16 +1744,37 @@ async function renderModelManagerView() {
             : st.status === MODEL_STATUS.FAILED
             ? 'Coba Unduh Ulang'
             : 'Unduh Model';
-        actionBtns.push(`<button class="btn btn-primary btn-sm" data-dl-model="${m.id}">${dlLabel}</button>`);
+        actionBtns.push(`<button class="btn btn-primary btn-sm" data-dl-model="${escapeHtml(m.id)}">${dlLabel}</button>`);
         if (st.cachedBytes > 0 || st.partial) {
-          actionBtns.push(`<button class="btn btn-secondary btn-sm" data-verify-model="${m.id}">Verifikasi</button>`);
-          actionBtns.push(`<button class="btn btn-danger btn-sm" data-del-model="${m.id}">Hapus Sisa</button>`);
+          actionBtns.push(`<button class="btn btn-secondary btn-sm" data-verify-model="${escapeHtml(m.id)}">Verifikasi</button>`);
+          actionBtns.push(`<button class="btn btn-danger btn-sm" data-del-model="${escapeHtml(m.id)}">Hapus Sisa</button>`);
         }
       }
     }
 
+    const updStageBadge = st.updating
+      ? (st.updateProgress?.stage === 'installing'
+          ? '<span class="badge accent">Menginstal</span>'
+          : st.updateProgress?.stage === 'verifying'
+          ? '<span class="badge accent">Memverifikasi</span>'
+          : '<span class="badge accent">Mengunduh</span>')
+      : null;
+
+    const updateNoticeHtml = st.updateNotice && !st.updating
+      ? `<div class="notice ${st.updateNotice.state === 'updated' ? 'green' : st.updateNotice.state === 'cancelled' ? 'amber' : 'red'}" style="margin-top:8px;margin-bottom:10px;">
+           <strong>${st.updateNotice.state === 'updated' ? 'Berhasil diperbarui' : st.updateNotice.state === 'cancelled' ? 'Update dibatalkan' : 'Gagal diperbarui'}:</strong> ${escapeHtml(st.updateNotice.message || '')}
+           ${st.updateNotice.recovery ? `<div style="margin-top:3px;font-size:12px;">${escapeHtml(st.updateNotice.recovery)}</div>` : ''}
+         </div>`
+      : '';
+
+    const updateBannerHtml = st.updateAvailable && !st.updating
+      ? `<div class="notice amber" style="margin-top:8px;margin-bottom:10px;">
+           <strong>Update tersedia:</strong> Terpasang <code>v${escapeHtml(st.installedVersion)}</code> → Tersedia <code>v${escapeHtml(st.catalogVersion)}</code>. Model lama tetap aman selama pembaruan diunduh &amp; diverifikasi.
+         </div>`
+      : '';
+
     const errHtml =
-      st.lastError && st.status !== MODEL_STATUS.READY && st.status !== MODEL_STATUS.ACTIVE && !st.downloading
+      st.lastError && st.status !== MODEL_STATUS.READY && st.status !== MODEL_STATUS.ACTIVE && !st.downloading && !st.updating
         ? `<div class="notice red" style="margin-top:8px;margin-bottom:10px;">
              <strong>${escapeHtml(st.lastError.title || 'Catatan Integritas')}:</strong> ${escapeHtml(st.lastError.message || '')}
              ${st.lastError.recovery ? `<div style="margin-top:3px;font-size:12px;">${escapeHtml(st.lastError.recovery)}</div>` : ''}
@@ -1679,18 +1785,24 @@ async function renderModelManagerView() {
       ? `<div class="notice amber" style="margin-top:8px;margin-bottom:10px;">${escapeHtml(st.compatReason || '')}</div>`
       : '';
 
+    const versionLine = st.updateAvailable
+      ? `Terpasang v${escapeHtml(st.installedVersion)} → Tersedia v${escapeHtml(st.catalogVersion)}`
+      : `v${escapeHtml(st.installedVersion || m.version)}`;
+
     const card = document.createElement('div');
     card.className = 'model-card';
     card.innerHTML = `
       <div class="card-header" style="margin-bottom:6px;">
         <div>
           <div style="font-weight:700;font-size:15.5px;">${escapeHtml(m.name)}</div>
-          <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(m.category)} • ${escapeHtml(m.badge)} • v${escapeHtml(st.installedVersion || m.version)}${st.updateAvailable ? ` <span class="badge amber" style="margin-left:4px;">Update v${escapeHtml(st.catalogVersion)}</span>` : ''}</div>
+          <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(m.category)} • ${escapeHtml(m.badge)} • ${versionLine}${st.updateAvailable && !st.updating ? ` <span class="badge amber" style="margin-left:4px;">Update tersedia</span>` : ''}</div>
         </div>
-        ${renderStatusBadge(st.status, st.queued && !st.downloadProgress ? 'Antrean' : '')}
+        ${updStageBadge || renderStatusBadge(st.status, st.queued && !st.downloadProgress ? 'Antrean' : '')}
       </div>
       <p style="font-size:13px;color:var(--text-muted);margin:6px 0 10px;">${escapeHtml(m.description)}</p>
       ${compatHtml}
+      ${updateBannerHtml}
+      ${updateNoticeHtml}
       ${errHtml}
       <div class="model-meta-grid">
         <div class="meta-pill"><span>Penyimpanan Aktual</span><strong>${escapeHtml(sizeDisplay)}</strong></div>
@@ -1698,7 +1810,7 @@ async function renderModelManagerView() {
         <div class="meta-pill"><span>Format Storage</span><strong>${escapeHtml(storageText)}</strong></div>
         <div class="meta-pill"><span>Digunakan Oleh</span><strong>${escapeHtml(depsText)}</strong></div>
       </div>
-      <div class="progress-wrap ${st.downloading ? '' : 'hidden'}" id="dl-wrap-${m.id}" style="margin-bottom:10px;">
+      <div class="progress-wrap ${(st.downloading || st.updating) ? '' : 'hidden'}" id="dl-wrap-${escapeHtml(m.id)}" style="margin-bottom:10px;">
         <div class="progress-head">
           <span id="dl-detail-${m.id}">${escapeHtml(st.downloadProgress?.detail || 'Mengunduh...')}</span>
           <span id="dl-pct-${m.id}">${st.downloadProgress?.percent ?? 0}%</span>
@@ -2009,14 +2121,20 @@ async function init() {
     await clearQueueJobs(productionQueue.map((j) => j.id)).catch(() => {});
     renderQueue();
   });
-  $('queue-list').addEventListener('click', async (e) => {
-    const delId = e.target.getAttribute('data-qdel');
-    if (delId) {
-      productionQueue = productionQueue.filter((j) => j.id !== delId);
-      await deleteQueueJob(delId).catch(() => {});
-      renderQueue();
-    }
-  });
+  const queueListEl = $('queue-list');
+  if (queueListEl && !queueListEl.dataset.delegatedBound) {
+    queueListEl.dataset.delegatedBound = '1';
+    queueListEl.addEventListener('click', async (e) => {
+      const btn = e.target instanceof Element ? e.target.closest('button') : null;
+      if (!btn || !queueListEl.contains(btn)) return;
+      const delId = btn.getAttribute('data-qdel');
+      if (delId) {
+        productionQueue = productionQueue.filter((j) => j.id !== delId);
+        await deleteQueueJob(delId).catch(() => {});
+        renderQueue();
+      }
+    });
+  }
 
   const audioEl = $('audio-el');
   $('btn-play-pause').addEventListener('click', () => {
@@ -2078,7 +2196,11 @@ async function init() {
       triggerDownload(mp3Blob, `${safeName || 'ai-voice'}-${Date.now()}.mp3`);
       showToast('Export MP3 selesai!');
     } catch (err) {
-      showToast(`Export MP3 gagal: ${err.message}`);
+      if (err?.code === 'aborted' || err?.name === 'AbortError') {
+        showToast('Ekspor MP3 dibatalkan.');
+      } else {
+        showToast(`Export MP3 gagal: ${err.message}`);
+      }
     } finally {
       isExporting = false;
       $('btn-dl-mp3').disabled = false;
@@ -2086,16 +2208,41 @@ async function init() {
     }
   });
 
+  $('btn-cancel-export')?.addEventListener('click', () => {
+    if (!isExporting) return;
+    engineManager.cancelExport();
+    showToast('Membatalkan ekspor...');
+  });
+
   $('btn-dl-zip').addEventListener('click', async () => {
     if (!currentAudio?.jobId || !currentAudio?.chunksMeta?.length || isExporting) return;
-    isExporting = true;
-    $('btn-dl-zip').disabled = true;
     const fmt = prefs.exportZipFormat === 'wav' ? 'wav' : 'mp3';
     const splitMode = prefs.exportSplitMode && prefs.exportSplitMode !== 'none' ? prefs.exportSplitMode : '5m';
+
+    // QA-07B: Warn on low-memory devices before exporting very large uncompressed WAV ZIP archives
+    if (fmt === 'wav') {
+      const estWavBytes = (currentAudio.chunksMeta || []).reduce((s, c) => s + (c.samples || 0) * 2 + 44, 0);
+      if (capabilities?.lowMemory && estWavBytes > 60 * 1024 * 1024) {
+        const proceed = window.confirm(
+          `Ukuran total arsip ZIP WAV diperkirakan sekitar ${formatBytes(estWavBytes)}.
+` +
+          `Di perangkat RAM terbatas / iPhone Safari, format ZIP MP3 jauh lebih ringan dan cepat.
+
+` +
+          `Tetap lanjutkan ekspor ZIP WAV dengan mode streaming hemat RAM?`
+        );
+        if (!proceed) return;
+      }
+    }
+
+    isExporting = true;
+    $('btn-dl-zip').disabled = true;
+    $('btn-dl-mp3').disabled = true;
     setExportProgress(true, `Mengemas bagian ${fmt.toUpperCase()} ke arsip ZIP...`, 5);
+    let tempExportFile = null;
     try {
       const safeName = currentAudio.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28) || 'ai-voice';
-      const zipBlob = await engineManager.exportSplitZipFromJob({
+      const zipRes = await engineManager.exportSplitZipFromJob({
         jobId: currentAudio.jobId,
         chunksMeta: currentAudio.chunksMeta,
         sampleRate: currentAudio.sampleRate,
@@ -2106,51 +2253,72 @@ async function init() {
         meta: { title: currentAudio.title, artist: 'AI Voice Studio' },
         onProgress: (pct, det) => setExportProgress(true, det, pct),
       });
-      triggerDownload(zipBlob, `${safeName}-parts-${Date.now()}.zip`);
-      showToast('Arsip ZIP per bagian selesai diunduh!');
+      tempExportFile = zipRes.tempExportFile || null;
+      triggerDownload(zipRes.blob, `${safeName}-parts-${Date.now()}.zip`);
+      if (tempExportFile) {
+        const toClean = tempExportFile;
+        setTimeout(() => {
+          engineManager.cleanupExportTemp(toClean).catch(() => {});
+        }, 15000);
+      }
+      showToast(`Arsip ZIP (${zipRes.partCount || 1} bagian ${fmt.toUpperCase()}) selesai diunduh!`);
     } catch (err) {
-      showToast(`Export ZIP gagal: ${err.message}`);
+      if (tempExportFile) {
+        engineManager.cleanupExportTemp(tempExportFile).catch(() => {});
+      }
+      if (err?.code === 'aborted' || err?.name === 'AbortError') {
+        showToast('Ekspor ZIP dibatalkan.');
+      } else {
+        showToast(`Export ZIP gagal: ${err.message}`);
+      }
     } finally {
       isExporting = false;
       $('btn-dl-zip').disabled = false;
+      $('btn-dl-mp3').disabled = false;
       setExportProgress(false);
     }
   });
 
-  $('history-list').addEventListener('click', async (e) => {
-    const playId = e.target.getAttribute('data-hplay');
-    const renameId = e.target.getAttribute('data-hrename');
-    const delId = e.target.getAttribute('data-hdel');
-    if (playId) {
-      const item = audioHistory.find((x) => x.id === playId);
-      if (item) {
-        const payload = await getAudioHistoryPayload(item.id);
-        if (!payload) {
-          showToast('Data audio tidak ditemukan di penyimpanan lokal.');
-          return;
+  const historyListEl = $('history-list');
+  if (historyListEl && !historyListEl.dataset.delegatedBound) {
+    historyListEl.dataset.delegatedBound = '1';
+    historyListEl.addEventListener('click', async (e) => {
+      const btn = e.target instanceof Element ? e.target.closest('button') : null;
+      if (!btn || !historyListEl.contains(btn)) return;
+      const playId = btn.getAttribute('data-hplay');
+      const renameId = btn.getAttribute('data-hrename');
+      const delId = btn.getAttribute('data-hdel');
+      if (playId) {
+        const item = audioHistory.find((x) => x.id === playId);
+        if (item) {
+          const payload = await getAudioHistoryPayload(item.id);
+          if (!payload) {
+            showToast('Data audio tidak ditemukan di penyimpanan lokal.');
+            return;
+          }
+          loadAudioIntoPlayer({
+            ...item,
+            wavBlob: payload.wavBlob || null,
+            pcm16: payload.pcm16 || null,
+            sampleRate: payload.sampleRate || item.sampleRate || 24000,
+            autoPlay: true,
+          });
         }
-        loadAudioIntoPlayer({
-          ...item,
-          wavBlob: payload.wavBlob || null,
-          pcm16: payload.pcm16 || null,
-          sampleRate: payload.sampleRate || item.sampleRate || 24000,
-          autoPlay: true,
-        });
-      }
-    } else if (renameId) {
-      const item = audioHistory.find((x) => x.id === renameId);
-      if (!item) return;
-      const next = window.prompt('Ubah nama audio:', item.title);
-      if (next && next.trim()) {
-        await renameAudioHistoryItem(renameId, next.trim());
+      } else if (renameId) {
+        const item = audioHistory.find((x) => x.id === renameId);
+        if (!item) return;
+        const next = window.prompt('Ubah nama audio:', item.title);
+        if (next && next.trim()) {
+          await renameAudioHistoryItem(renameId, next.trim());
+          await refreshHistoryFromDb();
+          showToast('Nama audio diperbarui.');
+        }
+      } else if (delId) {
+        await deleteAudioHistoryItem(delId);
         await refreshHistoryFromDb();
-        showToast('Nama audio diperbarui.');
       }
-    } else if (delId) {
-      await deleteAudioHistoryItem(delId);
-      await refreshHistoryFromDb();
-    }
-  });
+    });
+  }
   $('btn-clear-history').addEventListener('click', async () => {
     if (!window.confirm('Hapus seluruh riwayat audio tersimpan?')) return;
     await clearAudioHistory();
@@ -2289,26 +2457,33 @@ async function init() {
   perfModal.wire();
   $('btn-unload-ram').addEventListener('click', () => handleUnloadModel('all'));
 
-  $('model-manager-list').addEventListener('click', async (e) => {
-    const btn = e.target.closest('button');
-    if (!btn) return;
-    const dlId = btn.getAttribute('data-dl-model');
-    const cancelId = btn.getAttribute('data-cancel-model');
-    const verifyId = btn.getAttribute('data-verify-model');
-    const loadId = btn.getAttribute('data-load-model');
-    const unloadId = btn.getAttribute('data-unload-model');
-    const delId = btn.getAttribute('data-del-model');
+  const modelListEl = $('model-manager-list');
+  if (modelListEl && !modelListEl.dataset.delegatedBound) {
+    modelListEl.dataset.delegatedBound = '1';
+    modelListEl.addEventListener('click', async (e) => {
+      const btn = e.target instanceof Element ? e.target.closest('button') : null;
+      if (!btn || !modelListEl.contains(btn)) return;
+      const dlId = btn.getAttribute('data-dl-model');
+      const updateId = btn.getAttribute('data-update-model');
+      const cancelId = btn.getAttribute('data-cancel-model');
+      const verifyId = btn.getAttribute('data-verify-model');
+      const loadId = btn.getAttribute('data-load-model');
+      const unloadId = btn.getAttribute('data-unload-model');
+      const delId = btn.getAttribute('data-del-model');
 
-    if (dlId) triggerIndependentDownload(dlId);
-    else if (cancelId) {
-      cancelModelDownload(cancelId);
-      showToast('Unduhan dibatalkan.');
-      refreshAllModelUI();
-    } else if (verifyId) await handleVerifyModel(verifyId);
-    else if (loadId) await handleLoadModelIntoRam(loadId);
-    else if (unloadId) handleUnloadModel(unloadId);
-    else if (delId) await handleDeleteModel(delId);
-  });
+      if (dlId) triggerIndependentDownload(dlId);
+      else if (updateId) await handleUpdateModel(updateId);
+      else if (cancelId) {
+        const wasUpd = isModelUpdating(cancelId);
+        cancelModelDownload(cancelId);
+        showToast(wasUpd ? 'Update dibatalkan.' : 'Unduhan dibatalkan.');
+        refreshAllModelUI();
+      } else if (verifyId) await handleVerifyModel(verifyId);
+      else if (loadId) await handleLoadModelIntoRam(loadId);
+      else if (unloadId) handleUnloadModel(unloadId);
+      else if (delId) await handleDeleteModel(delId);
+    });
+  }
 
   try {
     const [caps, voices, hist, savedQueue] = await Promise.all([
@@ -2330,14 +2505,16 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.5';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.5.5';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.5';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.5.5';
     }
 
     perfModal?.syncUI();
+    cleanupOrphanedStagedUpdates().catch(() => {});
+    engineManager.cleanupExportTemp(null).catch(() => {});
     await refreshAllModelUI();
     await refreshResumableJobBanner();
     pruneStaleJobStores().catch(() => {});

@@ -48,6 +48,16 @@ export const STATUS_META = {
   [MODEL_STATUS.FAILED]: { label: 'Gagal', badgeClass: 'red' },
 };
 
+/** Standardized per-file integrity states (QA-02: never mislabel size-only checks as SHA-256 verified). */
+export const INTEGRITY_STATUS = {
+  SHA256_VERIFIED: 'sha256_verified',
+  SIZE_STRUCTURE_VALID: 'size_structure_valid',
+  SHA256_MISMATCH: 'sha256_mismatch',
+  CHECKSUM_UNAVAILABLE: 'checksum_unavailable',
+  INCOMPLETE: 'incomplete',
+  CORRUPTED: 'corrupted',
+};
+
 /**
  * Component definitions (exact 4 managed components; Acoustic Fast shares arbo-paradee-8m).
  */
@@ -80,7 +90,7 @@ export const MODEL_CATALOG = [
         storage: 'idb',
         expectedMinBytes: 8500000,
         expectedBytes: 9035000,
-        checksum: null,
+        sha256: null, // Belum dipin: tunggu verifikasi hash resmi dari commit terkunci ARBO-TEAM/arbotts-demo
         urls: [
           'https://cdn.jsdelivr.net/gh/ARBO-TEAM/arbotts-demo@main/models/arbo_paradee_8m.onnx',
           'https://raw.githubusercontent.com/ARBO-TEAM/arbotts-demo/main/models/arbo_paradee_8m.onnx',
@@ -94,7 +104,7 @@ export const MODEL_CATALOG = [
         storage: 'idb',
         expectedMinBytes: 500,
         expectedBytes: 4345,
-        checksum: null,
+        sha256: null, // Belum dipin: tunggu verifikasi hash resmi dari commit terkunci ARBO-TEAM/arbotts-demo
         urls: [
           'https://cdn.jsdelivr.net/gh/ARBO-TEAM/arbotts-demo@main/models/vocab.json',
           'https://raw.githubusercontent.com/ARBO-TEAM/arbotts-demo/main/models/vocab.json',
@@ -134,6 +144,7 @@ export const MODEL_CATALOG = [
           storage: 'manifest-cache',
           cacheName: CACHE_NAMES.MANIFESTS,
           expectedMinBytes: 100,
+          sha256: null,
         },
         {
           id: 'tokenizer.json',
@@ -144,6 +155,7 @@ export const MODEL_CATALOG = [
           storage: 'cache',
           cacheName: CACHE_NAMES.TOKENIZER,
           expectedMinBytes: 1000000,
+          sha256: null,
         },
         {
           id: 'engine/omnivoice-f16.json',
@@ -154,6 +166,7 @@ export const MODEL_CATALOG = [
           storage: 'manifest-cache',
           cacheName: CACHE_NAMES.MANIFESTS,
           expectedMinBytes: 500,
+          sha256: null,
         },
         {
           id: 'engine/decoder-f32.json',
@@ -164,6 +177,7 @@ export const MODEL_CATALOG = [
           storage: 'manifest-cache',
           cacheName: CACHE_NAMES.MANIFESTS,
           expectedMinBytes: 500,
+          sha256: null,
         },
         {
           id: 'engine/omnivoice-f16.bin',
@@ -174,6 +188,7 @@ export const MODEL_CATALOG = [
           storage: 'opfs-or-cache',
           cacheName: CACHE_NAMES.OMNIVOICE,
           expectedMinBytes: 400000000,
+          sha256: null,
         },
         {
           id: 'engine/decoder-f32.bin',
@@ -184,6 +199,7 @@ export const MODEL_CATALOG = [
           storage: 'opfs-or-cache',
           cacheName: CACHE_NAMES.OMNIVOICE,
           expectedMinBytes: 50000000,
+          sha256: null,
         },
       ],
       onnx: [
@@ -196,6 +212,7 @@ export const MODEL_CATALOG = [
           storage: 'manifest-cache',
           cacheName: CACHE_NAMES.MANIFESTS,
           expectedMinBytes: 100,
+          sha256: null,
         },
         {
           id: 'tokenizer.json',
@@ -206,6 +223,7 @@ export const MODEL_CATALOG = [
           storage: 'cache',
           cacheName: CACHE_NAMES.TOKENIZER,
           expectedMinBytes: 1000000,
+          sha256: null,
         },
         {
           id: 'omnivoice-main-manifest.json',
@@ -217,6 +235,7 @@ export const MODEL_CATALOG = [
           cacheName: CACHE_NAMES.MANIFESTS,
           expectedMinBytes: 10,
           expandsShards: true,
+          sha256: null,
         },
         {
           id: 'omnivoice-main-split.onnx',
@@ -226,6 +245,7 @@ export const MODEL_CATALOG = [
           storage: 'cache',
           cacheName: CACHE_NAMES.OMNIVOICE,
           expectedMinBytes: 10000,
+          sha256: null,
         },
         {
           id: 'omnivoice-decoder.onnx',
@@ -235,6 +255,7 @@ export const MODEL_CATALOG = [
           storage: 'cache',
           cacheName: CACHE_NAMES.OMNIVOICE,
           expectedMinBytes: 10000000,
+          sha256: null,
         },
       ],
     },
@@ -272,6 +293,7 @@ export const MODEL_CATALOG = [
           storage: 'manifest-cache',
           cacheName: CACHE_NAMES.MANIFESTS,
           expectedMinBytes: 500,
+          sha256: null,
         },
         {
           id: 'engine/encoder-f32.bin',
@@ -282,6 +304,7 @@ export const MODEL_CATALOG = [
           storage: 'opfs-or-cache',
           cacheName: CACHE_NAMES.OMNIVOICE,
           expectedMinBytes: 300000000,
+          sha256: null,
         },
       ],
       onnx: [
@@ -293,6 +316,7 @@ export const MODEL_CATALOG = [
           storage: 'cache',
           cacheName: CACHE_NAMES.OMNIVOICE,
           expectedMinBytes: 300000000,
+          sha256: null,
         },
       ],
     },
@@ -329,6 +353,7 @@ export const MODEL_CATALOG = [
           storage: 'manifest-cache',
           cacheName: CACHE_NAMES.MANIFESTS,
           expectedMinBytes: 500,
+          sha256: null,
         },
         {
           id: 'engine/whisper-i8.bin',
@@ -339,6 +364,7 @@ export const MODEL_CATALOG = [
           storage: 'opfs-or-cache',
           cacheName: CACHE_NAMES.ASR,
           expectedMinBytes: 400000000,
+          sha256: null,
         },
       ],
     },
@@ -466,6 +492,7 @@ export function getComponentFiles(modelId, packageKey, dynamicShardNames = []) {
           storage: 'cache',
           cacheName: CACHE_NAMES.OMNIVOICE,
           expectedMinBytes: 1024,
+          sha256: null,
         });
       }
     }
