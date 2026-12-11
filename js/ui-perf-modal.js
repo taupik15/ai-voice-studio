@@ -32,7 +32,7 @@ export function createPerfModalController({
         splitPref === '10m' ? 'Per 10 mnt' :
         splitPref === 'paragraph' ? 'Per Paragraf' :
         'Per 5 mnt';
-      zipBtn.textContent = `Export ZIP (${modeLabel} · ${fmt})`;
+      zipBtn.textContent = `Ekspor ZIP (${modeLabel} · ${fmt})`;
     }
   }
 
@@ -182,7 +182,7 @@ export function createPerfModalController({
     $('pref-export-split')?.addEventListener('change', (e) => {
       setPrefs(savePrefs({ exportSplitMode: e.target.value }));
       updateZipExportButtonUI();
-      showToast('Pengaturan potong hasil export diperbarui.');
+      showToast('Pengaturan bagi hasil ekspor diperbarui.');
     });
     $('pref-export-zip-format')?.addEventListener('change', (e) => {
       setPrefs(savePrefs({ exportZipFormat: e.target.value }));
@@ -192,7 +192,7 @@ export function createPerfModalController({
     $('btn-reset-perf-prefs')?.addEventListener('click', async () => {
       setPrefs(resetPerfPrefs());
       syncUI();
-      await resetGpuWorkerNotice('Pengaturan performa dikembalikan ke bawaan perangkat.');
+      await resetGpuWorkerNotice('Pengaturan performa dikembalikan ke bawaan.');
     });
   }
 

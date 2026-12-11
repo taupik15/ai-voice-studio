@@ -42,7 +42,7 @@ export function createVoicesController({
     $('vs-omni-opts')?.classList.remove('hidden');
     $('vs-arbo-opts')?.classList.add('hidden');
     $('vs-ref-text-wrap')?.classList.add('hidden');
-    if ($('btn-save-studio-voice')) $('btn-save-studio-voice').textContent = 'Simpan Profil Suara';
+    if ($('btn-save-studio-voice')) $('btn-save-studio-voice').textContent = 'Simpan Profil';
     $('btn-cancel-edit-voice')?.classList.add('hidden');
   }
 
@@ -106,30 +106,33 @@ export function createVoicesController({
     const savedGrid = $('saved-voices-grid');
     if (savedGrid) {
       if (savedVoices.length === 0) {
-        savedGrid.innerHTML =
-          '<p style="font-size:13px;color:var(--text-muted);margin:0;">Belum ada profil suara pribadi. Buat di Voice Studio di atas, di tab Voice Cloning, atau impor dari file backup JSON.</p>';
+        savedGrid.innerHTML = `
+          <div class="empty-state">
+            <div class="empty-state-title">Belum ada profil suara pribadi</div>
+            <div>Buat profil baru di atas, melalui tab Cloning, atau impor dari file JSON.</div>
+          </div>`;
       } else {
         savedGrid.innerHTML = '';
         for (const pv of savedVoices) {
-          const tag = pv.kind === 'neural-clone' ? 'Neural Clone' : pv.kind === 'acoustic-clone' ? 'Acoustic Clone' : 'Voice Studio';
+          const tag = pv.kind === 'neural-clone' ? 'Neural Clone' : pv.kind === 'acoustic-clone' ? 'Acoustic Fast' : 'Profil Studio';
           const engLabel = pv.engine === 'omnivoice' ? 'OmniVoice Pro' : 'ArboTTS Fast';
           const safeId = escapeHtml(pv.id);
           const card = document.createElement('div');
           card.className = 'voice-card';
           card.innerHTML = `
             <div class="voice-card-top">
-              <div>
+              <div style="min-width:0;">
                 <div class="voice-name">★ ${escapeHtml(pv.name)}</div>
-                <div style="font-size:12px;color:var(--text-dim);">${escapeHtml(engLabel)} • Kecepatan ${Number(pv.defaultSpeed || 1).toFixed(2)}x</div>
+                <div class="voice-meta">${escapeHtml(engLabel)} • Kecepatan ${Number(pv.defaultSpeed || 1).toFixed(2)}x</div>
               </div>
               <span class="badge ${pv.kind === 'neural-clone' ? 'accent' : 'green'}">${escapeHtml(tag)}</span>
             </div>
             <p class="voice-desc">${escapeHtml(pv.description || pv.refText || pv.instruct || 'Profil suara tersimpan lokal.')}</p>
             <div class="btn-row" style="margin-top:auto;">
-              <button class="btn btn-primary btn-sm" data-svuse="${safeId}">Pakai Suara</button>
-              <button class="btn btn-secondary btn-sm" data-svpreview="${safeId}">Preview</button>
-              <button class="btn btn-secondary btn-sm" data-svedit="${safeId}">Edit</button>
-              <button class="btn btn-danger btn-sm" data-svdel="${safeId}">Hapus</button>
+              <button type="button" class="btn btn-primary btn-sm" data-svuse="${safeId}">Pakai</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-svpreview="${safeId}">Coba</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-svedit="${safeId}">Ubah</button>
+              <button type="button" class="btn btn-danger btn-sm" data-svdel="${safeId}">Hapus</button>
             </div>
           `;
           savedGrid.appendChild(card);
@@ -164,16 +167,16 @@ export function createVoicesController({
       const safeEng = escapeHtml(v.engine);
       card.innerHTML = `
         <div class="voice-card-top">
-          <div>
+          <div style="min-width:0;">
             <div class="voice-name">${escapeHtml(v.name)}</div>
-            <div style="font-size:12px;color:var(--text-dim);">${escapeHtml(v.engineLabel)}</div>
+            <div class="voice-meta">${escapeHtml(v.engineLabel)}</div>
           </div>
-          <span class="badge ${v.gender === 'male' ? 'accent' : 'green'}">${escapeHtml(genderBadge)}</span>
+          <span class="badge no-dot ${v.gender === 'male' ? 'accent' : 'green'}">${escapeHtml(genderBadge)}</span>
         </div>
         <p class="voice-desc">${escapeHtml(v.desc)}</p>
         <div class="btn-row" style="margin-top:auto;">
-          <button class="btn btn-primary btn-sm" data-vuse="${safeId}" data-vengine="${safeEng}">Pakai Suara</button>
-          <button class="btn btn-secondary btn-sm" data-vpreview="${safeId}" data-vengine="${safeEng}">Preview</button>
+          <button type="button" class="btn btn-primary btn-sm" data-vuse="${safeId}" data-vengine="${safeEng}">Pakai</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-vpreview="${safeId}" data-vengine="${safeEng}">Coba</button>
         </div>
       `;
       grid.appendChild(card);
@@ -273,12 +276,12 @@ export function createVoicesController({
     $('btn-export-voices')?.addEventListener('click', () => {
       const list = getSavedVoices();
       if (!list || list.length === 0) {
-        return showToast('Belum ada profil suara pribadi untuk dibackup.');
+        return showToast('Belum ada profil suara untuk dicadangkan.');
       }
       const json = serializeVoiceProfilesForBackup(list);
       const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
       triggerDownload(blob, `ai-voice-studio-profiles-${new Date().toISOString().slice(0, 10)}.json`);
-      showToast(`Backup ${list.length} profil suara berhasil diunduh.`);
+      showToast(`Cadangan ${list.length} profil suara berhasil diunduh.`);
     });
 
     const importInput = $('input-import-voices');
@@ -326,10 +329,10 @@ export function createVoicesController({
         selectEngine(p.engine, p.id);
         switchView('tts');
         handleGenerate({
-          text: 'Halo, ini adalah preview profil suara pribadi saya di AI Voice Studio.',
+          text: 'Halo, ini adalah contoh profil suara pribadi di AI Voice Studio.',
           engine: p.engine,
           savedProfile: p,
-          title: `Preview • ${p.name}`,
+          title: `Coba Suara • ${p.name}`,
         });
       } else if (editId) {
         const p = savedVoices.find((v) => v.id === editId);
@@ -347,8 +350,7 @@ export function createVoicesController({
       btn.addEventListener('click', () => {
         voiceFilter = btn.getAttribute('data-vfilter');
         document.querySelectorAll('[data-vfilter]').forEach((b) => {
-          b.style.borderColor = b === btn ? 'var(--accent)' : '';
-          b.style.color = b === btn ? 'var(--text)' : '';
+          b.classList.toggle('active', b === btn);
         });
         render();
       });
@@ -370,7 +372,7 @@ export function createVoicesController({
         handleGenerate({
           text: 'Halo, ini adalah contoh suara dari AI Voice Studio.',
           engine: eng,
-          title: 'Preview Library',
+          title: 'Coba Suara',
         });
       }
     });

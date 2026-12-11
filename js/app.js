@@ -203,7 +203,10 @@ function switchView(viewId) {
   if (target) target.classList.remove('hidden');
 
   document.querySelectorAll('[data-view]').forEach((btn) => {
-    btn.classList.toggle('active', btn.getAttribute('data-view') === viewId);
+    const isActive = btn.getAttribute('data-view') === viewId;
+    btn.classList.toggle('active', isActive);
+    if (isActive) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
   });
 
   if (viewId === 'settings') refreshAllModelUI();
@@ -221,7 +224,7 @@ function updateNetworkStatusUI() {
   if (capabilities) capabilities.isOnline = online;
   const sideNet = $('sidebar-net-status');
   if (sideNet) {
-    sideNet.textContent = online ? 'Status jaringan: Online' : 'Mode Offline (Model lokal tetap tersedia)';
+    sideNet.textContent = online ? 'Jaringan: Online' : 'Mode Offline (Model lokal siap)';
     sideNet.style.color = online ? 'var(--text-dim)' : '#fbbf24';
   }
   const mobOff = $('mobile-offline-pill');
@@ -648,7 +651,7 @@ function buildInlineEngineButtons(modelId, engineId, st) {
 
   if (isModelUsable(st)) {
     if (st.status === MODEL_STATUS.ACTIVE) {
-      btns.push(`<button type="button" class="btn btn-secondary btn-xs" data-tts-unload="${modelId}">Unload RAM</button>`);
+      btns.push(`<button type="button" class="btn btn-secondary btn-xs" data-tts-unload="${modelId}">Lepas Memori</button>`);
     } else {
       btns.push(`<button type="button" class="btn btn-primary btn-xs" data-tts-use="${modelId}" data-tts-eng="${engineId}">Gunakan</button>`);
     }
@@ -715,7 +718,7 @@ function updateEngineStatusUI() {
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
         <div>
           <strong>${escapeHtml(spec.shortName)} ${escapeHtml(curSt.statusMeta.label)}.</strong>
-          Unduh model terlebih dahulu sebelum generate audio (tidak akan menjalankan AI saat mengunduh).
+          Unduh model terlebih dahulu sebelum membuat audio.
         </div>
         <div class="btn-row">
           <button type="button" class="btn btn-primary btn-xs" data-tts-dl="${curModelId}">${escapeHtml(btnLabel)}</button>
@@ -731,11 +734,31 @@ function updateEngineStatusUI() {
 
 // ─── TTS Synthesis & Production Queue ───────────────────────────────────────
 
-function setProgress(visible, detail = '', percent = null) {
+function setProgress(visible, detail = '', percent = null, extra = null) {
   const wrap = $('tts-progress');
   wrap.classList.toggle('hidden', !visible);
-  if (!visible) return;
+  if (!visible) {
+    const etaEl = $('tts-progress-eta');
+    if (etaEl) {
+      etaEl.textContent = '';
+      etaEl.classList.add('hidden');
+    }
+    return;
+  }
   $('tts-progress-detail').textContent = detail;
+  const etaEl = $('tts-progress-eta');
+  if (etaEl) {
+    const etaSec = extra?.etaSec;
+    if (etaSec && Number.isFinite(etaSec) && etaSec > 1) {
+      const m = Math.floor(etaSec / 60);
+      const s = Math.round(etaSec % 60);
+      etaEl.textContent = m > 0 ? `Sisa ~${m}m ${s}d` : `Sisa ~${s} dtk`;
+      etaEl.classList.remove('hidden');
+    } else {
+      etaEl.textContent = '';
+      etaEl.classList.add('hidden');
+    }
+  }
   if (percent !== null && Number.isFinite(percent)) {
     $('tts-progress-pct').textContent = `${percent}%`;
     $('tts-progress-bar').style.width = `${Math.max(4, percent)}%`;
@@ -874,7 +897,7 @@ async function executeJob(job, { autoPlay = true } = {}) {
       perfPrefs: prefs,
       resumeJob: job.resumeJob || null,
       onChunkReady: handleChunkReady,
-      onProgress: (p) => setProgress(true, p.detail, p.percent),
+      onProgress: (p) => setProgress(true, p.detail, p.percent, p),
     });
   } else {
     result = await engineManager.synthesizeOmniVoice({
@@ -900,7 +923,7 @@ async function executeJob(job, { autoPlay = true } = {}) {
           await saveVoiceProfile(existing).catch(() => {});
         }
       },
-      onProgress: (p) => setProgress(true, p.detail, p.percent),
+      onProgress: (p) => setProgress(true, p.detail, p.percent, p),
     });
   }
 
@@ -1002,29 +1025,43 @@ async function handleGenerate(overrides = {}) {
 function renderQueue() {
   const card = $('queue-card');
   const list = $('queue-list');
+  const runBtn = $('btn-run-queue');
+  const clearBtn = $('btn-clear-queue');
   $('queue-count').textContent = String(productionQueue.length);
 
+  if (!card || !list) return;
+  card.classList.remove('hidden');
+
   if (productionQueue.length === 0) {
-    card.classList.add('hidden');
+    if (runBtn) runBtn.disabled = true;
+    if (clearBtn) clearBtn.classList.add('hidden');
+    list.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-state-title">Antrean masih kosong</div>
+        <div>Tekan <strong>Tambah ke Antrean</strong> untuk memproses beberapa naskah secara berurutan.</div>
+      </div>`;
     return;
   }
-  card.classList.remove('hidden');
+
+  const hasPending = productionQueue.some((j) => j.status !== 'done');
+  if (runBtn) runBtn.disabled = isGenerating || !hasPending;
+  if (clearBtn) clearBtn.classList.remove('hidden');
   list.innerHTML = '';
 
   for (const job of productionQueue) {
     const badgeClass = job.status === 'done' ? 'green' : job.status === 'running' ? 'accent' : job.status === 'error' ? 'red' : '';
-    const statusLabel = job.status === 'done' ? 'Selesai' : job.status === 'running' ? 'Diproses...' : job.status === 'error' ? 'Gagal' : 'Menunggu';
+    const statusLabel = job.status === 'done' ? 'Selesai' : job.status === 'running' ? 'Sedang Diproses' : job.status === 'error' ? 'Gagal' : 'Menunggu';
 
     const row = document.createElement('div');
     row.className = 'queue-item';
     row.innerHTML = `
-      <div style="min-width:0;">
+      <div class="item-main">
         <div class="history-text">${escapeHtml(job.text)}</div>
         <div class="history-sub">${escapeHtml(job.title)}</div>
       </div>
       <div class="btn-row">
         <span class="badge ${badgeClass}">${statusLabel}</span>
-        ${job.status !== 'running' ? `<button class="chip" data-qdel="${escapeHtml(job.id)}">✕</button>` : ''}
+        ${job.status !== 'running' ? `<button type="button" class="btn btn-ghost btn-xs" data-qdel="${escapeHtml(job.id)}" aria-label="Hapus dari antrean">Hapus</button>` : ''}
       </div>
     `;
     list.appendChild(row);
@@ -1203,29 +1240,42 @@ async function refreshHistoryFromDb() {
 function renderHistory() {
   const card = $('history-card');
   const list = $('history-list');
+  const clearBtn = $('btn-clear-history');
+  if (!card || !list) return;
+  card.classList.remove('hidden');
+
   if (audioHistory.length === 0) {
-    card.classList.add('hidden');
+    if (clearBtn) clearBtn.classList.add('hidden');
+    list.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-state-title">Belum ada riwayat audio</div>
+        <div>Audio yang selesai dibuat otomatis tersimpan di sini agar bisa diputar atau diunduh kembali.</div>
+      </div>`;
     return;
   }
-  card.classList.remove('hidden');
+
+  if (clearBtn) clearBtn.classList.remove('hidden');
   list.innerHTML = '';
 
   for (const item of audioHistory) {
-    const timeStr = new Date(item.createdAt || Date.now()).toLocaleTimeString('id-ID', {
-      hour: '2-digit',
-      minute: '2-digit',
-    });
+    const d = new Date(item.createdAt || Date.now());
+    const dateStr = d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short' });
+    const timeStr = d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+    const engLabel = item.engine === 'omnivoice' ? 'OmniVoice Pro' : 'ArboTTS Fast';
+    const durStr = `${Number(item.duration || 0).toFixed(1)} dtk`;
+    const safeId = escapeHtml(item.id);
     const row = document.createElement('div');
     row.className = 'history-item';
     row.innerHTML = `
-      <div style="min-width:0;">
-        <div class="history-text" style="font-weight:600;">${escapeHtml(item.title)}</div>
-        <div class="history-sub">${escapeHtml(item.text.slice(0, 60))}${item.text.length > 60 ? '…' : ''} • ${Number(item.duration || 0).toFixed(1)}s • ${timeStr}</div>
+      <div class="item-main">
+        <div class="history-text">${escapeHtml(item.title)}</div>
+        <div class="history-sub">${escapeHtml(engLabel)} • ${escapeHtml(durStr)} • ${escapeHtml(dateStr)}, ${escapeHtml(timeStr)}</div>
       </div>
       <div class="btn-row">
-        <button class="btn btn-secondary btn-sm" data-hplay="${escapeHtml(item.id)}">Putar</button>
-        <button class="btn btn-secondary btn-sm" data-hrename="${escapeHtml(item.id)}">Rename</button>
-        <button class="btn btn-danger btn-sm" data-hdel="${escapeHtml(item.id)}">Hapus</button>
+        <button type="button" class="btn btn-primary btn-xs" data-hplay="${safeId}">Putar</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-hdown="${safeId}">Unduh</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-hrename="${safeId}">Ubah Nama</button>
+        <button type="button" class="btn btn-danger btn-xs" data-hdel="${safeId}">Hapus</button>
       </div>
     `;
     list.appendChild(row);
@@ -1672,8 +1722,20 @@ async function renderModelManagerView() {
         ? st.storages.map((s) => (s === 'opfs' ? 'OPFS' : s === 'indexeddb' ? 'IndexedDB' : s === 'cache-api' ? 'Cache API' : 'Manifest Cache')).join(' + ')
         : m.storageFormat;
 
-    const depsText = m.usedBy?.join(', ') || '-';
-    const sizeDisplay = `${formatBytes(st.cachedBytes)} / ${formatBytes(st.totalBytes)}`;
+    const langsText = m.languages?.slice(0, 3).join(', ') + (m.languages?.length > 3 ? ` (+${m.languages.length - 3})` : '') || '-';
+    const sizeDisplay = st.cachedBytes > 0 ? `${formatBytes(st.cachedBytes)} / ${formatBytes(st.totalBytes)}` : formatBytes(st.totalBytes);
+
+    let integritySummary = 'Belum diunduh';
+    if (st.files?.length > 0 && (st.cachedBytes > 0 || isModelUsable(st))) {
+      const statuses = st.files.map((f) => f.integrityStatus || (f.corrupted ? 'corrupted' : f.complete ? 'size_structure_valid' : 'incomplete'));
+      if (statuses.includes('sha256_mismatch')) integritySummary = 'SHA-256 tidak cocok';
+      else if (statuses.includes('corrupted')) integritySummary = 'File rusak';
+      else if (statuses.includes('incomplete')) integritySummary = 'Belum lengkap';
+      else if (statuses.every((s) => s === 'sha256_verified')) integritySummary = 'SHA-256 terverifikasi';
+      else if (statuses.includes('sha256_verified')) integritySummary = 'Sebagian SHA-256 • Valid';
+      else if (statuses.includes('checksum_unavailable')) integritySummary = 'Checksum belum tersedia';
+      else integritySummary = 'Ukuran & struktur valid';
+    }
 
     const fileRowsHtml = (st.files || [])
       .map((f) => {
@@ -1733,9 +1795,9 @@ async function renderModelManagerView() {
         }
         if (m.id === 'arbo-paradee-8m' || m.id === 'omnivoice-core') {
           if (st.status === MODEL_STATUS.ACTIVE) {
-            actionBtns.push(`<button class="btn btn-secondary btn-sm" data-unload-model="${escapeHtml(m.id)}">Unload RAM/GPU</button>`);
+            actionBtns.push(`<button type="button" class="btn btn-secondary btn-sm" data-unload-model="${escapeHtml(m.id)}">Lepas Memori</button>`);
           } else {
-            actionBtns.push(`<button class="btn ${st.updateAvailable ? 'btn-secondary' : 'btn-primary'} btn-sm" data-load-model="${escapeHtml(m.id)}">Muat ke RAM/GPU</button>`);
+            actionBtns.push(`<button type="button" class="btn ${st.updateAvailable ? 'btn-secondary' : 'btn-primary'} btn-sm" data-load-model="${escapeHtml(m.id)}">Muat ke Memori</button>`);
           }
         }
         actionBtns.push(`<button class="btn btn-secondary btn-sm" data-verify-model="${escapeHtml(m.id)}">Verifikasi</button>`);
@@ -1796,35 +1858,36 @@ async function renderModelManagerView() {
     card.className = 'model-card';
     card.innerHTML = `
       <div class="card-header" style="margin-bottom:6px;">
-        <div>
-          <div style="font-weight:700;font-size:15.5px;">${escapeHtml(m.name)}</div>
-          <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(m.category)} • ${escapeHtml(m.badge)} • ${versionLine}${st.updateAvailable && !st.updating ? ` <span class="badge amber" style="margin-left:4px;">Update tersedia</span>` : ''}</div>
+        <div style="min-width:0;">
+          <div class="model-card-title">${escapeHtml(m.name)}</div>
+          <div class="model-card-sub">${escapeHtml(m.category)} • ${versionLine}${st.updateAvailable && !st.updating ? ` <span class="badge amber" style="margin-left:4px;">Update tersedia</span>` : ''}</div>
         </div>
         ${updStageBadge || renderStatusBadge(st.status, st.queued && !st.downloadProgress ? 'Antrean' : '')}
       </div>
-      <p style="font-size:13px;color:var(--text-muted);margin:6px 0 10px;">${escapeHtml(m.description)}</p>
+      <p class="helper-text" style="margin:6px 0 10px;">${escapeHtml(m.description)}</p>
       ${compatHtml}
       ${updateBannerHtml}
       ${updateNoticeHtml}
       ${errHtml}
       <div class="model-meta-grid">
-        <div class="meta-pill"><span>Penyimpanan Aktual</span><strong>${escapeHtml(sizeDisplay)}</strong></div>
+        <div class="meta-pill"><span>Ukuran</span><strong>${escapeHtml(sizeDisplay)}</strong></div>
+        <div class="meta-pill"><span>Bahasa</span><strong>${escapeHtml(langsText)}</strong></div>
         <div class="meta-pill"><span>Backend</span><strong>${escapeHtml(st.backendLabel)}</strong></div>
-        <div class="meta-pill"><span>Format Storage</span><strong>${escapeHtml(storageText)}</strong></div>
-        <div class="meta-pill"><span>Digunakan Oleh</span><strong>${escapeHtml(depsText)}</strong></div>
+        <div class="meta-pill"><span>Integritas</span><strong>${escapeHtml(integritySummary)}</strong></div>
       </div>
       <div class="progress-wrap ${(st.downloading || st.updating) ? '' : 'hidden'}" id="dl-wrap-${escapeHtml(m.id)}" style="margin-bottom:10px;">
         <div class="progress-head">
-          <span id="dl-detail-${m.id}">${escapeHtml(st.downloadProgress?.detail || 'Mengunduh...')}</span>
-          <span id="dl-pct-${m.id}">${st.downloadProgress?.percent ?? 0}%</span>
+          <span id="dl-detail-${escapeHtml(m.id)}">${escapeHtml(st.downloadProgress?.detail || 'Mengunduh...')}</span>
+          <span class="progress-pct" id="dl-pct-${escapeHtml(m.id)}">${st.downloadProgress?.percent ?? 0}%</span>
         </div>
         <div class="progress-track">
-          <div class="progress-fill" id="dl-bar-${m.id}" style="width:${Math.max(3, st.downloadProgress?.percent ?? 0)}%;"></div>
+          <div class="progress-fill" id="dl-bar-${escapeHtml(m.id)}" style="width:${Math.max(3, st.downloadProgress?.percent ?? 0)}%;"></div>
         </div>
       </div>
       <details class="file-details">
-        <summary>Detail File &amp; Integritas (${st.completeFiles}/${st.fileCount} file lengkap • Lisensi: ${escapeHtml(m.license)})</summary>
-        <div class="file-detail-list">${fileRowsHtml || '<div class="file-detail-meta">Belum ada file terdeteksi.</div>'}</div>
+        <summary>Detail File &amp; Integritas (${st.completeFiles}/${st.fileCount} file • ${escapeHtml(storageText)})</summary>
+        <div class="caption-text" style="margin-top:6px;">Lisensi: ${escapeHtml(m.license)}</div>
+        <div class="file-detail-list">${fileRowsHtml || '<div class="file-detail-meta">Belum ada file tersimpan.</div>'}</div>
       </details>
       <div class="btn-row">${actionBtns.join('')}</div>
     `;
@@ -1960,7 +2023,7 @@ async function init() {
     onStateChange: (st) => {
       const btn = $('btn-stream-toggle');
       const info = $('stream-play-info');
-      if (btn) btn.textContent = st.playing ? '⏸ Jeda Preview Live' : '▶ Putar Sambil Render';
+      if (btn) btn.textContent = st.playing ? '⏸ Jeda Pratinjau' : '▶ Putar Sambil Memproses';
       if (info && st.bufferedChunks > 0) {
         info.textContent = `${st.bufferedChunks} bagian siap (${st.bufferedSec.toFixed(1)} dtk ter-buffer)`;
       }
@@ -2105,10 +2168,12 @@ async function init() {
     handleGenerate({ text: sample, title: 'Preview Suara' });
   });
   $('btn-generate').addEventListener('click', () => handleGenerate());
-  $('btn-cancel-gen').addEventListener('click', () => {
+  const onCancelGen = () => {
     engineManager.cancelSynthesis();
     showToast('Membatalkan proses...');
-  });
+  };
+  $('btn-cancel-gen').addEventListener('click', onCancelGen);
+  $('btn-cancel-gen-inline')?.addEventListener('click', onCancelGen);
 
   $('btn-add-queue').addEventListener('click', async () => {
     const job = buildCurrentJobSpec();
@@ -2197,12 +2262,12 @@ async function init() {
       }
       const safeName = currentAudio.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32);
       triggerDownload(mp3Blob, `${safeName || 'ai-voice'}-${Date.now()}.mp3`);
-      showToast('Export MP3 selesai!');
+      showToast('Audio MP3 berhasil diunduh.');
     } catch (err) {
       if (err?.code === 'aborted' || err?.name === 'AbortError') {
         showToast('Ekspor MP3 dibatalkan.');
       } else {
-        showToast(`Export MP3 gagal: ${err.message}`);
+        showToast(`Gagal mengekspor MP3: ${err.message}`);
       }
     } finally {
       isExporting = false;
@@ -2273,7 +2338,7 @@ async function init() {
       if (err?.code === 'aborted' || err?.name === 'AbortError') {
         showToast('Ekspor ZIP dibatalkan.');
       } else {
-        showToast(`Export ZIP gagal: ${err.message}`);
+        showToast(`Gagal mengekspor ZIP: ${err.message}`);
       }
     } finally {
       isExporting = false;
@@ -2290,6 +2355,7 @@ async function init() {
       const btn = e.target instanceof Element ? e.target.closest('button') : null;
       if (!btn || !historyListEl.contains(btn)) return;
       const playId = btn.getAttribute('data-hplay');
+      const downId = btn.getAttribute('data-hdown');
       const renameId = btn.getAttribute('data-hrename');
       const delId = btn.getAttribute('data-hdel');
       if (playId) {
@@ -2308,6 +2374,27 @@ async function init() {
             autoPlay: true,
           });
         }
+      } else if (downId) {
+        const item = audioHistory.find((x) => x.id === downId);
+        if (!item) return;
+        const payload = await getAudioHistoryPayload(item.id);
+        if (!payload) {
+          showToast('Data audio tidak ditemukan di penyimpanan lokal.');
+          return;
+        }
+        let blob = payload.wavBlob || null;
+        if (!blob && payload.pcm16) {
+          const f32 = new Float32Array(payload.pcm16.length);
+          for (let i = 0; i < payload.pcm16.length; i++) f32[i] = payload.pcm16[i] / 32768;
+          blob = encodeWav(f32, payload.sampleRate || item.sampleRate || 24000);
+        }
+        if (!blob) {
+          showToast('File audio tidak dapat diunduh.');
+          return;
+        }
+        const safeName = (item.title || 'ai-voice').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32) || 'ai-voice';
+        triggerDownload(blob, `${safeName}.wav`);
+        showToast('Audio WAV berhasil diunduh.');
       } else if (renameId) {
         const item = audioHistory.find((x) => x.id === renameId);
         if (!item) return;
@@ -2509,11 +2596,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.5.6';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.0';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.5.6';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.0';
     }
 
     perfModal?.syncUI();
