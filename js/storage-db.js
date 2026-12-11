@@ -9,13 +9,14 @@
  */
 
 const DB_NAME = 'AIVoiceStudio_Data_v1';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 export const STORE_VOICES = 'voices';
 export const STORE_HISTORY = 'history';
 export const STORE_HISTORY_AUDIO = 'history_audio';
 export const STORE_JOB_RUNS = 'job_runs';
 export const STORE_JOB_CHUNKS = 'job_chunks';
 export const STORE_JOB_TOKENS = 'job_tokens';
+export const STORE_QUEUE = 'production_queue';
 
 const MAX_HISTORY_ITEMS = 25;
 
@@ -44,6 +45,9 @@ export function openDataDb() {
       }
       if (!db.objectStoreNames.contains(STORE_JOB_TOKENS)) {
         db.createObjectStore(STORE_JOB_TOKENS, { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains(STORE_QUEUE)) {
+        db.createObjectStore(STORE_QUEUE, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -107,6 +111,159 @@ export async function saveVoiceProfile(profile) {
 
 export async function deleteVoiceProfile(id) {
   await txRun(STORE_VOICES, 'readwrite', (store) => store.delete(id));
+}
+
+function int32ToBase64(arr) {
+  const u8 = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < u8.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function base64ToInt32(b64) {
+  const bin = atob(b64);
+  if (bin.length === 0 || bin.length % 4 !== 0) return null;
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return new Int32Array(u8.buffer);
+}
+
+export function serializeVoiceProfilesForBackup(profiles) {
+  const serialized = (profiles || []).map((p) => {
+    const out = {
+      name: String(p.name || 'Suara').slice(0, 80),
+      description: String(p.description || '').slice(0, 240),
+      engine: p.engine === 'omnivoice' ? 'omnivoice' : 'arbo',
+      kind: ['neural-clone', 'acoustic-clone', 'studio'].includes(p.kind) ? p.kind : 'studio',
+      defaultSpeed: Number.isFinite(Number(p.defaultSpeed)) ? Math.min(1.5, Math.max(0.6, Number(p.defaultSpeed))) : 1.0,
+      baseSpeaker: p.baseSpeaker || undefined,
+      dsp: p.dsp && typeof p.dsp === 'object' ? p.dsp : undefined,
+      instruct: typeof p.instruct === 'string' ? p.instruct.slice(0, 200) : undefined,
+      refText: typeof p.refText === 'string' ? p.refText.slice(0, 600) : undefined,
+      refInfo: p.refInfo && typeof p.refInfo === 'object' ? p.refInfo : undefined,
+      createdAt: p.createdAt || Date.now(),
+    };
+    if (p.refTokens && p.refTokens.length > 0) {
+      const i32 = p.refTokens instanceof Int32Array ? p.refTokens : new Int32Array(p.refTokens);
+      out.refTokensB64 = int32ToBase64(i32);
+    }
+    return out;
+  });
+  return JSON.stringify(
+    {
+      format: 'ai-voice-studio-voices-v1',
+      exportedAt: new Date().toISOString(),
+      count: serialized.length,
+      voices: serialized,
+    },
+    null,
+    2
+  );
+}
+
+export function parseImportedVoiceProfiles(jsonText) {
+  if (typeof jsonText !== 'string' || jsonText.length > 8 * 1024 * 1024) {
+    throw new Error('File backup terlalu besar (maks 8 MB) atau tidak valid.');
+  }
+  const parsed = JSON.parse(jsonText);
+  const rawList = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.voices) ? parsed.voices : null;
+  if (!rawList || rawList.length === 0) {
+    throw new Error('Format backup tidak dikenali atau tidak berisi profil suara.');
+  }
+  const valid = [];
+  for (const item of rawList.slice(0, 100)) {
+    if (!item || typeof item !== 'object') continue;
+    const engine = item.engine === 'omnivoice' ? 'omnivoice' : 'arbo';
+    const kind = ['neural-clone', 'acoustic-clone', 'studio'].includes(item.kind) ? item.kind : 'studio';
+    const profile = {
+      name: String(item.name || 'Suara Impor').trim().slice(0, 80) || 'Suara Impor',
+      description: String(item.description || '').trim().slice(0, 240),
+      engine,
+      kind,
+      defaultSpeed: Number.isFinite(Number(item.defaultSpeed)) ? Math.min(1.5, Math.max(0.6, Number(item.defaultSpeed))) : 1.0,
+    };
+    if (item.baseSpeaker && typeof item.baseSpeaker === 'string') profile.baseSpeaker = item.baseSpeaker.slice(0, 32);
+    if (item.dsp && typeof item.dsp === 'object') {
+      const cleanDsp = {};
+      for (const k of ['pitch_shift_semitones', 'highpass_cut_hz', 'formant_peak_hz', 'formant_gain', 'presence_boost_hz', 'presence_gain', 'lowpass_warmth_hz']) {
+        if (typeof item.dsp[k] === 'number' && Number.isFinite(item.dsp[k])) cleanDsp[k] = item.dsp[k];
+      }
+      if (Object.keys(cleanDsp).length > 0) profile.dsp = cleanDsp;
+    }
+    if (typeof item.instruct === 'string' && item.instruct.trim()) profile.instruct = item.instruct.trim().slice(0, 200);
+    if (typeof item.refText === 'string' && item.refText.trim()) profile.refText = item.refText.trim().slice(0, 600);
+    if (item.refInfo && typeof item.refInfo === 'object' && typeof item.refInfo.pitch === 'number') {
+      profile.refInfo = { key: String(item.refInfo.key || ''), pitch: item.refInfo.pitch };
+    }
+    if (typeof item.refTokensB64 === 'string' && item.refTokensB64.length > 0) {
+      const decoded = base64ToInt32(item.refTokensB64);
+      if (decoded && decoded.length >= 8) profile.refTokens = decoded;
+    } else if (Array.isArray(item.refTokens) && item.refTokens.length >= 8) {
+      profile.refTokens = Int32Array.from(item.refTokens, Number);
+    }
+    if (kind === 'neural-clone' && !profile.refTokens) continue;
+    valid.push(profile);
+  }
+  if (valid.length === 0) {
+    throw new Error('Tidak ada profil suara valid yang dapat diimpor dari file ini.');
+  }
+  return valid;
+}
+
+export async function listQueueJobs() {
+  try {
+    const db = await openDataDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_QUEUE, 'readonly');
+      const req = tx.objectStore(STORE_QUEUE).getAll();
+      req.onsuccess = () => {
+        const list = (req.result || []).map((j) => ({
+          ...j,
+          status: j.status === 'running' ? 'pending' : j.status || 'pending',
+        }));
+        list.sort((a, b) => (a.queuedAt || 0) - (b.queuedAt || 0));
+        resolve(list);
+      };
+      req.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function saveQueueJob(job) {
+  const rec = {
+    ...job,
+    queuedAt: job.queuedAt || Date.now(),
+    refTokens: job.refTokens ? (job.refTokens instanceof Int32Array ? job.refTokens : new Int32Array(job.refTokens)) : null,
+  };
+  await txRun(STORE_QUEUE, 'readwrite', (store) => store.put(rec));
+  return rec;
+}
+
+export async function deleteQueueJob(id) {
+  await txRun(STORE_QUEUE, 'readwrite', (store) => store.delete(id));
+}
+
+export async function clearQueueJobs(keepIds = []) {
+  const keep = new Set(keepIds);
+  const db = await openDataDb();
+  await new Promise((resolve) => {
+    const tx = db.transaction(STORE_QUEUE, 'readwrite');
+    const store = tx.objectStore(STORE_QUEUE);
+    const req = store.openCursor();
+    req.onsuccess = (e) => {
+      const c = e.target.result;
+      if (!c) return;
+      if (!keep.has(c.value?.id)) c.delete();
+      c.continue();
+    };
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => resolve(false);
+  });
 }
 
 // ─── Lazy-Load Persistent Audio History (V3) ────────────────────────────────

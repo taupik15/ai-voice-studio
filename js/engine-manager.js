@@ -14,7 +14,7 @@
 
 import { SPEAKERS } from './arbo/dsp.js';
 import { getArboModelData, releaseIdleDownloadWorker, HF_OMNIVOICE_BASE } from './model-manager.js';
-import { chunkText } from '../vendor/text-chunker.js';
+import { chunkText, PAUSE_TAG, DEFAULT_PAUSE_S } from '../vendor/text-chunker.js';
 import {
   writeJobChunk,
   writeJobToken,
@@ -66,6 +66,7 @@ export class EngineManager {
 
     this.arboWorker = null;
     this.arboPool = []; // Additional ArboTTS workers for multi-chunk parallel rendering
+    this._arboPoolIdleTimer = null;
     this.arboReady = false;
     this.omniWorker = null;
     this.omniReady = false;
@@ -125,6 +126,10 @@ export class EngineManager {
   }
 
   _releaseArboExtraPool() {
+    if (this._arboPoolIdleTimer) {
+      clearTimeout(this._arboPoolIdleTimer);
+      this._arboPoolIdleTimer = null;
+    }
     for (const w of this.arboPool) {
       try { w.postMessage({ type: 'unload' }); } catch { /* ignore */ }
       try { w.terminate(); } catch { /* ignore */ }
@@ -432,6 +437,10 @@ export class EngineManager {
       ? Math.min(remaining, Math.max(1, Math.min(4, prefWorkers)))
       : autoWorkers;
 
+    if (this._arboPoolIdleTimer) {
+      clearTimeout(this._arboPoolIdleTimer);
+      this._arboPoolIdleTimer = null;
+    }
     const workers = [this.arboWorker];
     if (desiredWorkers > 1) {
       const data = await getArboModelData();
@@ -604,8 +613,11 @@ export class EngineManager {
         backend: workers.length > 1 ? `wasm-simd (${workers.length}x pool)` : 'wasm-simd',
       };
     } finally {
-      // Release extra pool workers right after long job finishes to stay lean on RAM
-      this._releaseArboExtraPool();
+      if (this.capabilities.lowMemory) {
+        this._releaseArboExtraPool();
+      } else if (this.arboPool.length > 0) {
+        this._arboPoolIdleTimer = setTimeout(() => this._releaseArboExtraPool(), 45000);
+      }
     }
   }
 
@@ -1523,15 +1535,24 @@ function splitArboText(raw) {
     const para = paragraphs[p].trim();
     if (!para) continue;
 
-    const parts = para.split(/(\[pause(?:\s+[\d.]+s?)?\])/gi);
-    for (let k = 0; k < parts.length; k++) {
-      const part = parts[k].trim();
-      if (!part) continue;
+    const segs = [];
+    let from = 0;
+    for (const m of para.matchAll(PAUSE_TAG)) {
+      const num = m[1];
+      const unit = m[2];
+      const sec = num
+        ? Math.min(10, Math.max(0, parseFloat(num.replace(',', '.')) / (unit && unit.toLowerCase() === 'ms' ? 1000 : 1)))
+        : DEFAULT_PAUSE_S;
+      segs.push([para.slice(from, m.index).trim(), Math.round(sec * 1000)]);
+      from = m.index + m[0].length;
+    }
+    segs.push([para.slice(from).trim(), null]);
 
-      const pauseMatch = part.match(/^\[pause(?:\s+([\d.]+)s?)?\]$/i);
-      if (pauseMatch) {
-        const sec = pauseMatch[1] ? parseFloat(pauseMatch[1]) : 0.8;
-        if (chunks.length > 0) chunks[chunks.length - 1].pauseMs = Math.round(sec * 1000);
+    for (const [part, pauseAfterMs] of segs) {
+      if (!part) {
+        if (pauseAfterMs !== null && chunks.length > 0) {
+          chunks[chunks.length - 1].pauseMs = (chunks[chunks.length - 1].pauseMs || 0) + pauseAfterMs;
+        }
         continue;
       }
 
@@ -1546,6 +1567,9 @@ function splitArboText(raw) {
         }
       }
       if (buf.trim()) chunks.push({ text: buf.trim(), pauseMs: null });
+      if (pauseAfterMs !== null && chunks.length > 0) {
+        chunks[chunks.length - 1].pauseMs = pauseAfterMs;
+      }
     }
 
     if (p < paragraphs.length - 1 && chunks.length > 0) {

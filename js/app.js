@@ -40,17 +40,21 @@ import {
 import {
   listSavedVoices,
   saveVoiceProfile,
-  deleteVoiceProfile,
   listAudioHistory,
   getAudioHistoryPayload,
   saveAudioHistoryItem,
   renameAudioHistoryItem,
   deleteAudioHistoryItem,
   clearAudioHistory,
+  listQueueJobs,
+  saveQueueJob,
+  deleteQueueJob,
+  clearQueueJobs,
   loadPrefs,
   savePrefs,
-  resetPerfPrefs,
 } from './storage-db.js';
+import { createPerfModalController } from './ui-perf-modal.js';
+import { createVoicesController } from './ui-voices.js';
 import {
   readJobChunk,
   getLatestIncompleteJob,
@@ -103,8 +107,9 @@ let productionQueue = [];
 let currentAudio = null;
 let pendingResumableJob = null;
 let streamPlayer = null;
+let perfModal = null;
+let voicesUI = null;
 let isExporting = false;
-let voiceFilter = 'all';
 
 let cloneMode = 'neural';
 let trimEditor = null;
@@ -163,7 +168,8 @@ function escapeHtml(s) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function renderStatusBadge(status, extra = '') {
@@ -953,7 +959,7 @@ function renderQueue() {
       </div>
       <div class="btn-row">
         <span class="badge ${badgeClass}">${statusLabel}</span>
-        ${job.status !== 'running' ? `<button class="chip" data-qdel="${job.id}">✕</button>` : ''}
+        ${job.status !== 'running' ? `<button class="chip" data-qdel="${escapeHtml(job.id)}">✕</button>` : ''}
       </div>
     `;
     list.appendChild(row);
@@ -981,9 +987,11 @@ async function runProductionQueue() {
       try {
         await executeJob(job, { autoPlay: false });
         job.status = 'done';
+        await deleteQueueJob(job.id).catch(() => {});
         completed++;
       } catch (err) {
         job.status = 'error';
+        await saveQueueJob(job).catch(() => {});
         const info = classifyModelError(err);
         showErrorBox('tts-error-box', `Antrean gagal pada "${job.text.slice(0, 32)}...": ${info.message}`, info.recovery);
         if (engineManager.activeSynthesisAbort) break;
@@ -1059,7 +1067,7 @@ function loadAudioIntoPlayer({
   $('player-metrics').textContent = `${fmtTime(dur)}${latencyMs ? ` • ${(latencyMs / 1000).toFixed(1)} dtk` : ''}${speedHint}`;
   $('player-time').textContent = `0:00 / ${fmtTime(dur)}`;
 
-  updateZipExportButtonUI();
+  perfModal?.updateZipExportButtonUI();
 
   drawWaveform($('waveform-canvas'), finalPeaks, 0);
   if (autoPlay) audioEl.play().catch(() => {});
@@ -1149,9 +1157,9 @@ function renderHistory() {
         <div class="history-sub">${escapeHtml(item.text.slice(0, 60))}${item.text.length > 60 ? '…' : ''} • ${Number(item.duration || 0).toFixed(1)}s • ${timeStr}</div>
       </div>
       <div class="btn-row">
-        <button class="btn btn-secondary btn-sm" data-hplay="${item.id}">Putar</button>
-        <button class="btn btn-secondary btn-sm" data-hrename="${item.id}">Rename</button>
-        <button class="btn btn-danger btn-sm" data-hdel="${item.id}">Hapus</button>
+        <button class="btn btn-secondary btn-sm" data-hplay="${escapeHtml(item.id)}">Putar</button>
+        <button class="btn btn-secondary btn-sm" data-hrename="${escapeHtml(item.id)}">Rename</button>
+        <button class="btn btn-danger btn-sm" data-hdel="${escapeHtml(item.id)}">Hapus</button>
       </div>
     `;
     list.appendChild(row);
@@ -1169,7 +1177,7 @@ function triggerDownload(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-// ─── Voice Studio & Voice Library ───────────────────────────────────────────
+// ─── Voice Studio & Voice Library (Delegated to js/ui-voices.js) ────────────
 
 async function refreshSavedVoices() {
   savedVoices = await listSavedVoices();
@@ -1178,71 +1186,7 @@ async function refreshSavedVoices() {
 }
 
 function renderVoiceStudioAndLibrary() {
-  $('saved-voices-count').textContent = String(savedVoices.length);
-  const savedGrid = $('saved-voices-grid');
-  if (savedVoices.length === 0) {
-    savedGrid.innerHTML =
-      '<p style="font-size:13px;color:var(--text-muted);margin:0;">Belum ada profil suara pribadi. Buat di Voice Studio di atas atau di tab Voice Cloning.</p>';
-  } else {
-    savedGrid.innerHTML = '';
-    for (const pv of savedVoices) {
-      const tag = pv.kind === 'neural-clone' ? 'Neural Clone' : pv.kind === 'acoustic-clone' ? 'Acoustic Clone' : 'Voice Studio';
-      const engLabel = pv.engine === 'omnivoice' ? 'OmniVoice Pro' : 'ArboTTS Fast';
-      const card = document.createElement('div');
-      card.className = 'voice-card';
-      card.innerHTML = `
-        <div class="voice-card-top">
-          <div>
-            <div class="voice-name">★ ${escapeHtml(pv.name)}</div>
-            <div style="font-size:12px;color:var(--text-dim);">${escapeHtml(engLabel)} • Kecepatan ${Number(pv.defaultSpeed || 1).toFixed(2)}x</div>
-          </div>
-          <span class="badge ${pv.kind === 'neural-clone' ? 'accent' : 'green'}">${tag}</span>
-        </div>
-        <p class="voice-desc">${escapeHtml(pv.description || pv.refText || pv.instruct || 'Profil suara tersimpan lokal.')}</p>
-        <div class="btn-row" style="margin-top:auto;">
-          <button class="btn btn-primary btn-sm" data-svuse="${pv.id}">Pakai Suara</button>
-          <button class="btn btn-secondary btn-sm" data-svpreview="${pv.id}">Preview</button>
-          <button class="btn btn-danger btn-sm" data-svdel="${pv.id}">Hapus</button>
-        </div>
-      `;
-      savedGrid.appendChild(card);
-    }
-  }
-
-  const grid = $('voice-library-grid');
-  grid.innerHTML = '';
-
-  const allVoices = [
-    ...ARBO_VOICES.map((v) => ({ ...v, engine: 'arbo', engineLabel: 'ArboTTS Fast (9 MB)' })),
-    ...OMNIVOICE_VOICES.filter((v) => v.id !== 'omni-custom').map((v) => ({ ...v, engine: 'omnivoice', engineLabel: 'OmniVoice Pro (WebGPU)' })),
-  ];
-
-  const filtered = allVoices.filter((v) => {
-    if (voiceFilter === 'all') return true;
-    if (voiceFilter === 'arbo' || voiceFilter === 'omnivoice') return v.engine === voiceFilter;
-    return v.gender === voiceFilter;
-  });
-
-  for (const v of filtered) {
-    const card = document.createElement('div');
-    card.className = 'voice-card';
-    const genderBadge = v.gender === 'male' ? 'Pria' : 'Wanita';
-    card.innerHTML = `
-      <div class="voice-card-top">
-        <div>
-          <div class="voice-name">${escapeHtml(v.name)}</div>
-          <div style="font-size:12px;color:var(--text-dim);">${escapeHtml(v.engineLabel)}</div>
-        </div>
-        <span class="badge ${v.gender === 'male' ? 'accent' : 'green'}">${genderBadge}</span>
-      </div>
-      <p class="voice-desc">${escapeHtml(v.desc || v.persona || '')}</p>
-      <div class="btn-row" style="margin-top:auto;">
-        <button class="btn btn-secondary btn-sm" data-vpreview="${v.id}" data-vengine="${v.engine}">Preview</button>
-        <button class="btn btn-primary btn-sm" data-vuse="${v.id}" data-vengine="${v.engine}">Pakai Suara</button>
-      </div>
-    `;
-    grid.appendChild(card);
-  }
+  voicesUI?.render();
 }
 
 // ─── Phase 9: Voice Cloning Readiness Panel & Workflow ──────────────────────
@@ -1675,12 +1619,13 @@ async function renderModelManagerView() {
           ? `<span class="badge amber">Sebagian (${f.doneParts}/${f.totalParts})</span>`
           : '<span class="badge">Belum</span>';
         const chunkText = f.totalParts > 1 ? ` • Chunk ${f.doneParts}/${f.totalParts} (kurang ${f.missingParts})` : '';
+        const shaTag = f.sha256 ? ` • SHA-256 ${f.sha256.slice(0, 10)}…` : '';
         return `
           <div class="file-detail-item">
             <div>
               <div class="file-detail-name">${escapeHtml(f.name)}</div>
               <div class="file-detail-meta">
-                ${formatBytes(f.verifiedBytes)} / ${formatBytes(f.expectedBytes || f.actualBytes)} • ${escapeHtml(f.storage)}${escapeHtml(chunkText)}
+                ${formatBytes(f.verifiedBytes)} / ${formatBytes(f.expectedBytes || f.actualBytes)} • ${escapeHtml(f.storage)}${escapeHtml(chunkText)}${escapeHtml(shaTag)}
                 ${f.reason ? ` • <span style="color:#fca5a5;">${escapeHtml(f.reason)}</span>` : ''}
               </div>
             </div>
@@ -1739,7 +1684,7 @@ async function renderModelManagerView() {
       <div class="card-header" style="margin-bottom:6px;">
         <div>
           <div style="font-weight:700;font-size:15.5px;">${escapeHtml(m.name)}</div>
-          <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(m.category)} • ${escapeHtml(m.badge)}</div>
+          <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(m.category)} • ${escapeHtml(m.badge)} • v${escapeHtml(st.installedVersion || m.version)}${st.updateAvailable ? ` <span class="badge amber" style="margin-left:4px;">Update v${escapeHtml(st.catalogVersion)}</span>` : ''}</div>
         </div>
         ${renderStatusBadge(st.status, st.queued && !st.downloadProgress ? 'Antrean' : '')}
       </div>
@@ -1829,86 +1774,6 @@ async function handleRunStorageDiagnostics() {
 }
 
 // ─── Initialization & Event Wiring ──────────────────────────────────────────
-
-function updateZipExportButtonUI() {
-  const zipBtn = $('btn-dl-zip');
-  if (!zipBtn) return;
-  const hasChunks = !!(currentAudio?.jobId && currentAudio?.chunksMeta?.length);
-  const splitPref = prefs.exportSplitMode || 'none';
-  const showZip = hasChunks && (splitPref !== 'none' || currentAudio.chunksMeta.length >= 4);
-  zipBtn.classList.toggle('hidden', !showZip);
-  if (showZip) {
-    const fmt = (prefs.exportZipFormat || 'mp3').toUpperCase();
-    const modeLabel =
-      splitPref === '3m' ? 'Per 3 mnt' :
-      splitPref === '10m' ? 'Per 10 mnt' :
-      splitPref === 'paragraph' ? 'Per Paragraf' :
-      'Per 5 mnt';
-    zipBtn.textContent = `Export ZIP (${modeLabel} · ${fmt})`;
-  }
-}
-
-function syncPerfModalUI() {
-  const isLowMem = !!capabilities?.lowMemory;
-  const hasWebGpu = !!capabilities?.canRunOmniVoiceWebGPU;
-  const cores = capabilities?.cores || navigator.hardwareConcurrency || 4;
-
-  const gpuChk = $('pref-use-webgpu');
-  const gpuNote = $('perf-webgpu-note');
-  if (gpuChk) {
-    if (isLowMem) {
-      gpuChk.checked = hasWebGpu;
-      gpuChk.disabled = true;
-      if (gpuNote) {
-        gpuNote.textContent = hasWebGpu
-          ? 'WebGPU f16 aktif wajib di iPhone/HP (mode CPU ONNX ~2,4 GB tidak muat di RAM HP). Gunakan Mode Pacing GPU di bawah untuk mengatur stabilitas vs kecepatan.'
-          : 'Browser perangkat ini belum mendukung WebGPU shader-f16. OmniVoice tidak tersedia; gunakan ArboTTS Fast (CPU WASM).';
-      }
-    } else {
-      gpuChk.disabled = !hasWebGpu;
-      gpuChk.checked = hasWebGpu && prefs.useWebGpu !== false;
-      if (gpuNote) {
-        gpuNote.textContent = hasWebGpu
-          ? 'WebGPU nyala. OmniVoice berjalan di GPU; matikan saklar ini bila ingin memaksa fallback ONNX CPU di Desktop. Mengubah saklar melepas model dan memuat ulang saat proses berikutnya.'
-          : 'WebGPU f16 tidak terdeteksi di Desktop ini; OmniVoice otomatis memakai backend ONNX CPU/WebGPU.';
-      }
-    }
-  }
-
-  if ($('pref-gpu-pacing')) $('pref-gpu-pacing').value = prefs.gpuPacing || 'auto';
-  if ($('pref-isolated-decoder')) $('pref-isolated-decoder').value = prefs.isolatedDecoder || 'auto';
-  if ($('pref-chunk-budget')) $('pref-chunk-budget').value = prefs.chunkBudgetMode || 'balanced';
-  if ($('pref-wave-size')) $('pref-wave-size').value = String(prefs.waveSize || 18);
-  if ($('pref-arbo-workers')) $('pref-arbo-workers').value = String(prefs.arboWorkers ?? 0);
-  if ($('pref-export-split')) $('pref-export-split').value = prefs.exportSplitMode || 'none';
-  if ($('pref-export-zip-format')) $('pref-export-zip-format').value = prefs.exportZipFormat || 'mp3';
-
-  const cpuNote = $('perf-cpu-note');
-  if (cpuNote) {
-    cpuNote.textContent = `Pilihan 1–4 worker paralel tersedia. Browser melaporkan ${cores} logical processor; hasil kecepatan dan suhu bergantung perangkat.`;
-  }
-
-  if ($('pref-auto-unload')) $('pref-auto-unload').checked = !!prefs.autoUnloadRam;
-  if ($('modal-pref-auto-unload')) $('modal-pref-auto-unload').checked = !!prefs.autoUnloadRam;
-  if ($('pref-notify-complete')) $('pref-notify-complete').checked = !!prefs.notifyComplete;
-  if ($('modal-pref-notify-complete')) $('modal-pref-notify-complete').checked = !!prefs.notifyComplete;
-  updateZipExportButtonUI();
-}
-
-function openPerfModal() {
-  syncPerfModalUI();
-  const modal = $('perf-modal');
-  if (!modal) return;
-  modal.classList.remove('hidden');
-  document.body.style.overflow = 'hidden';
-}
-
-function closePerfModal() {
-  const modal = $('perf-modal');
-  if (!modal) return;
-  modal.classList.add('hidden');
-  document.body.style.overflow = '';
-}
 
 async function init() {
   if ('serviceWorker' in navigator) {
@@ -2129,22 +1994,25 @@ async function init() {
     showToast('Membatalkan proses...');
   });
 
-  $('btn-add-queue').addEventListener('click', () => {
+  $('btn-add-queue').addEventListener('click', async () => {
     const job = buildCurrentJobSpec();
     if (!job.text) return showToast('Masukkan naskah sebelum menambah ke antrean.');
     productionQueue.push(job);
+    await saveQueueJob(job).catch(() => {});
     renderQueue();
     showToast(`Ditambahkan ke antrean (#${productionQueue.length})`);
   });
   $('btn-run-queue').addEventListener('click', runProductionQueue);
-  $('btn-clear-queue').addEventListener('click', () => {
+  $('btn-clear-queue').addEventListener('click', async () => {
     productionQueue = productionQueue.filter((j) => j.status === 'running');
+    await clearQueueJobs(productionQueue.map((j) => j.id)).catch(() => {});
     renderQueue();
   });
-  $('queue-list').addEventListener('click', (e) => {
+  $('queue-list').addEventListener('click', async (e) => {
     const delId = e.target.getAttribute('data-qdel');
     if (delId) {
       productionQueue = productionQueue.filter((j) => j.id !== delId);
+      await deleteQueueJob(delId).catch(() => {});
       renderQueue();
     }
   });
@@ -2289,109 +2157,17 @@ async function init() {
     showToast('Riwayat audio dibersihkan.');
   });
 
-  $('btn-toggle-studio-form').addEventListener('click', () => {
-    $('studio-form-wrap').classList.toggle('hidden');
+  voicesUI = createVoicesController({
+    getSavedVoices: () => savedVoices,
+    refreshSavedVoices,
+    selectEngine,
+    switchView,
+    handleGenerate,
+    triggerDownload,
+    escapeHtml,
+    showToast,
   });
-  $('vs-engine').addEventListener('change', (e) => {
-    const isOmni = e.target.value === 'omnivoice';
-    $('vs-omni-opts').classList.toggle('hidden', !isOmni);
-    $('vs-arbo-opts').classList.toggle('hidden', isOmni);
-  });
-  $('vs-speed').addEventListener('input', (e) => {
-    $('vs-speed-val').textContent = `${parseFloat(e.target.value).toFixed(2)}x`;
-  });
-  $('vs-arbo-pitch').addEventListener('input', (e) => {
-    const v = parseFloat(e.target.value);
-    $('vs-arbo-pitch-val').textContent = `${v > 0 ? '+' : ''}${v.toFixed(1)} st`;
-  });
-  $('btn-save-studio-voice').addEventListener('click', async () => {
-    const name = ($('vs-name').value || '').trim();
-    if (!name) return showToast('Masukkan nama profil suara.');
-    const engine = $('vs-engine').value;
-    const description = ($('vs-desc').value || '').trim();
-    const defaultSpeed = parseFloat($('vs-speed').value) || 1.0;
-
-    let extra = {};
-    if (engine === 'omnivoice') {
-      extra = { instruct: `${$('vs-gender').value}, ${$('vs-pitch').value}` };
-    } else {
-      const pitch = parseFloat($('vs-arbo-pitch').value) || 0;
-      const tone = $('vs-arbo-tone').value;
-      const dsp = {};
-      if (pitch !== 0) dsp.pitch_shift_semitones = pitch;
-      if (tone === 'warm') dsp.lowpass_warmth_hz = 5500;
-      if (tone === 'bright') {
-        dsp.presence_boost_hz = 3800;
-        dsp.presence_gain = 0.3;
-      }
-      extra = { baseSpeaker: 'arbo', dsp };
-    }
-
-    await saveVoiceProfile({ name, description, engine, kind: 'studio', defaultSpeed, ...extra });
-    $('vs-name').value = '';
-    $('vs-desc').value = '';
-    $('studio-form-wrap').classList.add('hidden');
-    await refreshSavedVoices();
-    showToast(`Profil "${name}" berhasil disimpan!`);
-  });
-
-  $('saved-voices-grid').addEventListener('click', async (e) => {
-    const useId = e.target.getAttribute('data-svuse');
-    const prevId = e.target.getAttribute('data-svpreview');
-    const delId = e.target.getAttribute('data-svdel');
-    if (useId) {
-      const p = savedVoices.find((v) => v.id === useId);
-      if (!p) return;
-      selectEngine(p.engine, p.id);
-      switchView('tts');
-      showToast(`Menggunakan suara "${p.name}"`);
-    } else if (prevId) {
-      const p = savedVoices.find((v) => v.id === prevId);
-      if (!p) return;
-      selectEngine(p.engine, p.id);
-      switchView('tts');
-      handleGenerate({
-        text: 'Halo, ini adalah preview profil suara pribadi saya di AI Voice Studio.',
-        engine: p.engine,
-        savedProfile: p,
-        title: `Preview • ${p.name}`,
-      });
-    } else if (delId) {
-      if (!window.confirm('Hapus profil suara ini secara permanen?')) return;
-      await deleteVoiceProfile(delId);
-      await refreshSavedVoices();
-      showToast('Profil suara dihapus.');
-    }
-  });
-
-  document.querySelectorAll('[data-vfilter]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      voiceFilter = btn.getAttribute('data-vfilter');
-      document.querySelectorAll('[data-vfilter]').forEach((b) => {
-        b.style.borderColor = b === btn ? 'var(--accent)' : '';
-        b.style.color = b === btn ? 'var(--text)' : '';
-      });
-      renderVoiceStudioAndLibrary();
-    });
-  });
-  $('voice-library-grid').addEventListener('click', (e) => {
-    const useId = e.target.getAttribute('data-vuse');
-    const prevId = e.target.getAttribute('data-vpreview');
-    const eng = e.target.getAttribute('data-vengine');
-    if (useId && eng) {
-      selectEngine(eng, useId);
-      switchView('tts');
-      showToast('Suara dipilih!');
-    } else if (prevId && eng) {
-      selectEngine(eng, prevId);
-      switchView('tts');
-      handleGenerate({
-        text: 'Halo, ini adalah contoh suara dari AI Voice Studio.',
-        engine: eng,
-        title: 'Preview Library',
-      });
-    }
-  });
+  voicesUI.wire();
 
   $('btn-clone-mode-neural').addEventListener('click', () => setCloneMode('neural'));
   $('btn-clone-mode-acoustic').addEventListener('click', () => setCloneMode('acoustic'));
@@ -2496,98 +2272,20 @@ async function init() {
 
   $('btn-refresh-storage').addEventListener('click', refreshAllModelUI);
   $('btn-diagnose-storage').addEventListener('click', handleRunStorageDiagnostics);
-  const setAutoUnload = (on) => {
-    prefs = savePrefs({ autoUnloadRam: !!on });
-    if ($('pref-auto-unload')) $('pref-auto-unload').checked = !!on;
-    if ($('modal-pref-auto-unload')) $('modal-pref-auto-unload').checked = !!on;
-    showToast(on ? 'Auto-unload RAM aktif.' : 'Auto-unload RAM dimatikan.');
-  };
-  const setNotifyComplete = async (on) => {
-    prefs = savePrefs({ notifyComplete: !!on });
-    if ($('pref-notify-complete')) $('pref-notify-complete').checked = !!on;
-    if ($('modal-pref-notify-complete')) $('modal-pref-notify-complete').checked = !!on;
-    if (on && typeof Notification !== 'undefined' && Notification.permission === 'default') {
-      try { await Notification.requestPermission(); } catch { /* ignore */ }
-    }
-    showToast(on ? 'Notifikasi & bunyi selesai aktif.' : 'Notifikasi selesai dimatikan.');
-  };
-
-  $('pref-auto-unload').addEventListener('change', (e) => setAutoUnload(e.target.checked));
-  $('modal-pref-auto-unload')?.addEventListener('change', (e) => setAutoUnload(e.target.checked));
-  $('pref-notify-complete')?.addEventListener('change', (e) => setNotifyComplete(e.target.checked));
-  $('modal-pref-notify-complete')?.addEventListener('change', (e) => setNotifyComplete(e.target.checked));
-
-  // V3.3 Pengaturan Lanjutan & Performa Modal Triggers & Handlers
-  document.querySelectorAll('[data-open-perf]').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      openPerfModal();
-    });
-  });
-  $('btn-close-perf-modal')?.addEventListener('click', closePerfModal);
-  $('btn-done-perf-modal')?.addEventListener('click', closePerfModal);
-  $('perf-modal')?.addEventListener('click', (e) => {
-    if (e.target === $('perf-modal')) closePerfModal();
-  });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !$('perf-modal')?.classList.contains('hidden')) {
-      closePerfModal();
-    }
-  });
-
-  const resetGpuWorkerNotice = async (msg) => {
-    if (engineManager && !isGenerating) {
-      await engineManager.releaseOmniWorkerCleanly(0).catch(() => {});
+  perfModal = createPerfModalController({
+    getPrefs: () => prefs,
+    setPrefs: (next) => { prefs = next; },
+    getCapabilities: () => capabilities,
+    getCurrentAudio: () => currentAudio,
+    getEngineManager: () => engineManager,
+    isGenerating: () => isGenerating,
+    onEngineUiSync: () => {
       updateEngineStatusUI();
       updateActiveRamBadge();
-    }
-    showToast(msg);
-  };
-
-  $('pref-use-webgpu')?.addEventListener('change', async (e) => {
-    prefs = savePrefs({ useWebGpu: e.target.checked });
-    await resetGpuWorkerNotice(
-      e.target.checked
-        ? 'WebGPU diaktifkan. Model akan dimuat ulang di GPU saat proses berikutnya.'
-        : 'WebGPU dimatikan (fallback CPU Desktop). Model akan dimuat ulang saat proses berikutnya.'
-    );
+    },
+    showToast,
   });
-  $('pref-gpu-pacing')?.addEventListener('change', (e) => {
-    prefs = savePrefs({ gpuPacing: e.target.value });
-    showToast(`Mode Pacing GPU diatur ke: ${e.target.options[e.target.selectedIndex].text.split('—')[0].trim()}`);
-  });
-  $('pref-isolated-decoder')?.addEventListener('change', async (e) => {
-    prefs = savePrefs({ isolatedDecoder: e.target.value });
-    await resetGpuWorkerNotice('Mode isolasi AudioDecoder diperbarui; berlaku pada proses berikutnya.');
-  });
-  $('pref-chunk-budget')?.addEventListener('change', (e) => {
-    prefs = savePrefs({ chunkBudgetMode: e.target.value });
-    showToast('Ukuran segmen / Plan GPU diperbarui.');
-  });
-  $('pref-wave-size')?.addEventListener('change', (e) => {
-    prefs = savePrefs({ waveSize: parseInt(e.target.value, 10) || 18 });
-    showToast(`Batas gelombang reset GPU diatur ke ${prefs.waveSize} bagian.`);
-  });
-  $('pref-arbo-workers')?.addEventListener('change', (e) => {
-    const val = parseInt(e.target.value, 10) || 0;
-    prefs = savePrefs({ arboWorkers: val });
-    showToast(val === 0 ? 'Worker ArboTTS diatur ke Otomatis.' : `Worker paralel ArboTTS diatur ke ${val} worker.`);
-  });
-  $('pref-export-split')?.addEventListener('change', (e) => {
-    prefs = savePrefs({ exportSplitMode: e.target.value });
-    updateZipExportButtonUI();
-    showToast('Pengaturan potong hasil export diperbarui.');
-  });
-  $('pref-export-zip-format')?.addEventListener('change', (e) => {
-    prefs = savePrefs({ exportZipFormat: e.target.value });
-    updateZipExportButtonUI();
-    showToast(`Format arsip ZIP diatur ke ${e.target.value.toUpperCase()}.`);
-  });
-  $('btn-reset-perf-prefs')?.addEventListener('click', async () => {
-    prefs = resetPerfPrefs();
-    syncPerfModalUI();
-    await resetGpuWorkerNotice('Pengaturan performa dikembalikan ke bawaan perangkat.');
-  });
+  perfModal.wire();
   $('btn-unload-ram').addEventListener('click', () => handleUnloadModel('all'));
 
   $('model-manager-list').addEventListener('click', async (e) => {
@@ -2612,15 +2310,17 @@ async function init() {
   });
 
   try {
-    const [caps, voices, hist] = await Promise.all([
+    const [caps, voices, hist, savedQueue] = await Promise.all([
       detectDeviceCapabilities(),
       listSavedVoices(),
       listAudioHistory(),
+      listQueueJobs(),
     ]);
     capabilities = caps;
     engineManager.capabilities = caps;
     savedVoices = voices;
     audioHistory = hist;
+    productionQueue = savedQueue || [];
 
     await migrateLegacyStorage(capabilities);
 
@@ -2629,18 +2329,19 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.4';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.5';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.4';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.5';
     }
 
-    syncPerfModalUI();
+    perfModal?.syncUI();
     await refreshAllModelUI();
     await refreshResumableJobBanner();
     pruneStaleJobStores().catch(() => {});
     selectEngine(activeEngine);
+    renderQueue();
     renderVoiceStudioAndLibrary();
     renderHistory();
   } catch (err) {

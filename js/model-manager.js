@@ -26,7 +26,7 @@ import {
   getModelSpec,
   resolveComponentBackend,
 } from './model-registry.js';
-import { validateJsonStructure } from '../workers/model-files.js';
+import { validateJsonStructure, computeSha256Hex } from '../workers/model-files.js';
 
 export { HF_OMNIVOICE_BASE, MODEL_CATALOG, MODEL_STATUS, STATUS_META, getModelSpec, resolveComponentBackend };
 
@@ -713,6 +713,7 @@ async function runArboDownloadOnly(onProgress) {
 
     await saveModelMeta(spec.id, {
       packageKey: 'idb',
+      modelVersion: spec.version,
       serverSizes: fileSizes,
       verifiedAt: Date.now(),
       lastError: null,
@@ -757,6 +758,7 @@ async function inspectArboLocal({ deepVerify = false } = {}) {
     if (buf && buf.byteLength >= (f.expectedMinBytes || 100)) {
       let ok = true;
       let reason = null;
+      let sha256 = null;
       if (deepVerify) {
         if (f.kind === 'json') {
           try {
@@ -775,6 +777,13 @@ async function inspectArboLocal({ deepVerify = false } = {}) {
           if (view.every((b) => b === 0)) {
             ok = false;
             reason = 'Header file ONNX kosong / rusak';
+          }
+        }
+        if (ok) {
+          sha256 = await computeSha256Hex(buf);
+          if (f.sha256 && sha256 && sha256.toLowerCase() !== f.sha256.toLowerCase()) {
+            ok = false;
+            reason = 'Checksum SHA-256 file tidak cocok';
           }
         }
       }
@@ -802,6 +811,7 @@ async function inspectArboLocal({ deepVerify = false } = {}) {
         complete: ok,
         verified: ok,
         corrupted: !ok,
+        sha256,
         reason,
       });
     } else if (f.kind === 'onnx') {
@@ -951,6 +961,7 @@ async function processDownloadQueue() {
 
           await saveModelMeta(modelId, {
             packageKey: res.packageKey,
+            modelVersion: spec.version,
             onnxShards: res.onnxShards || [],
             serverSizes: res.serverSizes || {},
             verifiedAt: Date.now(),
@@ -1103,6 +1114,9 @@ export async function inspectModel(modelId, { capabilities = null, runtimeState 
     files: report.files || [],
     fileCount: report.fileCount || 0,
     completeFiles: report.completeFiles || 0,
+    installedVersion: meta?.modelVersion || (report.allComplete ? spec.version : null),
+    catalogVersion: spec.version,
+    updateAvailable: !!(report.allComplete && meta?.modelVersion && meta.modelVersion !== spec.version),
     verifiedAt: meta?.verifiedAt || null,
     lastError: meta?.lastError || (report.reason ? { message: report.reason } : null),
   };
@@ -1155,6 +1169,7 @@ export async function verifyModel(modelId, { capabilities = null } = {}) {
     }
     await saveModelMeta(modelId, {
       packageKey: report.packageKey,
+      modelVersion: spec.version,
       onnxShards: report.onnxShards || storedMeta?.onnxShards || [],
       serverSizes,
       verifiedAt: Date.now(),
