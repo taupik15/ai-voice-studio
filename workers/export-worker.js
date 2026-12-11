@@ -11,8 +11,59 @@
 /* global importScripts, lamejs */
 
 const OPFS_JOBS_DIR = 'studio-jobs';
+const OPFS_EXPORTS_DIR = 'studio-exports';
 const DB_NAME = 'AIVoiceStudio_Data_v1';
 const STORE_JOB_CHUNKS = 'job_chunks';
+const ZIP32_MAX_BYTES = 0xffffffff;
+
+const cancelledRequests = new Set();
+
+function makeExportAbortError() {
+  return Object.assign(new Error('Ekspor dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' });
+}
+
+function checkExportCancelled(requestId) {
+  if (requestId != null && cancelledRequests.has(requestId)) {
+    throw makeExportAbortError();
+  }
+}
+
+function canUseOpfsSyncHandle() {
+  return !!(
+    typeof navigator !== 'undefined' &&
+    navigator.storage &&
+    typeof navigator.storage.getDirectory === 'function' &&
+    typeof FileSystemFileHandle !== 'undefined' &&
+    'createSyncAccessHandle' in FileSystemFileHandle.prototype
+  );
+}
+
+async function getExportsOpfsDir(create = false) {
+  const root = await navigator.storage.getDirectory();
+  return root.getDirectoryHandle(OPFS_EXPORTS_DIR, { create });
+}
+
+async function deleteTempExportFile(fileName) {
+  if (!fileName || !navigator?.storage?.getDirectory) return false;
+  try {
+    const dir = await getExportsOpfsDir(false);
+    await dir.removeEntry(fileName);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function cleanupAllTempExportFiles() {
+  if (!navigator?.storage?.getDirectory) return false;
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(OPFS_EXPORTS_DIR, { recursive: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 let lameLoaded = false;
 function ensureLame() {
@@ -87,10 +138,57 @@ const CRC_TABLE = (() => {
   return t;
 })();
 
-function crc32(bytes) {
-  let c = 0xffffffff;
+function crc32Update(crc, bytes) {
+  let c = crc;
   for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
+  return c;
+}
+
+function crc32(bytes) {
+  return (crc32Update(0xffffffff, bytes) ^ 0xffffffff) >>> 0;
+}
+
+function buildLocalFileHeader(nameBytes, crc, size) {
+  const lfh = new Uint8Array(30 + nameBytes.length);
+  const lv = new DataView(lfh.buffer);
+  lv.setUint32(0, 0x04034b50, true);
+  lv.setUint16(4, 20, true);
+  lv.setUint16(6, 0x0800, true); // UTF-8
+  lv.setUint16(8, 0, true);      // STORE
+  lv.setUint32(14, crc >>> 0, true);
+  lv.setUint32(18, size >>> 0, true);
+  lv.setUint32(22, size >>> 0, true);
+  lv.setUint16(26, nameBytes.length, true);
+  lfh.set(nameBytes, 30);
+  return lfh;
+}
+
+function buildCentralDirectoryHeader(nameBytes, crc, size, localOffset) {
+  const cdh = new Uint8Array(46 + nameBytes.length);
+  const cv = new DataView(cdh.buffer);
+  cv.setUint32(0, 0x02014b50, true);
+  cv.setUint16(4, 20, true);
+  cv.setUint16(6, 20, true);
+  cv.setUint16(8, 0x0800, true);
+  cv.setUint16(10, 0, true);
+  cv.setUint32(16, crc >>> 0, true);
+  cv.setUint32(20, size >>> 0, true);
+  cv.setUint32(24, size >>> 0, true);
+  cv.setUint16(28, nameBytes.length, true);
+  cv.setUint32(42, localOffset >>> 0, true);
+  cdh.set(nameBytes, 46);
+  return cdh;
+}
+
+function buildEocd(entryCount, cdSize, cdOffset) {
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, entryCount, true);
+  ev.setUint16(10, entryCount, true);
+  ev.setUint32(12, cdSize >>> 0, true);
+  ev.setUint32(16, cdOffset >>> 0, true);
+  return eocd;
 }
 
 /** Build a standard STORE (method 0) ZIP Blob from [{ name, bytes: Uint8Array }]. */
@@ -238,34 +336,86 @@ function encodeMp3FromInt16Stream(sampleRate, meta, onProgress) {
 }
 
 /**
- * Assemble a streaming WAV Blob from OPFS/IDB job chunks WITHOUT holding a giant Float32Array in RAM!
- * Applies per-chunk RMS gains & smooth silence gaps (with cosine crossfade on continuation joins).
+ * Computes exact sample count for a joined chunk sequence (accounting for continuation
+ * crossfade overlap and silence gaps) so WAV, MP3, and Split ZIP agree sample-for-sample (QA-03).
  */
-async function buildStreamedWavBlob(jobId, chunksMeta, gains, sampleRate, onProgress) {
-  const blobParts = [null]; // slot 0 reserved for 44-byte WAV header
-  let totalSamples = 0;
-  let pendingTail = null; // Int16Array held only if crossfade is requested on next chunk
+function estimateJoinedSamples(chunksMeta, sampleRate) {
+  let total = 0;
+  let pendingTailLen = 0;
 
   for (let i = 0; i < chunksMeta.length; i++) {
+    const cm = chunksMeta[i];
+    let curLen = cm.samples || 0;
+
+    if (pendingTailLen > 0) {
+      const xf = Math.min(pendingTailLen, Math.floor(curLen / 4));
+      if (xf > 0) {
+        total += pendingTailLen; // (pendingTailLen - xf) unblended prefix + xf blended overlap
+        curLen -= xf;
+      } else {
+        total += pendingTailLen;
+      }
+      pendingTailLen = 0;
+    }
+
+    const isLast = i === chunksMeta.length - 1;
+    const gapSamples = !isLast ? Math.max(0, Math.round(((cm.pauseAfterMs ?? 250) / 1000) * sampleRate)) : 0;
+    const xfReq = !isLast && gapSamples === 0 && (cm.crossfadeMs || 0) > 0
+      ? Math.round((cm.crossfadeMs / 1000) * sampleRate)
+      : 0;
+    const xfLen = Math.min(xfReq, Math.floor(curLen / 4));
+
+    if (xfLen > 0) {
+      total += curLen - xfLen;
+      pendingTailLen = xfLen;
+    } else {
+      total += curLen + gapSamples;
+    }
+  }
+  return total + pendingTailLen;
+}
+
+/**
+ * Unified streaming PCM joiner shared by WAV, MP3, and Split ZIP export (QA-03).
+ * Guarantees:
+ *  - Identical 14 ms symmetric raised-cosine crossfade across WAV, MP3, and Split ZIP.
+ *  - Zero lost or duplicated samples (if incoming chunk is shorter than 4x tail, unblended
+ *    prefix of pendingTail is emitted intact before blending the last xf samples).
+ *  - Zero clipping / volume surge ((1 - w) + w === 1.0 across the overlap window).
+ *  - Paragraph & custom pauses are preserved verbatim without crossfade.
+ */
+async function streamJoinedJobPcm(jobId, chunksMeta, gains, sampleRate, { onPcm, onSilence, onChunkDone, checkCancel = null }) {
+  let totalSamples = 0;
+  let pendingTail = null;
+
+  for (let i = 0; i < chunksMeta.length; i++) {
+    checkCancel?.();
     const cm = chunksMeta[i];
     const raw = await readChunkInt16(jobId, cm);
     let cur = applyGainInt16(raw, gains[i]);
 
-    // Apply incoming crossfade if previous chunk handed over an overlap tail
+    // Apply incoming crossfade if previous chunk handed over a continuation overlap tail
     if (pendingTail && pendingTail.length > 0) {
       const xf = Math.min(pendingTail.length, Math.floor(cur.length / 4));
       if (xf > 0) {
+        const prefixLen = pendingTail.length - xf;
+        if (prefixLen > 0) {
+          const prefix = pendingTail.subarray(0, prefixLen);
+          onPcm(prefix);
+          totalSamples += prefix.length;
+        }
+        const tailOverlap = pendingTail.subarray(prefixLen);
         const blended = new Int16Array(xf);
         for (let k = 0; k < xf; k++) {
-          const w = 0.5 - 0.5 * Math.cos((Math.PI * k) / xf);
-          const v = Math.round(pendingTail[k] * (1 - w) + cur[k] * w);
+          const w = 0.5 - 0.5 * Math.cos((Math.PI * (k + 0.5)) / xf);
+          const v = Math.round(tailOverlap[k] * (1 - w) + cur[k] * w);
           blended[k] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
         }
-        blobParts.push(new Uint8Array(blended.buffer, blended.byteOffset, blended.byteLength));
+        onPcm(blended);
         totalSamples += blended.length;
         cur = cur.subarray(xf);
       } else {
-        blobParts.push(new Uint8Array(pendingTail.buffer, pendingTail.byteOffset, pendingTail.byteLength));
+        onPcm(pendingTail);
         totalSamples += pendingTail.length;
       }
       pendingTail = null;
@@ -273,58 +423,76 @@ async function buildStreamedWavBlob(jobId, chunksMeta, gains, sampleRate, onProg
 
     const isLast = i === chunksMeta.length - 1;
     const gapSamples = !isLast ? Math.max(0, Math.round(((cm.pauseAfterMs ?? 250) / 1000) * sampleRate)) : 0;
-    const xfReq = !isLast && gapSamples === 0 && cm.crossfadeMs > 0 ? Math.round((cm.crossfadeMs / 1000) * sampleRate) : 0;
+    const xfReq = !isLast && gapSamples === 0 && (cm.crossfadeMs || 0) > 0
+      ? Math.round((cm.crossfadeMs / 1000) * sampleRate)
+      : 0;
     const xfLen = Math.min(xfReq, Math.floor(cur.length / 4));
 
     if (xfLen > 0) {
       const body = cur.subarray(0, cur.length - xfLen);
       pendingTail = cur.slice(cur.length - xfLen);
-      blobParts.push(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
-      totalSamples += body.length;
+      if (body.length > 0) {
+        onPcm(body);
+        totalSamples += body.length;
+      }
     } else {
-      blobParts.push(new Uint8Array(cur.buffer, cur.byteOffset, cur.byteLength));
-      totalSamples += cur.length;
+      if (cur.length > 0) {
+        onPcm(cur);
+        totalSamples += cur.length;
+      }
       if (gapSamples > 0) {
-        blobParts.push(new Uint8Array(gapSamples * 2)); // zero-filled Int16 silence
+        onSilence(gapSamples);
         totalSamples += gapSamples;
       }
     }
 
-    onProgress?.(Math.min(99, Math.round(((i + 1) / chunksMeta.length) * 100)));
+    onChunkDone?.(i + 1, chunksMeta.length);
   }
 
   if (pendingTail && pendingTail.length > 0) {
-    blobParts.push(new Uint8Array(pendingTail.buffer, pendingTail.byteOffset, pendingTail.byteLength));
+    onPcm(pendingTail);
     totalSamples += pendingTail.length;
   }
+
+  return totalSamples;
+}
+
+/**
+ * Assemble a streaming WAV Blob from OPFS/IDB job chunks WITHOUT holding a giant Float32Array in RAM!
+ */
+async function buildStreamedWavBlob(jobId, chunksMeta, gains, sampleRate, onProgress) {
+  const blobParts = [null]; // slot 0 reserved for 44-byte WAV header
+  const totalSamples = await streamJoinedJobPcm(jobId, chunksMeta, gains, sampleRate, {
+    onPcm(pcm16) {
+      blobParts.push(new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength));
+    },
+    onSilence(samples) {
+      blobParts.push(new Uint8Array(samples * 2));
+    },
+    onChunkDone(done, total) {
+      onProgress?.(Math.min(99, Math.round((done / total) * 100)));
+    },
+  });
 
   blobParts[0] = buildWavHeader(totalSamples, sampleRate);
   return { blob: new Blob(blobParts, { type: 'audio/wav' }), totalSamples };
 }
 
 /**
- * Stream MP3 directly from OPFS/IDB job chunks OR from a single Int16Array / WAV Blob!
+ * Stream MP3 directly from OPFS/IDB job chunks using the EXACT same crossfade/gap joiner as WAV (QA-03)!
  */
 async function exportMp3FromJob(jobId, chunksMeta, gains, sampleRate, meta, onProgress) {
-  let estTotalSamples = 0;
-  for (let i = 0; i < chunksMeta.length; i++) {
-    estTotalSamples += chunksMeta[i].samples || 0;
-    if (i < chunksMeta.length - 1) {
-      estTotalSamples += Math.max(0, Math.round(((chunksMeta[i].pauseAfterMs ?? 250) / 1000) * sampleRate));
-    }
-  }
-
+  const estTotalSamples = estimateJoinedSamples(chunksMeta, sampleRate);
   const stream = encodeMp3FromInt16Stream(sampleRate, meta, onProgress);
-  for (let i = 0; i < chunksMeta.length; i++) {
-    const cm = chunksMeta[i];
-    const raw = await readChunkInt16(jobId, cm);
-    const cur = applyGainInt16(raw, gains[i]);
-    stream.push(cur, estTotalSamples);
-    if (i < chunksMeta.length - 1) {
-      const gapSamples = Math.max(0, Math.round(((cm.pauseAfterMs ?? 250) / 1000) * sampleRate));
-      stream.pushSilence(gapSamples, estTotalSamples);
-    }
-  }
+
+  await streamJoinedJobPcm(jobId, chunksMeta, gains, sampleRate, {
+    onPcm(pcm16) {
+      stream.push(pcm16, estTotalSamples);
+    },
+    onSilence(samples) {
+      stream.pushSilence(samples, estTotalSamples);
+    },
+  });
   return stream.finish();
 }
 
@@ -338,11 +506,7 @@ async function exportMp3FromSingleBuffer(pcm16, sampleRate, meta, onProgress) {
   return stream.finish();
 }
 
-/**
- * Export split parts as a ZIP archive (e.g. every ~5 minutes or N chunks per part)
- * for extra-long audiobooks & multi-chapter narration.
- */
-async function exportSplitZipFromJob(jobId, chunksMeta, gains, sampleRate, format, partMinutes, baseName, meta, onProgress, splitMode = null) {
+function groupSplitChunks(chunksMeta, gains, sampleRate, splitMode, partMinutes) {
   const groups = [];
   let curGroup = [];
 
@@ -356,7 +520,6 @@ async function exportSplitZipFromJob(jobId, chunksMeta, gains, sampleRate, forma
       }
     }
     if (curGroup.length > 0) groups.push(curGroup);
-    // If script had no blank-line paragraph breaks at all, split per chunk so ZIP still has separate parts
     if (groups.length === 1 && chunksMeta.length > 1) {
       groups.length = 0;
       for (let i = 0; i < chunksMeta.length; i++) {
@@ -369,7 +532,12 @@ async function exportSplitZipFromJob(jobId, chunksMeta, gains, sampleRate, forma
     let curSec = 0;
     for (let i = 0; i < chunksMeta.length; i++) {
       const cm = chunksMeta[i];
-      const dur = (cm.samples || 0) / sampleRate + ((cm.pauseAfterMs || 0) / 1000);
+      const chunkSec = (cm.samples || 0) / sampleRate;
+      const gapSec = (cm.pauseAfterMs || 0) / 1000;
+      const xfSec = gapSec === 0 && (cm.crossfadeMs || 0) > 0 && i < chunksMeta.length - 1
+        ? Math.min(cm.crossfadeMs / 1000, chunkSec * 0.25)
+        : 0;
+      const dur = Math.max(0, chunkSec + gapSec - xfSec);
       if (curGroup.length > 0 && curSec + dur > maxSecPerPart) {
         groups.push(curGroup);
         curGroup = [];
@@ -380,42 +548,389 @@ async function exportSplitZipFromJob(jobId, chunksMeta, gains, sampleRate, forma
     }
     if (curGroup.length > 0) groups.push(curGroup);
   }
+  return groups;
+}
 
-  const zipEntries = [];
+/**
+ * QA-07B Primary Path: Single-pass streaming Split ZIP directly into OPFS via SyncAccessHandle.
+ * Keeps peak worker RAM flat (~1–2 MiB regardless of WAV duration or part count) by writing each
+ * PCM chunk directly to disk while updating CRC32 incrementally, then patching LFH in-place.
+ * Returns a disk-backed OPFS File (`fh.getFile()`) + `tempExportFile` for safe post-download cleanup.
+ */
+async function exportSplitZipViaOpfs({
+  requestId,
+  jobId,
+  groups,
+  sampleRate,
+  format,
+  baseName,
+  meta,
+  onProgress,
+}) {
+  const enc = new TextEncoder();
+  const tmpName = `zip_${Date.now()}_${requestId}.zip`;
+  const dir = await getExportsOpfsDir(true);
+  const fh = await dir.getFileHandle(tmpName, { create: true });
+  const access = await fh.createSyncAccessHandle();
+  const checkCancel = () => checkExportCancelled(requestId);
+
+  let writePos = 0;
+  const cdEntries = [];
+  const writeBytes = (u8) => {
+    if (!u8 || u8.byteLength === 0) return;
+    if (writePos + u8.byteLength > ZIP32_MAX_BYTES) {
+      throw new Error('Ukuran arsip ZIP melampaui batas standar ZIP32 (4 GB). Gunakan format MP3 untuk naskah ekstra panjang.');
+    }
+    access.write(u8, { at: writePos });
+    writePos += u8.byteLength;
+  };
+
+  let succeeded = false;
+  try {
+    access.truncate(0);
+    const silenceZeroSlice = new Uint8Array(Math.min(sampleRate, 24000) * 2);
+
+    for (let g = 0; g < groups.length; g++) {
+      checkCancel();
+      const grp = groups[g];
+      const grpMeta = grp.map((x) => x.cm);
+      const grpGains = grp.map((x) => x.gain);
+      const partLabel = String(g + 1).padStart(2, '0');
+      const partName = `${baseName || 'ai-voice'}-bagian-${partLabel}.${format === 'mp3' ? 'mp3' : 'wav'}`;
+      const nameBytes = enc.encode(partName);
+      const partTitle = `${meta?.title || 'AI Voice Studio'} (Bagian ${g + 1}/${groups.length})`;
+
+      const entryOffset = writePos;
+      // Write placeholder Local File Header (CRC & size patched in-place after streaming finishes)
+      writeBytes(buildLocalFileHeader(nameBytes, 0, 0));
+      const dataStartOffset = writePos;
+
+      let crcState = 0xffffffff;
+      let entryBytes = 0;
+      const writeDataSlice = (u8) => {
+        if (!u8 || u8.byteLength === 0) return;
+        crcState = crc32Update(crcState, u8);
+        writeBytes(u8);
+        entryBytes += u8.byteLength;
+      };
+
+      if (format === 'mp3') {
+        ensureLame();
+        const encoder = new lamejs.Mp3Encoder(1, sampleRate, 128);
+        const blockSize = 1152;
+        const estSamples = estimateJoinedSamples(grpMeta, sampleRate);
+        let encodedSamples = 0;
+
+        writeDataSlice(buildId3v2Header({ ...meta, title: partTitle }));
+
+        const pushInt16ToMp3 = (pcm16) => {
+          for (let i = 0; i < pcm16.length; i += blockSize) {
+            const slice = pcm16.subarray(i, i + blockSize);
+            const mp3buf = encoder.encodeBuffer(slice);
+            if (mp3buf.length > 0) {
+              writeDataSlice(new Uint8Array(mp3buf.buffer, mp3buf.byteOffset, mp3buf.byteLength));
+            }
+          }
+          encodedSamples += pcm16.length;
+          if (estSamples > 0) {
+            const partFrac = Math.min(1, encodedSamples / estSamples);
+            const overall = Math.min(95, Math.round(((g + partFrac) / groups.length) * 95));
+            onProgress?.(overall, `Mengemas MP3 Bagian ${g + 1}/${groups.length}...`);
+          }
+        };
+
+        await streamJoinedJobPcm(jobId, grpMeta, grpGains, sampleRate, {
+          checkCancel,
+          onPcm(pcm16) {
+            pushInt16ToMp3(pcm16);
+          },
+          onSilence(samples) {
+            const zeros = new Int16Array(Math.min(samples, sampleRate));
+            let left = samples;
+            while (left > 0) {
+              checkCancel();
+              const take = Math.min(left, zeros.length);
+              pushInt16ToMp3(take === zeros.length ? zeros : zeros.subarray(0, take));
+              left -= take;
+            }
+          },
+        });
+
+        const end = encoder.flush();
+        if (end.length > 0) {
+          writeDataSlice(new Uint8Array(end.buffer, end.byteOffset, end.byteLength));
+        }
+      } else {
+        // WAV: stream 44-byte header + joined PCM chunks directly into OPFS ZIP without buffering whole WAV!
+        const estSamples = estimateJoinedSamples(grpMeta, sampleRate);
+        const wavHdr = buildWavHeader(estSamples, sampleRate);
+        const wavHdrOffset = writePos;
+        writeBytes(wavHdr); // CRC for WAV header computed after final sample count is confirmed
+        let pcmCrcState = crc32Update(0xffffffff, wavHdr);
+        let writtenSamples = 0;
+
+        await streamJoinedJobPcm(jobId, grpMeta, grpGains, sampleRate, {
+          checkCancel,
+          onPcm(pcm16) {
+            const u8 = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
+            pcmCrcState = crc32Update(pcmCrcState, u8);
+            writeBytes(u8);
+            writtenSamples += pcm16.length;
+          },
+          onSilence(samples) {
+            let leftBytes = samples * 2;
+            while (leftBytes > 0) {
+              checkCancel();
+              const take = Math.min(leftBytes, silenceZeroSlice.byteLength);
+              const view = take === silenceZeroSlice.byteLength ? silenceZeroSlice : silenceZeroSlice.subarray(0, take);
+              pcmCrcState = crc32Update(pcmCrcState, view);
+              writeBytes(view);
+              leftBytes -= take;
+            }
+            writtenSamples += samples;
+          },
+          onChunkDone(done, total) {
+            const overall = Math.min(95, Math.round(((g + done / total) / groups.length) * 95));
+            onProgress?.(overall, `Mengemas WAV Bagian ${g + 1}/${groups.length} (OPFS streaming)...`);
+          },
+        });
+
+        entryBytes = 44 + writtenSamples * 2;
+        if (writtenSamples !== estSamples) {
+          // Patch WAV header in-place and recompute CRC cleanly from OPFS if sample count differed
+          const fixedHdr = buildWavHeader(writtenSamples, sampleRate);
+          access.write(fixedHdr, { at: wavHdrOffset });
+          let recomputed = crc32Update(0xffffffff, fixedHdr);
+          const scanBuf = new Uint8Array(Math.min(512 * 1024, writtenSamples * 2));
+          let pos = wavHdrOffset + 44;
+          let rem = writtenSamples * 2;
+          while (rem > 0) {
+            const take = Math.min(rem, scanBuf.byteLength);
+            const slice = take === scanBuf.byteLength ? scanBuf : scanBuf.subarray(0, take);
+            access.read(slice, { at: pos });
+            recomputed = crc32Update(recomputed, slice);
+            pos += take;
+            rem -= take;
+          }
+          crcState = recomputed;
+        } else {
+          crcState = pcmCrcState;
+        }
+      }
+
+      const finalCrc = (crcState ^ 0xffffffff) >>> 0;
+      // Patch LFH CRC + compressed size + uncompressed size in-place
+      const patch = new Uint8Array(12);
+      const pv = new DataView(patch.buffer);
+      pv.setUint32(0, finalCrc, true);
+      pv.setUint32(4, entryBytes >>> 0, true);
+      pv.setUint32(8, entryBytes >>> 0, true);
+      access.write(patch, { at: entryOffset + 14 });
+
+      cdEntries.push({ nameBytes, crc: finalCrc, size: entryBytes, offset: entryOffset });
+      if (writePos !== dataStartOffset + entryBytes) {
+        throw new Error(`Inkonsistensi offset arsip ZIP pada ${partName}`);
+      }
+    }
+
+    checkCancel();
+    onProgress?.(98, 'Menyusun direktori arsip ZIP...');
+    const cdOffset = writePos;
+    let cdSize = 0;
+    for (const cd of cdEntries) {
+      const cdh = buildCentralDirectoryHeader(cd.nameBytes, cd.crc, cd.size, cd.offset);
+      writeBytes(cdh);
+      cdSize += cdh.byteLength;
+    }
+    writeBytes(buildEocd(cdEntries.length, cdSize, cdOffset));
+    access.flush();
+    succeeded = true;
+  } finally {
+    try { access.close(); } catch { /* ignore */ }
+    if (!succeeded) {
+      await deleteTempExportFile(tmpName).catch(() => {});
+    }
+  }
+
+  const file = await fh.getFile();
+  return { blob: file, tempExportFile: tmpName, usedOpfsStreaming: true, partCount: groups.length };
+}
+
+/**
+ * QA-07B Fallback Path (no OPFS SyncAccessHandle): Zero-duplication Blob ZIP assembly.
+ * Avoids `await partBlob.arrayBuffer()` copies by streaming PCM/MP3 slices directly into
+ * ZIP parts while computing incremental CRC32 in-place (~50% lower RAM than v3.5.4).
+ */
+async function exportSplitZipViaBlobFallback({
+  requestId,
+  jobId,
+  groups,
+  sampleRate,
+  format,
+  baseName,
+  meta,
+  onProgress,
+}) {
+  const enc = new TextEncoder();
+  const zipParts = [];
+  const centralHeaders = [];
+  let offset = 0;
+  const checkCancel = () => checkExportCancelled(requestId);
+
   for (let g = 0; g < groups.length; g++) {
+    checkCancel();
     const grp = groups[g];
     const grpMeta = grp.map((x) => x.cm);
     const grpGains = grp.map((x) => x.gain);
     const partLabel = String(g + 1).padStart(2, '0');
+    const partName = `${baseName || 'ai-voice'}-bagian-${partLabel}.${format === 'mp3' ? 'mp3' : 'wav'}`;
+    const nameBytes = enc.encode(partName);
     const partTitle = `${meta?.title || 'AI Voice Studio'} (Bagian ${g + 1}/${groups.length})`;
-    let partBlob;
+
+    const lfh = buildLocalFileHeader(nameBytes, 0, 0);
+    const entryOffset = offset;
+    zipParts.push(lfh);
+    offset += lfh.byteLength;
+
+    let crcState = 0xffffffff;
+    let entryBytes = 0;
+    const pushEntrySlice = (u8) => {
+      if (!u8 || u8.byteLength === 0) return;
+      crcState = crc32Update(crcState, u8);
+      zipParts.push(u8);
+      entryBytes += u8.byteLength;
+      offset += u8.byteLength;
+    };
+
     if (format === 'mp3') {
-      partBlob = await exportMp3FromJob(jobId, grpMeta, grpGains, sampleRate, { ...meta, title: partTitle }, (p) => {
-        const overall = Math.round(((g + p / 100) / groups.length) * 95);
-        onProgress?.(overall, `Mengemas MP3 Bagian ${g + 1}/${groups.length}...`);
+      ensureLame();
+      const encoder = new lamejs.Mp3Encoder(1, sampleRate, 128);
+      const blockSize = 1152;
+      const estSamples = estimateJoinedSamples(grpMeta, sampleRate);
+      let encodedSamples = 0;
+
+      pushEntrySlice(buildId3v2Header({ ...meta, title: partTitle }));
+
+      const pushInt16 = (pcm16) => {
+        for (let i = 0; i < pcm16.length; i += blockSize) {
+          const slice = pcm16.subarray(i, i + blockSize);
+          const mp3buf = encoder.encodeBuffer(slice);
+          if (mp3buf.length > 0) {
+            pushEntrySlice(new Uint8Array(mp3buf.buffer, mp3buf.byteOffset, mp3buf.byteLength));
+          }
+        }
+        encodedSamples += pcm16.length;
+        if (estSamples > 0) {
+          const overall = Math.min(95, Math.round(((g + Math.min(1, encodedSamples / estSamples)) / groups.length) * 95));
+          onProgress?.(overall, `Mengemas MP3 Bagian ${g + 1}/${groups.length}...`);
+        }
+      };
+
+      await streamJoinedJobPcm(jobId, grpMeta, grpGains, sampleRate, {
+        checkCancel,
+        onPcm: pushInt16,
+        onSilence(samples) {
+          const zeros = new Int16Array(Math.min(samples, sampleRate));
+          let left = samples;
+          while (left > 0) {
+            checkCancel();
+            const take = Math.min(left, zeros.length);
+            pushInt16(take === zeros.length ? zeros : zeros.subarray(0, take));
+            left -= take;
+          }
+        },
       });
+      const end = encoder.flush();
+      if (end.length > 0) pushEntrySlice(new Uint8Array(end.buffer, end.byteOffset, end.byteLength));
     } else {
-      const res = await buildStreamedWavBlob(jobId, grpMeta, grpGains, sampleRate, (p) => {
-        const overall = Math.round(((g + p / 100) / groups.length) * 95);
-        onProgress?.(overall, `Mengemas WAV Bagian ${g + 1}/${groups.length}...`);
+      const estSamples = estimateJoinedSamples(grpMeta, sampleRate);
+      const wavHdrIdx = zipParts.length;
+      const wavHdr = buildWavHeader(estSamples, sampleRate);
+      pushEntrySlice(wavHdr);
+      let writtenSamples = 0;
+
+      await streamJoinedJobPcm(jobId, grpMeta, grpGains, sampleRate, {
+        checkCancel,
+        onPcm(pcm16) {
+          pushEntrySlice(new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength));
+          writtenSamples += pcm16.length;
+        },
+        onSilence(samples) {
+          pushEntrySlice(new Uint8Array(samples * 2));
+          writtenSamples += samples;
+        },
+        onChunkDone(done, total) {
+          const overall = Math.min(95, Math.round(((g + done / total) / groups.length) * 95));
+          onProgress?.(overall, `Mengemas WAV Bagian ${g + 1}/${groups.length}...`);
+        },
       });
-      partBlob = res.blob;
+
+      if (writtenSamples !== estSamples) {
+        const fixedHdr = buildWavHeader(writtenSamples, sampleRate);
+        zipParts[wavHdrIdx] = fixedHdr;
+        crcState = 0xffffffff;
+        for (let idx = wavHdrIdx; idx < zipParts.length; idx++) {
+          crcState = crc32Update(crcState, zipParts[idx]);
+        }
+      }
     }
-    const bytes = new Uint8Array(await partBlob.arrayBuffer());
-    zipEntries.push({
-      name: `${baseName || 'ai-voice'}-bagian-${partLabel}.${format === 'mp3' ? 'mp3' : 'wav'}`,
-      bytes,
-    });
+
+    const finalCrc = (crcState ^ 0xffffffff) >>> 0;
+    const lv = new DataView(lfh.buffer);
+    lv.setUint32(14, finalCrc, true);
+    lv.setUint32(18, entryBytes >>> 0, true);
+    lv.setUint32(22, entryBytes >>> 0, true);
+    centralHeaders.push(buildCentralDirectoryHeader(nameBytes, finalCrc, entryBytes, entryOffset));
   }
 
+  checkCancel();
   onProgress?.(98, 'Menyusun arsip ZIP...');
-  return buildZipBlob(zipEntries);
+  let cdSize = 0;
+  for (const ch of centralHeaders) cdSize += ch.byteLength;
+  const eocd = buildEocd(centralHeaders.length, cdSize, offset);
+  return {
+    blob: new Blob([...zipParts, ...centralHeaders, eocd], { type: 'application/zip' }),
+    tempExportFile: null,
+    usedOpfsStreaming: false,
+    partCount: groups.length,
+  };
+}
+
+/**
+ * Export split parts as a ZIP archive (WAV or MP3).
+ * Uses OPFS SyncAccessHandle single-pass streaming when available (flat RAM on Safari iOS/Chrome),
+ * and falls back cleanly to zero-duplication Blob assembly otherwise.
+ */
+async function exportSplitZipFromJob(jobId, chunksMeta, gains, sampleRate, format, partMinutes, baseName, meta, onProgress, splitMode = null, requestId = null) {
+  const groups = groupSplitChunks(chunksMeta, gains, sampleRate, splitMode, partMinutes);
+  const opts = { requestId, jobId, groups, sampleRate, format, baseName, meta, onProgress };
+
+  if (canUseOpfsSyncHandle()) {
+    try {
+      return await exportSplitZipViaOpfs(opts);
+    } catch (err) {
+      if (err?.name === 'AbortError' || err?.code === 'aborted') throw err;
+      console.warn('[export-worker] OPFS streaming ZIP unavailable, falling back to Blob:', err?.message);
+    }
+  }
+  return await exportSplitZipViaBlobFallback(opts);
 }
 
 self.onmessage = async (e) => {
   const msg = e.data;
   if (!msg) return;
   const { requestId } = msg;
+
+  if (msg.type === 'cancel-export') {
+    if (msg.targetRequestId != null) cancelledRequests.add(msg.targetRequestId);
+    return;
+  }
+  if (msg.type === 'cleanup-export-temp') {
+    if (msg.tempExportFile) await deleteTempExportFile(msg.tempExportFile);
+    else await cleanupAllTempExportFiles();
+    if (requestId != null) postMessage({ type: 'result', requestId, cleaned: true });
+    return;
+  }
 
   try {
     if (msg.type === 'assemble-wav') {
@@ -452,7 +967,7 @@ self.onmessage = async (e) => {
       );
       postMessage({ type: 'result', requestId, blob });
     } else if (msg.type === 'export-zip-job') {
-      const blob = await exportSplitZipFromJob(
+      const res = await exportSplitZipFromJob(
         msg.jobId,
         msg.chunksMeta,
         msg.gains,
@@ -462,11 +977,26 @@ self.onmessage = async (e) => {
         msg.baseName || 'ai-voice',
         msg.meta,
         (pct, detail) => postMessage({ type: 'progress', requestId, percent: pct, detail }),
-        msg.splitMode || null
+        msg.splitMode || null,
+        requestId
       );
-      postMessage({ type: 'result', requestId, blob });
+      postMessage({
+        type: 'result',
+        requestId,
+        blob: res.blob,
+        tempExportFile: res.tempExportFile || null,
+        usedOpfsStreaming: !!res.usedOpfsStreaming,
+        partCount: res.partCount || 1,
+      });
     }
   } catch (err) {
-    postMessage({ type: 'error', requestId, message: err?.message || String(err) });
+    postMessage({
+      type: 'error',
+      requestId,
+      code: err?.code || (err?.name === 'AbortError' ? 'aborted' : 'export-failed'),
+      message: err?.message || String(err),
+    });
+  } finally {
+    if (requestId != null) cancelledRequests.delete(requestId);
   }
 };

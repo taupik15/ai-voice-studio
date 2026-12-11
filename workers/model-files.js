@@ -24,6 +24,8 @@ export const MANIFEST_CACHE = 'ai-voice-studio-manifests-v2';
 const DEFAULT_MAX_CONNECTIONS = 6;
 const MAX_ATTEMPTS = 4;
 const DISK_DIR = 'vl-models';
+const STAGING_DISK_DIR = 'vl-models-staging';
+export const STAGING_CACHE_PREFIX = 'ai-voice-studio-staging-';
 
 const partKey = (url, size, i) => `${url}${url.includes('?') ? '&' : '?'}vl-size=${size}&vl-part=${i}`;
 const indexKey = (url) => `${url}${url.includes('?') ? '&' : '?'}vl-parts`;
@@ -157,11 +159,11 @@ export async function headSize(url, { signal = null } = {}) {
 
 // ─── Manifest / JSON Cache Helpers (Offline-First) ──────────────────────────
 
-export async function saveManifestJson(url, data) {
+export async function saveManifestJson(url, data, { cacheName = MANIFEST_CACHE } = {}) {
   if (typeof caches === 'undefined') return false;
   try {
     const text = typeof data === 'string' ? data : JSON.stringify(data);
-    const cache = await caches.open(MANIFEST_CACHE);
+    const cache = await caches.open(cacheName);
     const bytes = new TextEncoder().encode(text);
     await cache.put(
       url,
@@ -179,10 +181,10 @@ export async function saveManifestJson(url, data) {
   }
 }
 
-export async function readCachedManifestJson(url) {
+export async function readCachedManifestJson(url, { cacheName = MANIFEST_CACHE } = {}) {
   if (typeof caches === 'undefined') return null;
   try {
-    const cache = await caches.open(MANIFEST_CACHE);
+    const cache = await caches.open(cacheName);
     const resp = await cache.match(url);
     if (!resp) return null;
     const text = await resp.text();
@@ -192,7 +194,7 @@ export async function readCachedManifestJson(url) {
   }
 }
 
-export async function inspectManifestCacheFile(url) {
+export async function inspectManifestCacheFile(url, { cacheName = MANIFEST_CACHE } = {}) {
   if (typeof caches === 'undefined') {
     return {
       url,
@@ -209,7 +211,7 @@ export async function inspectManifestCacheFile(url) {
     };
   }
   try {
-    const cache = await caches.open(MANIFEST_CACHE);
+    const cache = await caches.open(cacheName);
     const resp = await cache.match(url);
     if (!resp) {
       return {
@@ -258,9 +260,9 @@ export async function inspectManifestCacheFile(url) {
   }
 }
 
-export async function fetchAndCacheManifestJson(url, { signal = null, localOnly = false, forceRefresh = false } = {}) {
+export async function fetchAndCacheManifestJson(url, { signal = null, localOnly = false, forceRefresh = false, cacheName = MANIFEST_CACHE } = {}) {
   if (!forceRefresh) {
-    const cached = await readCachedManifestJson(url);
+    const cached = await readCachedManifestJson(url, { cacheName });
     if (cached) return cached;
   }
   if (localOnly) {
@@ -273,7 +275,7 @@ export async function fetchAndCacheManifestJson(url, { signal = null, localOnly 
       if (!resp.ok) throw httpError(resp.status, url);
       const text = await resp.text();
       const parsed = JSON.parse(text);
-      await saveManifestJson(url, text);
+      await saveManifestJson(url, text, { cacheName });
       return parsed;
     } catch (err) {
       lastErr = err;
@@ -316,17 +318,19 @@ export function diskName(url) {
   return `${new URL(url).pathname.split('/').pop().replace(/[^\w.-]/g, '_')}-${(h >>> 0).toString(16)}`;
 }
 
-const diskDir = async (create = false) =>
-  (await navigator.storage.getDirectory()).getDirectoryHandle(DISK_DIR, { create });
+const diskDir = async (create = false, stagingId = null) => {
+  const root = await navigator.storage.getDirectory();
+  if (!stagingId) {
+    return root.getDirectoryHandle(DISK_DIR, { create });
+  }
+  const base = await root.getDirectoryHandle(STAGING_DISK_DIR, { create });
+  return base.getDirectoryHandle(String(stagingId), { create });
+};
 
-/**
- * Reads OPFS chunk state for `url` WITHOUT needing createSyncAccessHandle.
- * Supports both legacy 32 MB `.parts` and granular 4 MB `.subparts` checkpoints!
- */
-export async function inspectDiskFileReadOnly(url) {
+export async function inspectDiskFileReadOnly(url, { stagingId = null } = {}) {
   if (!opfsAvailable()) return null;
   try {
-    const dir = await diskDir(false);
+    const dir = await diskDir(false, stagingId);
     const name = diskName(url);
     let file = null;
     try {
@@ -592,12 +596,12 @@ async function inspectCacheOnly(cache, url, { exactSize = 0, minBytes = 0, allow
 export async function inspectFileDetailed(
   cache,
   url,
-  { allowNetwork = false, exactSize = 0, minBytes = 0, expectedSize = 0 } = {}
+  { allowNetwork = false, exactSize = 0, minBytes = 0, expectedSize = 0, stagingId = null } = {}
 ) {
   const effectiveExact = exactSize || expectedSize || 0;
   let opfsReport = null;
 
-  const disk = await inspectDiskFileReadOnly(url);
+  const disk = await inspectDiskFileReadOnly(url, { stagingId });
   if (disk && disk.exists) {
     const sz = checkSizeValidity(disk.size, { exactSize: effectiveExact, minBytes });
     const isComplete = disk.complete && sz.ok;
@@ -695,7 +699,7 @@ export function expectedBinSizeFromManifest(manifest) {
   return maxEnd;
 }
 
-const MAX_SHA256_BYTES = 25 * 1024 * 1024;
+export const MAX_SHA256_BYTES = 25 * 1024 * 1024; // 25 MiB safe non-streaming RAM cap (iPhone Safari safe)
 
 export async function computeSha256Hex(bufferOrView) {
   if (typeof crypto === 'undefined' || !crypto.subtle) return null;
@@ -714,114 +718,377 @@ export async function computeSha256Hex(bufferOrView) {
   }
 }
 
+/**
+ * Evaluates SHA-256 integrity strictly without exceeding MAX_SHA256_BYTES in RAM (QA-02).
+ * Never claims `sha256_verified` unless `expectedSha256` was actually computed and matched.
+ */
+export async function evaluateSha256Integrity({ size = 0, expectedSha256 = null, readFullBuffer = null, preloadedBuffer = null } = {}) {
+  const normExpected = typeof expectedSha256 === 'string' && /^[0-9a-f]{64}$/i.test(expectedSha256.trim())
+    ? expectedSha256.trim().toLowerCase()
+    : null;
+
+  if (size > MAX_SHA256_BYTES) {
+    return {
+      ok: true,
+      sha256: null,
+      expectedSha256: normExpected,
+      integrityStatus: 'size_structure_valid',
+      sha256SkippedReason: 'File > 25 MiB (diperiksa ukuran & struktur saja demi keamanan RAM iPhone)',
+      reason: null,
+    };
+  }
+
+  let buf = preloadedBuffer;
+  if (!buf && typeof readFullBuffer === 'function') {
+    buf = await readFullBuffer();
+  }
+  if (!buf || buf.byteLength === 0) {
+    return {
+      ok: false,
+      sha256: null,
+      expectedSha256: normExpected,
+      integrityStatus: 'corrupted',
+      sha256SkippedReason: null,
+      reason: 'Konten file tidak dapat dibaca untuk pemeriksaan SHA-256',
+    };
+  }
+
+  const sha256 = await computeSha256Hex(buf);
+  if (normExpected) {
+    if (!sha256) {
+      return {
+        ok: true,
+        sha256: null,
+        expectedSha256: normExpected,
+        integrityStatus: 'size_structure_valid',
+        sha256SkippedReason: 'Web Crypto SHA-256 tidak tersedia pada konteks browser ini',
+        reason: null,
+      };
+    }
+    if (sha256.toLowerCase() !== normExpected) {
+      return {
+        ok: false,
+        sha256,
+        expectedSha256: normExpected,
+        integrityStatus: 'sha256_mismatch',
+        sha256SkippedReason: null,
+        reason: `Checksum SHA-256 tidak cocok (diharapkan ${normExpected.slice(0, 10)}…, aktual ${sha256.slice(0, 10)}…)`,
+      };
+    }
+    return {
+      ok: true,
+      sha256,
+      expectedSha256: normExpected,
+      integrityStatus: 'sha256_verified',
+      sha256SkippedReason: null,
+      reason: null,
+    };
+  }
+
+  return {
+    ok: true,
+    sha256,
+    expectedSha256: null,
+    integrityStatus: 'checksum_unavailable',
+    sha256SkippedReason: null,
+    reason: null,
+  };
+}
+
 export async function verifyStoredFile(
   cache,
   url,
-  { kind = 'binary', jsonType = null, expectedMinBytes = 1, exactSize = 0, minBytes = 0, expectedSha256 = null } = {}
+  { kind = 'binary', jsonType = null, expectedMinBytes = 1, exactSize = 0, minBytes = 0, expectedSha256 = null, stagingId = null, manifestCacheName = MANIFEST_CACHE } = {}
 ) {
   const effectiveMin = Math.max(expectedMinBytes || 0, minBytes || 0);
 
+  // 1. Manifest Cache (JSON manifests)
   if (kind === 'json' && !cache) {
-    const info = await inspectManifestCacheFile(url);
-    if (!info.complete) return { ...info, verified: false, reason: info.reason || 'Manifest belum tersimpan' };
-    const parsed = await readCachedManifestJson(url);
-    if (!parsed) return { ...info, verified: false, corrupted: true, reason: 'Manifest gagal diparse sebagai JSON' };
-    const check = validateJsonStructure(parsed, jsonType);
-    let sha256 = null;
-    if (check.ok && typeof caches !== 'undefined') {
+    const info = await inspectManifestCacheFile(url, { cacheName: manifestCacheName });
+    if (!info.complete) {
+      return {
+        ...info,
+        verified: false,
+        integrityStatus: info.corrupted ? 'corrupted' : 'incomplete',
+        expectedSha256: expectedSha256 || null,
+        reason: info.reason || 'Manifest belum tersimpan',
+      };
+    }
+    let rawBuf = null;
+    if (typeof caches !== 'undefined') {
       try {
-        const mc = await caches.open(MANIFEST_CACHE);
+        const mc = await caches.open(manifestCacheName);
         const rawResp = await mc.match(url);
-        if (rawResp) sha256 = await computeSha256Hex(await rawResp.arrayBuffer());
+        if (rawResp) rawBuf = await rawResp.arrayBuffer();
       } catch { /* ignore */ }
     }
-    if (check.ok && expectedSha256 && sha256 && sha256.toLowerCase() !== expectedSha256.toLowerCase()) {
-      return { ...info, sha256, verified: false, corrupted: true, reason: 'Checksum SHA-256 manifest tidak cocok' };
+    if (!rawBuf || rawBuf.byteLength < effectiveMin) {
+      return {
+        ...info,
+        verified: false,
+        corrupted: true,
+        integrityStatus: 'corrupted',
+        expectedSha256: expectedSha256 || null,
+        reason: 'Manifest di cache kosong atau terpotong',
+      };
     }
-    return { ...info, sha256, verified: check.ok, corrupted: !check.ok, reason: check.reason || null };
+    let parsed;
+    try {
+      parsed = JSON.parse(new TextDecoder().decode(rawBuf));
+    } catch {
+      return {
+        ...info,
+        verified: false,
+        corrupted: true,
+        integrityStatus: 'corrupted',
+        expectedSha256: expectedSha256 || null,
+        reason: 'Manifest gagal diparse sebagai JSON',
+      };
+    }
+    const check = validateJsonStructure(parsed, jsonType);
+    if (!check.ok) {
+      return {
+        ...info,
+        verified: false,
+        corrupted: true,
+        integrityStatus: 'corrupted',
+        expectedSha256: expectedSha256 || null,
+        reason: check.reason || 'Struktur JSON manifest tidak valid',
+      };
+    }
+    const integ = await evaluateSha256Integrity({
+      size: rawBuf.byteLength,
+      expectedSha256,
+      preloadedBuffer: rawBuf,
+    });
+    return {
+      ...info,
+      sha256: integ.sha256,
+      expectedSha256: integ.expectedSha256,
+      integrityStatus: integ.integrityStatus,
+      sha256SkippedReason: integ.sha256SkippedReason,
+      verified: integ.ok,
+      corrupted: !integ.ok,
+      reason: integ.reason || null,
+    };
   }
 
   const info = await inspectFileDetailed(cache, url, {
     allowNetwork: false,
     exactSize,
     minBytes: effectiveMin,
+    stagingId,
   });
   if (!info.complete) {
-    return { ...info, verified: false, reason: info.reason || 'File belum lengkap' };
+    return {
+      ...info,
+      verified: false,
+      integrityStatus: info.corrupted ? 'corrupted' : 'incomplete',
+      expectedSha256: expectedSha256 || null,
+      reason: info.reason || 'File belum lengkap',
+    };
   }
   if (effectiveMin > 0 && info.verifiedBytes < effectiveMin) {
     return {
       ...info,
       verified: false,
       corrupted: true,
+      integrityStatus: 'corrupted',
+      expectedSha256: expectedSha256 || null,
       reason: `Ukuran file terlalu kecil (${info.verifiedBytes} < ${effectiveMin} bytes)`,
     };
   }
 
   try {
+    // 2. OPFS storage (supports full SHA-256 when <= MAX_SHA256_BYTES, safe head/tail read when > 25 MiB)
     if (info.storage === 'opfs') {
-      const dir = await diskDir(false);
+      const dir = await diskDir(false, stagingId);
       const file = await (await dir.getFileHandle(diskName(url))).getFile();
       if (file.size !== info.actualBytes) {
-        return { ...info, verified: false, corrupted: true, reason: 'Ukuran OPFS berubah tak terduga' };
+        return {
+          ...info,
+          verified: false,
+          corrupted: true,
+          integrityStatus: 'corrupted',
+          expectedSha256: expectedSha256 || null,
+          reason: 'Ukuran OPFS berubah tak terduga',
+        };
       }
+      const sz = checkSizeValidity(file.size, { exactSize, minBytes: effectiveMin });
+      if (!sz.ok) {
+        return {
+          ...info,
+          verified: false,
+          corrupted: true,
+          integrityStatus: 'corrupted',
+          expectedSha256: expectedSha256 || null,
+          reason: sz.reason,
+        };
+      }
+
+      if (file.size <= MAX_SHA256_BYTES) {
+        const buf = await file.arrayBuffer();
+        if (buf.byteLength !== file.size || buf.byteLength === 0) {
+          return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: 'File OPFS tidak dapat dibaca utuh' };
+        }
+        if (kind === 'json') {
+          const parsed = JSON.parse(new TextDecoder().decode(buf));
+          const check = validateJsonStructure(parsed, jsonType);
+          if (!check.ok) {
+            return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: check.reason };
+          }
+        }
+        const integ = await evaluateSha256Integrity({
+          size: buf.byteLength,
+          expectedSha256,
+          preloadedBuffer: buf,
+        });
+        return {
+          ...info,
+          sha256: integ.sha256,
+          expectedSha256: integ.expectedSha256,
+          integrityStatus: integ.integrityStatus,
+          sha256SkippedReason: integ.sha256SkippedReason,
+          verified: integ.ok,
+          corrupted: !integ.ok,
+          reason: integ.reason || null,
+        };
+      }
+
+      // Large file (> 25 MiB): verify readability of head & tail without loading hundreds of MB into RAM
       const head = await file.slice(0, Math.min(64, file.size)).arrayBuffer();
       const tailStart = Math.max(0, file.size - 64);
       const tail = await file.slice(tailStart, file.size).arrayBuffer();
       if (head.byteLength === 0 || tail.byteLength === 0) {
-        return { ...info, verified: false, corrupted: true, reason: 'File OPFS tidak dapat dibaca' };
+        return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: 'File OPFS tidak dapat dibaca' };
       }
-      return { ...info, verified: true, corrupted: false, reason: null };
+      const integ = await evaluateSha256Integrity({ size: file.size, expectedSha256 });
+      return {
+        ...info,
+        sha256: null,
+        expectedSha256: integ.expectedSha256,
+        integrityStatus: integ.integrityStatus,
+        sha256SkippedReason: integ.sha256SkippedReason,
+        verified: true,
+        corrupted: false,
+        reason: null,
+      };
     }
 
+    // 3. Cache API storage (JSON, whole binary response, & part storage)
     if (info.storage === 'cache-api' && cache) {
       if (kind === 'json') {
         const buf = await readCached(cache, url);
         if (!buf || buf.byteLength < effectiveMin) {
-          return { ...info, verified: false, corrupted: true, reason: 'File JSON di Cache API rusak' };
+          return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: 'File JSON di Cache API rusak' };
         }
         const parsed = JSON.parse(new TextDecoder().decode(buf));
         const check = validateJsonStructure(parsed, jsonType);
-        const sha256 = buf.byteLength <= MAX_SHA256_BYTES ? await computeSha256Hex(buf) : null;
-        if (check.ok && expectedSha256 && sha256 && sha256.toLowerCase() !== expectedSha256.toLowerCase()) {
-          return { ...info, sha256, verified: false, corrupted: true, reason: 'Checksum SHA-256 JSON tidak cocok' };
+        if (!check.ok) {
+          return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: check.reason };
         }
-        return { ...info, sha256, verified: check.ok, corrupted: !check.ok, reason: check.reason || null };
+        const integ = await evaluateSha256Integrity({
+          size: buf.byteLength,
+          expectedSha256,
+          preloadedBuffer: buf,
+        });
+        return {
+          ...info,
+          sha256: integ.sha256,
+          expectedSha256: integ.expectedSha256,
+          integrityStatus: integ.integrityStatus,
+          sha256SkippedReason: integ.sha256SkippedReason,
+          verified: integ.ok,
+          corrupted: !integ.ok,
+          reason: integ.reason || null,
+        };
       }
 
       const whole = await cache.match(url);
       if (whole) {
         const blob = await whole.blob();
         const sz = checkSizeValidity(blob.size, { exactSize, minBytes: effectiveMin });
-        if (!sz.ok) return { ...info, verified: false, corrupted: true, reason: sz.reason };
+        if (!sz.ok) {
+          return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: sz.reason };
+        }
+        if (blob.size <= MAX_SHA256_BYTES) {
+          const buf = await blob.arrayBuffer();
+          if (buf.byteLength !== blob.size || buf.byteLength === 0) {
+            return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: 'Data Cache API tidak dapat dibaca' };
+          }
+          const integ = await evaluateSha256Integrity({
+            size: buf.byteLength,
+            expectedSha256,
+            preloadedBuffer: buf,
+          });
+          return {
+            ...info,
+            actualBytes: blob.size,
+            verifiedBytes: integ.ok ? blob.size : 0,
+            sha256: integ.sha256,
+            expectedSha256: integ.expectedSha256,
+            integrityStatus: integ.integrityStatus,
+            sha256SkippedReason: integ.sha256SkippedReason,
+            verified: integ.ok,
+            corrupted: !integ.ok,
+            reason: integ.reason || null,
+          };
+        }
         const slice = await blob.slice(0, Math.min(64, blob.size)).arrayBuffer();
         if (slice.byteLength === 0) {
-          return { ...info, verified: false, corrupted: true, reason: 'Data Cache API tidak dapat dibaca' };
+          return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: 'Data Cache API tidak dapat dibaca' };
         }
-        return { ...info, actualBytes: blob.size, verifiedBytes: blob.size, verified: true, corrupted: false, reason: null };
+        const integ = await evaluateSha256Integrity({ size: blob.size, expectedSha256 });
+        return {
+          ...info,
+          actualBytes: blob.size,
+          verifiedBytes: blob.size,
+          sha256: null,
+          expectedSha256: integ.expectedSha256,
+          integrityStatus: integ.integrityStatus,
+          sha256SkippedReason: integ.sha256SkippedReason,
+          verified: true,
+          corrupted: false,
+          reason: null,
+        };
       }
 
+      // Cache API part storage
       const idx = await cache.match(indexKey(url));
-      if (!idx) return { ...info, verified: false, corrupted: true, reason: 'Index part Cache API hilang' };
+      if (!idx) return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: 'Index part Cache API hilang' };
       const { size } = await idx.json();
       const sz = checkSizeValidity(size, { exactSize, minBytes: effectiveMin });
-      if (!sz.ok) return { ...info, verified: false, corrupted: true, reason: sz.reason };
+      if (!sz.ok) return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: sz.reason };
       const n = partCount(size);
       for (let i = 0; i < n; i++) {
         const r = await cache.match(partKey(url, size, i));
-        if (!r) return { ...info, verified: false, corrupted: true, reason: `Bagian ${i + 1}/${n} hilang di Cache API` };
+        if (!r) return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: `Bagian ${i + 1}/${n} hilang di Cache API` };
         const blob = await r.blob();
         if (blob.size !== partLen(size, i)) {
-          return { ...info, verified: false, corrupted: true, reason: `Ukuran bagian ${i + 1}/${n} tidak cocok` };
+          return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: `Ukuran bagian ${i + 1}/${n} tidak cocok` };
         }
       }
-      return { ...info, verified: true, corrupted: false, reason: null };
+      const integ = await evaluateSha256Integrity({
+        size,
+        expectedSha256,
+        readFullBuffer: size <= MAX_SHA256_BYTES ? () => readCached(cache, url) : null,
+      });
+      return {
+        ...info,
+        sha256: integ.sha256,
+        expectedSha256: integ.expectedSha256,
+        integrityStatus: integ.integrityStatus,
+        sha256SkippedReason: integ.sha256SkippedReason,
+        verified: integ.ok,
+        corrupted: !integ.ok,
+        reason: integ.reason || null,
+      };
     }
   } catch (err) {
-    return { ...info, verified: false, corrupted: true, reason: `Verifikasi gagal dibaca: ${err.message}` };
+    return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: `Verifikasi gagal dibaca: ${err.message}` };
   }
 
-  return { ...info, verified: false, reason: 'Penyimpanan tidak dikenali' };
+  return { ...info, verified: false, integrityStatus: 'incomplete', reason: 'Penyimpanan tidak dikenali' };
 }
 
 // ─── Cache API Reading & Streaming Source ───────────────────────────────────
@@ -1449,15 +1716,16 @@ export async function downloadFileToStorage(
     onBytes = () => {},
     signal = null,
     maxConnections = DEFAULT_MAX_CONNECTIONS,
+    stagingId = null,
   } = {}
 ) {
   if (signal?.aborted) throw createAbortError();
 
   if (preferDisk && diskSupported()) {
     try {
-      const dir = await diskDir(true);
+      const dir = await diskDir(true, stagingId);
       const name = diskName(url);
-      const st = await inspectDiskFileReadOnly(url);
+      const st = await inspectDiskFileReadOnly(url, { stagingId });
       if (st?.complete && checkSizeValidity(st.size, { exactSize, minBytes }).ok) {
         return { storage: 'opfs', size: st.size, alreadyComplete: true };
       }
@@ -1483,7 +1751,7 @@ export async function downloadFileToStorage(
   const cache = await caches.open(cacheName);
   const existing = await inspectCacheOnly(cache, url, { allowNetwork: false, exactSize, minBytes });
   if (existing?.complete) {
-    await deleteDiskUrls([url]).catch(() => {});
+    if (!stagingId) await deleteDiskUrls([url]).catch(() => {});
     return { storage: 'cache-api', size: existing.verifiedBytes, alreadyComplete: true };
   }
 
@@ -1492,11 +1760,11 @@ export async function downloadFileToStorage(
 
   if (size > PART_BYTES) {
     await downloadPartsToCacheOnly(cache, url, size, onBytes, { signal, maxConnections });
-    await deleteDiskUrls([url]).catch(() => {});
+    if (!stagingId) await deleteDiskUrls([url]).catch(() => {});
     return { storage: 'cache-api', size, alreadyComplete: false };
   } else {
     const ab = await downloadWhole(cache, url, onBytes, { signal, maxConnections });
-    await deleteDiskUrls([url]).catch(() => {});
+    if (!stagingId) await deleteDiskUrls([url]).catch(() => {});
     return { storage: 'cache-api', size: ab.byteLength, alreadyComplete: false };
   }
 }
@@ -1624,4 +1892,137 @@ export async function clearDisk() {
   try {
     await (await navigator.storage.getDirectory()).removeEntry(DISK_DIR, { recursive: true });
   } catch { /* nothing there */ }
+}
+
+// ─── QA-06: Safe Staged Model Update Commit & Cleanup Helpers ───────────────
+
+export function stagingCacheNameFor(modelId) {
+  return `${STAGING_CACHE_PREFIX}${modelId}`;
+}
+
+async function copyOpfsFileStreamed(srcHandle, dstDir, dstName) {
+  if (typeof srcHandle.move === 'function') {
+    try {
+      await srcHandle.move(dstDir, dstName);
+      return;
+    } catch { /* fallback to streamed copy */ }
+  }
+  const srcFile = await srcHandle.getFile();
+  const dstHandle = await dstDir.getFileHandle(dstName, { create: true });
+  const SLICE = 4 * 1024 * 1024;
+  if ('createSyncAccessHandle' in FileSystemFileHandle.prototype) {
+    const out = await dstHandle.createSyncAccessHandle();
+    try {
+      out.truncate(0);
+      for (let off = 0; off < srcFile.size; off += SLICE) {
+        const chunk = new Uint8Array(await srcFile.slice(off, Math.min(srcFile.size, off + SLICE)).arrayBuffer());
+        out.write(chunk, { at: off });
+      }
+      out.flush();
+    } finally {
+      out.close();
+    }
+  } else if (typeof dstHandle.createWritable === 'function') {
+    const writable = await dstHandle.createWritable();
+    try {
+      for (let off = 0; off < srcFile.size; off += SLICE) {
+        const chunk = new Uint8Array(await srcFile.slice(off, Math.min(srcFile.size, off + SLICE)).arrayBuffer());
+        await writable.write(chunk);
+      }
+      await writable.close();
+    } catch (err) {
+      try { await writable.abort(); } catch { /* ignore */ }
+      throw err;
+    }
+  } else {
+    throw new Error('OPFS tidak mendukung penulisan untuk aktivasi pembaruan.');
+  }
+}
+
+export async function commitStagedDiskFile(stagingId, url) {
+  if (!opfsAvailable()) return false;
+  const stDir = await diskDir(false, stagingId);
+  const liveDir = await diskDir(true, null);
+  const name = diskName(url);
+
+  const mainHandle = await stDir.getFileHandle(name);
+  await copyOpfsFileStreamed(mainHandle, liveDir, name);
+
+  for (const suffix of ['.subparts', '.parts']) {
+    try {
+      const mHandle = await stDir.getFileHandle(`${name}${suffix}`);
+      await copyOpfsFileStreamed(mHandle, liveDir, `${name}${suffix}`);
+    } catch { /* .subparts may be optional */ }
+  }
+  return true;
+}
+
+export async function commitStagedCacheFile(stagingCacheName, liveCacheName, url) {
+  if (typeof caches === 'undefined') return false;
+  const stCache = await caches.open(stagingCacheName);
+  const liveCache = await caches.open(liveCacheName);
+
+  const whole = await stCache.match(url);
+  if (whole) {
+    await deleteCacheUrls(liveCacheName, [url]).catch(() => {});
+    await liveCache.put(url, whole.clone());
+    return true;
+  }
+
+  const idx = await stCache.match(indexKey(url));
+  if (!idx) return false;
+  const { size } = await idx.clone().json();
+  await deleteCacheUrls(liveCacheName, [url]).catch(() => {});
+  const n = partCount(size);
+  for (let i = 0; i < n; i++) {
+    const key = partKey(url, size, i);
+    const partResp = await stCache.match(key);
+    if (!partResp) throw new Error(`Bagian staging ${i + 1}/${n} hilang saat instalasi.`);
+    await liveCache.put(key, partResp.clone());
+  }
+  await liveCache.put(indexKey(url), idx.clone());
+  return true;
+}
+
+export async function commitStagedManifest(stagingCacheName, url) {
+  if (typeof caches === 'undefined') return false;
+  const stCache = await caches.open(stagingCacheName);
+  const resp = await stCache.match(url);
+  if (!resp) return false;
+  const liveManifestCache = await caches.open(MANIFEST_CACHE);
+  await liveManifestCache.put(url, resp.clone());
+  return true;
+}
+
+export async function cleanupStagedModelStorage(modelId) {
+  if (!modelId) return;
+  if (opfsAvailable()) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      const base = await root.getDirectoryHandle(STAGING_DISK_DIR, { create: false });
+      await base.removeEntry(String(modelId), { recursive: true });
+    } catch { /* not present */ }
+  }
+  if (typeof caches !== 'undefined') {
+    try {
+      await caches.delete(stagingCacheNameFor(modelId));
+    } catch { /* ignore */ }
+  }
+}
+
+export async function cleanupAllStagedModelStorage() {
+  if (opfsAvailable()) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      await root.removeEntry(STAGING_DISK_DIR, { recursive: true });
+    } catch { /* not present */ }
+  }
+  if (typeof caches !== 'undefined') {
+    try {
+      const keys = await caches.keys();
+      await Promise.all(
+        keys.filter((k) => k.startsWith(STAGING_CACHE_PREFIX)).map((k) => caches.delete(k))
+      );
+    } catch { /* ignore */ }
+  }
 }
