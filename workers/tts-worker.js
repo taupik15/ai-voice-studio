@@ -402,7 +402,7 @@ async function referenceInfo(refAudioTokens, C, known = null) {
   return refInfos.get(key);
 }
 
-async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layerPenalty = 5.0, posTemp = 5.0, planCaps = {}) {
+async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layerPenalty = 5.0, posTemp = 5.0, planCaps = {}, gpuPacing = 'auto') {
   const { totalLen: condLen, numTargetTokens, C } = inp;
   const maskId = cfg.audio_mask_id;
   const V = cfg.audio_vocab_size;
@@ -419,10 +419,14 @@ async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layer
 
   // V3.1 Dynamic Metal Pacing: keeps 12/16/20 steps fast (6 segments, no stall) while giving
   // Maksimal (32 steps) on mobile safe 10-segment sync + micro-yield so Apple Metal watchdog never resets!
+  const useSafePacing = gpuPacing === 'safe' || (gpuPacing !== 'fast' && lowMemory && numStep >= 28);
   if (engine) {
-    if (lowMemory && numStep >= 28) {
+    if (useSafePacing) {
       engine.segments = 10;
       engine.segWait = true;
+    } else if (gpuPacing === 'fast') {
+      engine.segments = 6;
+      engine.segWait = false;
     } else {
       engine.segments = lowMemory ? 8 : 6;
       engine.segWait = false;
@@ -434,7 +438,7 @@ async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layer
   for (let step = 0; step < numStep; step++) {
     // Let a pending 'cancel' message land, then honor it between steps
     await yieldMacrotask();
-    if (lowMemory && numStep >= 28 && step > 0 && step % 4 === 0) {
+    if (useSafePacing && step > 0 && step % 4 === 0) {
       await new Promise((r) => setTimeout(r, 8));
     }
     if (isCancelRequested()) throw new CancelledError('cancelled');
@@ -1061,7 +1065,7 @@ async function synthesize(params) {
         planLmax: params.planLmax || 0,
         planTmax: params.planTmax || 0,
       };
-      tokens = await generateIterative(inputs, config, numStep, guidanceScale, tShift, 5.0, 5.0, planCaps);
+      tokens = await generateIterative(inputs, config, numStep, guidanceScale, tShift, 5.0, 5.0, planCaps, params.gpuPacing || 'auto');
     } finally {
       // Keep reusable Plan alive across chunks when keepPlan=true (V3.2 zero-churn mode)!
       if (!params.keepPlan) {

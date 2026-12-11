@@ -342,24 +342,44 @@ async function exportMp3FromSingleBuffer(pcm16, sampleRate, meta, onProgress) {
  * Export split parts as a ZIP archive (e.g. every ~5 minutes or N chunks per part)
  * for extra-long audiobooks & multi-chapter narration.
  */
-async function exportSplitZipFromJob(jobId, chunksMeta, gains, sampleRate, format, partMinutes, baseName, meta, onProgress) {
-  const maxSecPerPart = Math.max(30, (partMinutes || 5) * 60);
+async function exportSplitZipFromJob(jobId, chunksMeta, gains, sampleRate, format, partMinutes, baseName, meta, onProgress, splitMode = null) {
   const groups = [];
   let curGroup = [];
-  let curSec = 0;
 
-  for (let i = 0; i < chunksMeta.length; i++) {
-    const cm = chunksMeta[i];
-    const dur = (cm.samples || 0) / sampleRate + ((cm.pauseAfterMs || 0) / 1000);
-    if (curGroup.length > 0 && curSec + dur > maxSecPerPart) {
-      groups.push(curGroup);
-      curGroup = [];
-      curSec = 0;
+  if (splitMode === 'paragraph') {
+    for (let i = 0; i < chunksMeta.length; i++) {
+      const cm = chunksMeta[i];
+      curGroup.push({ cm, gain: gains[i] });
+      if (cm.boundary === 'paragraph' && i < chunksMeta.length - 1) {
+        groups.push(curGroup);
+        curGroup = [];
+      }
     }
-    curGroup.push({ cm, gain: gains[i] });
-    curSec += dur;
+    if (curGroup.length > 0) groups.push(curGroup);
+    // If script had no blank-line paragraph breaks at all, split per chunk so ZIP still has separate parts
+    if (groups.length === 1 && chunksMeta.length > 1) {
+      groups.length = 0;
+      for (let i = 0; i < chunksMeta.length; i++) {
+        groups.push([{ cm: chunksMeta[i], gain: gains[i] }]);
+      }
+    }
+  } else {
+    const mins = splitMode === '3m' ? 3 : splitMode === '10m' ? 10 : splitMode === '5m' ? 5 : (partMinutes || 5);
+    const maxSecPerPart = Math.max(30, mins * 60);
+    let curSec = 0;
+    for (let i = 0; i < chunksMeta.length; i++) {
+      const cm = chunksMeta[i];
+      const dur = (cm.samples || 0) / sampleRate + ((cm.pauseAfterMs || 0) / 1000);
+      if (curGroup.length > 0 && curSec + dur > maxSecPerPart) {
+        groups.push(curGroup);
+        curGroup = [];
+        curSec = 0;
+      }
+      curGroup.push({ cm, gain: gains[i] });
+      curSec += dur;
+    }
+    if (curGroup.length > 0) groups.push(curGroup);
   }
-  if (curGroup.length > 0) groups.push(curGroup);
 
   const zipEntries = [];
   for (let g = 0; g < groups.length; g++) {
@@ -441,7 +461,8 @@ self.onmessage = async (e) => {
         msg.partMinutes || 5,
         msg.baseName || 'ai-voice',
         msg.meta,
-        (pct, detail) => postMessage({ type: 'progress', requestId, percent: pct, detail })
+        (pct, detail) => postMessage({ type: 'progress', requestId, percent: pct, detail }),
+        msg.splitMode || null
       );
       postMessage({ type: 'result', requestId, blob });
     }
