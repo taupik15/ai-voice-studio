@@ -43,7 +43,7 @@ async function resolveWeights(url, localOnly = false) {
 let encoder = null;
 let gpuDevice = null;
 
-async function load(base, localOnly = false) {
+async function load(base, localOnly = false, resident = true) {
   const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null);
   if (!adapter?.features.has('shader-f16')) {
     throw Object.assign(new Error('Voice encoder membutuhkan WebGPU dengan fitur shader-f16.'), { code: 'encoder-unavailable' });
@@ -59,13 +59,15 @@ async function load(base, localOnly = false) {
     requiredFeatures: ['shader-f16'],
     requiredLimits: { maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize, maxBufferSize: lim.maxBufferSize },
   });
-  gpuDevice.lost.then((info) => {
-    if (info.reason !== 'destroyed') {
+  const dev = gpuDevice;
+  dev.lost.then((info) => {
+    if (info.reason !== 'destroyed' && dev === gpuDevice) {
       encoder = null;
+      gpuDevice = null;
       postMessage({ type: 'error', code: 'gpu-lost', message: `Perangkat GPU terputus saat menjalankan encoder (${info.message || 'device lost'})` });
     }
   });
-  return AudioEncoder.load(gpuDevice, manifest, source, { resident: true });
+  return AudioEncoder.load(gpuDevice, manifest, source, { resident: !!resident });
 }
 
 let queue = Promise.resolve();
@@ -83,7 +85,7 @@ self.onmessage = ({ data: msg }) => {
   if (msg.type !== 'encode') return;
   queue = queue.then(async () => {
     try {
-      encoder ??= await load(msg.base, !!msg.localOnly);
+      encoder ??= await load(msg.base, !!msg.localOnly, msg.resident !== false);
       postMessage({ type: 'progress', stage: 'encoding', detail: 'Mengekstrak voice tokens dari audio referensi...' });
       const pcm = msg.pcm.subarray(0, msg.pcm.length - (msg.pcm.length % HOP));
       const { codes, T } = await encoder.encode(pcm);

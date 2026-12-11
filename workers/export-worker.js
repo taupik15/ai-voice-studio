@@ -158,7 +158,7 @@ let idbCache = null;
 function openJobIdb() {
   if (idbCache) return idbCache;
   idbCache = new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 2);
+    const req = indexedDB.open(DB_NAME);
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
