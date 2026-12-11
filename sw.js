@@ -7,7 +7,7 @@
  *   without ever intercepting Hugging Face weights.
  */
 
-const SHELL_CACHE = 'ai-voice-studio-shell-v14';
+const SHELL_CACHE = 'ai-voice-studio-shell-v15';
 const RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
 
 const SHELL_ASSETS = [
@@ -96,11 +96,12 @@ self.addEventListener('fetch', (event) => {
     if (!isOrtRuntimeAsset(url)) return; // Never intercept Hugging Face or model weights
     event.respondWith(
       caches.open(RUNTIME_CACHE).then(async (cache) => {
-        const hit = await cache.match(req);
-        if (hit) return hit;
+        const hit = (await cache.match(req, { ignoreVary: true })) || (await cache.match(req.url, { ignoreVary: true }));
+        if (hit && hit.ok && hit.status === 200 && hit.type !== 'opaque') return hit;
         const resp = await fetch(req);
-        if (resp && resp.status === 200) {
-          cache.put(req, resp.clone()).catch(() => {});
+        const ct = (resp?.headers?.get('content-type') || '').toLowerCase();
+        if (resp && resp.ok && resp.status === 200 && resp.type !== 'opaque' && !ct.includes('text/html')) {
+          cache.put(req.url, resp.clone()).catch(() => {});
         }
         return resp;
       })
