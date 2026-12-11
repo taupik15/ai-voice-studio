@@ -105,19 +105,19 @@ export function chunkText(
       segments.push([para.slice(from, m.index), pauseSeconds(m[1], m[2])]);
       from = m.index + m[0].length;
     }
-    segments.push([para.slice(from), 0]);
+    segments.push([para.slice(from), null]);
 
     for (const [text, pause] of segments) {
       const cleanedSeg = text.replace(/^[\s.,;:!?…]+/, '').trim();
       const chunks = chunkSegment(cleanedSeg, est, { budget, minTail, mergeStretch });
       out.push(...chunks);
-      if (!pause) continue;
+      if (pause === null) continue;
       if (out.length) out[out.length - 1].pauseAfter = (chunks.length ? 0 : out[out.length - 1].pauseAfter || 0) + pause;
       else lead += pause;
     }
 
     // Mark the last chunk of a non-final paragraph as 'paragraph' boundary (unless an explicit [pause] was set)
-    if (pIdx < paragraphs.length - 1 && out.length > startLen && !out[out.length - 1].pauseAfter) {
+    if (pIdx < paragraphs.length - 1 && out.length > startLen && out[out.length - 1].pauseAfter === undefined) {
       out[out.length - 1].boundary = 'paragraph';
     }
   }
