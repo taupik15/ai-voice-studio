@@ -605,52 +605,322 @@ export async function getArboModelData() {
   }
 }
 
-const ARBO_ORT_RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
-const ARBO_ORT_CDNS = [
-  'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/',
-  'https://unpkg.com/onnxruntime-web@1.20.1/dist/',
-];
-const ARBO_ORT_FILES = [
-  'ort.wasm.min.mjs',
-  'ort-wasm-simd-threaded.mjs',
-  'ort-wasm-simd-threaded.wasm',
-];
+const ORT_RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
 
-/**
- * Pre-warms onnxruntime-web@1.20.1 WASM runtime assets in Cache Storage (`ai-voice-studio-runtime-v1`)
- * right when ArboTTS is downloaded or verified while online, so ArboTTS works 100% offline even on first run (BUG-09).
- */
-export async function warmArboOrtRuntimeCache(signal = null) {
-  if (typeof caches === 'undefined' || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
-    return false;
+// Version separation is intentional (QA-04):
+// - ArboTTS Fast uses onnxruntime-web@1.20.1 WASM-only bundle (lightweight, zero WebGPU/JSEP bloat).
+// - OmniVoice Desktop ONNX fallback uses onnxruntime-web@1.30.0 (native WebGPU EP + externalData shards),
+//   and is NEVER downloaded or cached on mobile or WebGPU shader-f16 Desktops.
+const ARBO_ORT_SPEC = {
+  id: 'arbo-ort',
+  version: '1.20.1',
+  entryFile: 'ort.wasm.min.mjs',
+  defaultMjs: ['ort-wasm-simd-threaded.mjs'],
+  defaultWasm: ['ort-wasm-simd-threaded.wasm'],
+  cdns: [
+    'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/',
+    'https://unpkg.com/onnxruntime-web@1.20.1/dist/',
+  ],
+};
+
+const OMNI_ORT_SPEC = {
+  id: 'omni-ort',
+  version: '1.30.0',
+  entryFile: 'ort.webgpu.min.mjs',
+  // Companions are discovered dynamically from the actual ort.webgpu.min.mjs bundle bytes
+  // (e.g. .jsep.mjs/.wasm or .asyncify.mjs/.wasm) so we never guess filenames across ORT builds.
+  defaultMjs: [],
+  defaultWasm: [],
+  cdns: [
+    'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/',
+    'https://unpkg.com/onnxruntime-web@1.30.0/dist/',
+  ],
+};
+
+function ortAssetContentType(fname) {
+  return fname.endsWith('.wasm') ? 'application/wasm' : 'application/javascript; charset=utf-8';
+}
+
+function validateOrtAssetBytes(fname, buf) {
+  if (!buf || !(buf instanceof ArrayBuffer)) {
+    return { ok: false, reason: 'buffer kosong' };
+  }
+  const u8 = new Uint8Array(buf);
+  if (fname.endsWith('.wasm')) {
+    // Real ORT WASM binaries are >= 512 KB and always begin with the WebAssembly magic header ( asm)
+    if (u8.byteLength < 512 * 1024) {
+      return { ok: false, reason: `ukuran WASM terlalu kecil (${u8.byteLength} bytes)` };
+    }
+    if (u8[0] !== 0x00 || u8[1] !== 0x61 || u8[2] !== 0x73 || u8[3] !== 0x6d) {
+      return { ok: false, reason: 'header biner WASM tidak valid (bukan \0asm)' };
+    }
+    return { ok: true, bytes: u8.byteLength };
+  }
+  // JS / MJS bundle validation: >= 4 KB and never an HTML error page
+  if (u8.byteLength < 4096) {
+    return { ok: false, reason: `ukuran skrip terlalu kecil (${u8.byteLength} bytes)` };
+  }
+  const head = new TextDecoder('utf-8', { fatal: false }).decode(u8.subarray(0, Math.min(256, u8.byteLength))).trimStart();
+  if (/^<(?:!doctype|html|head|body|\?xml)/i.test(head)) {
+    return { ok: false, reason: 'respons berupa HTML, bukan modul JavaScript' };
+  }
+  return { ok: true, bytes: u8.byteLength };
+}
+
+function discoverOrtReferences(jsText, ext) {
+  if (!jsText) return [];
+  const re = ext === 'wasm'
+    ? /ort-wasm[a-zA-Z0-9._-]*\.wasm/g
+    : /ort-wasm[a-zA-Z0-9._-]*\.mjs/g;
+  const found = new Set();
+  for (const m of jsText.matchAll(re)) {
+    const name = m[0];
+    if (!name.includes('..') && !name.endsWith('.map')) found.add(name);
+  }
+  return [...found];
+}
+
+async function readValidatedCachedAsset(cache, url, fname) {
+  const hit = (await cache.match(url, { ignoreVary: true })) || (await cache.match(url));
+  if (!hit || !hit.ok || hit.status !== 200 || hit.type === 'opaque') return null;
+  try {
+    const buf = await hit.arrayBuffer();
+    const check = validateOrtAssetBytes(fname, buf);
+    if (!check.ok) return null;
+    return buf;
+  } catch {
+    return null;
+  }
+}
+
+async function inspectOrtSpecCache(spec) {
+  const fallbackMissing = [spec.entryFile, ...spec.defaultMjs, ...spec.defaultWasm];
+  if (typeof caches === 'undefined') {
+    return { complete: false, cdn: null, version: spec.version, files: [], missing: fallbackMissing, totalBytes: 0 };
   }
   try {
-    const cache = await caches.open(ARBO_ORT_RUNTIME_CACHE);
-    for (const base of ARBO_ORT_CDNS) {
-      let allOk = true;
-      for (const fname of ARBO_ORT_FILES) {
-        if (signal?.aborted) return false;
-        const url = `${base}${fname}`;
-        const hit = await cache.match(url);
-        if (hit) continue;
-        try {
-          const resp = await fetch(url, { mode: 'cors', signal });
-          if (resp && resp.status === 200) {
-            await cache.put(url, resp.clone());
-          } else {
-            allOk = false;
-            break;
-          }
-        } catch (err) {
-          if (err?.name === 'AbortError') return false;
-          allOk = false;
-          break;
-        }
+    const cache = await caches.open(ORT_RUNTIME_CACHE);
+    let bestPartial = null;
+
+    for (const base of spec.cdns) {
+      const present = [];
+      const missing = [];
+      let totalBytes = 0;
+
+      const entryBuf = await readValidatedCachedAsset(cache, `${base}${spec.entryFile}`, spec.entryFile);
+      if (!entryBuf) {
+        missing.push(spec.entryFile, ...spec.defaultMjs, ...spec.defaultWasm);
+        if (!bestPartial) bestPartial = { base, present, missing, totalBytes };
+        continue;
       }
-      if (allOk) return true;
+      present.push({ name: spec.entryFile, bytes: entryBuf.byteLength });
+      totalBytes += entryBuf.byteLength;
+
+      const entryText = new TextDecoder('utf-8', { fatal: false }).decode(entryBuf);
+      const reqMjs = [...new Set([...discoverOrtReferences(entryText, 'mjs'), ...spec.defaultMjs])];
+      const discoveredWasm = new Set(spec.defaultWasm);
+
+      for (const mjsName of reqMjs) {
+        const mBuf = await readValidatedCachedAsset(cache, `${base}${mjsName}`, mjsName);
+        if (!mBuf) {
+          missing.push(mjsName);
+          continue;
+        }
+        present.push({ name: mjsName, bytes: mBuf.byteLength });
+        totalBytes += mBuf.byteLength;
+        const mText = new TextDecoder('utf-8', { fatal: false }).decode(mBuf);
+        for (const wName of discoverOrtReferences(mText, 'wasm')) discoveredWasm.add(wName);
+      }
+
+      const reqWasm = [...discoveredWasm];
+      for (const wasmName of reqWasm) {
+        const wBuf = await readValidatedCachedAsset(cache, `${base}${wasmName}`, wasmName);
+        if (!wBuf) {
+          missing.push(wasmName);
+          continue;
+        }
+        present.push({ name: wasmName, bytes: wBuf.byteLength });
+        totalBytes += wBuf.byteLength;
+      }
+
+      // Require at least one validated .wasm binary so incomplete discovery never falsely reports complete
+      const hasWasm = present.some((f) => f.name.endsWith('.wasm'));
+      if (missing.length === 0 && hasWasm) {
+        return { complete: true, cdn: base, version: spec.version, files: present, missing: [], totalBytes };
+      }
+      if (!bestPartial || present.length > bestPartial.present.length) {
+        bestPartial = { base, present, missing: hasWasm ? missing : [...missing, 'ort-wasm-*.wasm'], totalBytes };
+      }
     }
-  } catch { /* non-fatal */ }
-  return false;
+
+    return {
+      complete: false,
+      cdn: null,
+      version: spec.version,
+      files: bestPartial?.present || [],
+      missing: bestPartial?.missing?.length ? bestPartial.missing : fallbackMissing,
+      totalBytes: bestPartial?.totalBytes || 0,
+    };
+  } catch {
+    return { complete: false, cdn: null, version: spec.version, files: [], missing: fallbackMissing, totalBytes: 0 };
+  }
+}
+
+async function fetchValidatedOrtAsset(url, fname, signal) {
+  const resp = await fetch(url, { mode: 'cors', signal });
+  if (!resp || !resp.ok || resp.status !== 200 || resp.type === 'opaque') {
+    throw new Error(`HTTP ${resp?.status || 'network'} untuk ${fname}`);
+  }
+  const buf = await resp.arrayBuffer();
+  const check = validateOrtAssetBytes(fname, buf);
+  if (!check.ok) {
+    throw new Error(`Aset runtime tidak valid (${fname}): ${check.reason}`);
+  }
+  return buf;
+}
+
+/**
+ * Atomically pre-warms a version-locked ONNX Runtime Web asset set into `ai-voice-studio-runtime-v1`:
+ * - Skips network entirely if ANY CDN already has a complete validated set (no duplicate downloads).
+ * - Never mixes files from two CDNs or two ORT versions.
+ * - Stages & validates every file (HTTP 200, byte floor, non-HTML JS, \0asm WASM magic) before committing.
+ * - Cleans up partial entries ONLY for a failing CDN (never touches an existing valid cache or model data).
+ */
+async function warmOrtRuntimeSpec(spec, signal = null) {
+  if (typeof caches === 'undefined') {
+    return { ok: false, complete: false, version: spec.version, missing: [spec.entryFile], reason: 'Cache Storage tidak tersedia' };
+  }
+
+  // 1. Fast path: preserve existing complete valid cache without making any network requests
+  const existing = await inspectOrtSpecCache(spec);
+  if (existing.complete) {
+    return { ok: true, complete: true, alreadyCached: true, ...existing };
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { ok: false, complete: false, offline: true, version: spec.version, missing: existing.missing };
+  }
+
+  let cache;
+  try {
+    cache = await caches.open(ORT_RUNTIME_CACHE);
+  } catch (err) {
+    return { ok: false, complete: false, version: spec.version, missing: existing.missing, reason: err?.message };
+  }
+
+  let lastErr = null;
+  for (const base of spec.cdns) {
+    if (signal?.aborted) {
+      return { ok: false, complete: false, aborted: true, version: spec.version, missing: existing.missing };
+    }
+    const staged = []; // [{ url, fname, buf }]
+    const attemptedUrls = [];
+
+    try {
+      // A. Fetch & validate entry .mjs (or reuse already-validated cached copy from THIS same CDN)
+      const entryUrl = `${base}${spec.entryFile}`;
+      attemptedUrls.push(entryUrl);
+      let entryBuf = await readValidatedCachedAsset(cache, entryUrl, spec.entryFile);
+      if (!entryBuf) {
+        entryBuf = await fetchValidatedOrtAsset(entryUrl, spec.entryFile, signal);
+      }
+      staged.push({ url: entryUrl, fname: spec.entryFile, buf: entryBuf });
+
+      // B. Discover companion .mjs files from actual bundle + version defaults
+      const entryText = new TextDecoder('utf-8', { fatal: false }).decode(entryBuf);
+      const reqMjs = [...new Set([...discoverOrtReferences(entryText, 'mjs'), ...spec.defaultMjs])];
+      const discoveredWasm = new Set(spec.defaultWasm);
+
+      for (const mjsName of reqMjs) {
+        if (signal?.aborted) throw Object.assign(new Error('Dibatalkan'), { name: 'AbortError' });
+        const mUrl = `${base}${mjsName}`;
+        attemptedUrls.push(mUrl);
+        let mBuf = await readValidatedCachedAsset(cache, mUrl, mjsName);
+        if (!mBuf) {
+          mBuf = await fetchValidatedOrtAsset(mUrl, mjsName, signal);
+        }
+        staged.push({ url: mUrl, fname: mjsName, buf: mBuf });
+        const mText = new TextDecoder('utf-8', { fatal: false }).decode(mBuf);
+        for (const wName of discoverOrtReferences(mText, 'wasm')) discoveredWasm.add(wName);
+      }
+
+      // C. Fetch & validate all required .wasm binaries (with  asm magic header check)
+      const reqWasm = [...discoveredWasm];
+      if (reqWasm.length === 0) {
+        throw new Error(`Tidak ada binary WASM terdeteksi untuk ${spec.entryFile} (v${spec.version})`);
+      }
+      for (const wasmName of reqWasm) {
+        if (signal?.aborted) throw Object.assign(new Error('Dibatalkan'), { name: 'AbortError' });
+        const wUrl = `${base}${wasmName}`;
+        attemptedUrls.push(wUrl);
+        let wBuf = await readValidatedCachedAsset(cache, wUrl, wasmName);
+        if (!wBuf) {
+          wBuf = await fetchValidatedOrtAsset(wUrl, wasmName, signal);
+        }
+        staged.push({ url: wUrl, fname: wasmName, buf: wBuf });
+      }
+
+      // D. Atomic commit for THIS CDN only after 100% of required files passed validation
+      for (const item of staged) {
+        const resp = new Response(item.buf, {
+          status: 200,
+          headers: {
+            'Content-Type': ortAssetContentType(item.fname),
+            'Content-Length': String(item.buf.byteLength),
+            'Access-Control-Allow-Origin': '*',
+          },
+        });
+        await cache.put(item.url, resp);
+      }
+
+      const verified = await inspectOrtSpecCache(spec);
+      if (verified.complete) {
+        return { ok: true, complete: true, alreadyCached: false, ...verified };
+      }
+      throw new Error(`Verifikasi cache runtime gagal (kurang: ${verified.missing.join(', ')})`);
+    } catch (err) {
+      lastErr = err;
+      // Clean up partial entries for THIS failed CDN so half-cached JS never poisons offline CDN fallback
+      for (const u of attemptedUrls) {
+        await cache.delete(u, { ignoreVary: true }).catch(() => {});
+      }
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        return { ok: false, complete: false, aborted: true, version: spec.version, missing: existing.missing };
+      }
+    }
+  }
+
+  const after = await inspectOrtSpecCache(spec);
+  return {
+    ok: false,
+    complete: after.complete,
+    version: spec.version,
+    missing: after.missing,
+    reason: lastErr?.message || 'Gagal mengunduh runtime ONNX dari semua CDN',
+  };
+}
+
+/**
+ * Inspects whether required ONNX Runtime Web assets are completely cached for offline use.
+ * @param {'arbo'|'omni'} kind
+ */
+export async function inspectOrtRuntimeCache(kind = 'arbo') {
+  return inspectOrtSpecCache(kind === 'omni' ? OMNI_ORT_SPEC : ARBO_ORT_SPEC);
+}
+
+/**
+ * Pre-warms onnxruntime-web@1.20.1 WASM runtime assets for ArboTTS Fast (`ai-voice-studio-runtime-v1`).
+ */
+export async function warmArboOrtRuntimeCache(signal = null) {
+  return warmOrtRuntimeSpec(ARBO_ORT_SPEC, signal);
+}
+
+/**
+ * Pre-warms onnxruntime-web@1.30.0 runtime assets ONLY for OmniVoice Desktop ONNX fallback (`packageKey === 'onnx'`).
+ * Never invoked on mobile or WebGPU shader-f16 Desktops (which use the pure-JS WGSL engine).
+ */
+export async function warmOmniOrtRuntimeCache(signal = null) {
+  return warmOrtRuntimeSpec(OMNI_ORT_SPEC, signal);
 }
 
 async function runArboDownloadOnly(onProgress) {
@@ -709,12 +979,14 @@ async function runArboDownloadOnly(onProgress) {
       percent: 99,
       detail: 'Menyimpan runtime WebAssembly untuk mode offline...',
     });
-    await warmArboOrtRuntimeCache(controller.signal).catch(() => {});
+    const rtWarm = await warmArboOrtRuntimeCache(controller.signal).catch(() => ({ ok: false, complete: false }));
 
     await saveModelMeta(spec.id, {
       packageKey: 'idb',
       modelVersion: spec.version,
       serverSizes: fileSizes,
+      runtimeCacheReady: !!rtWarm?.complete,
+      runtimeCdn: rtWarm?.cdn || null,
       verifiedAt: Date.now(),
       lastError: null,
     });
@@ -959,11 +1231,26 @@ async function processDownloadQueue() {
             }
           );
 
+          // QA-04: Pre-warm ORT 1.30.0 ONLY for Desktop ONNX fallback (zero bloat on mobile / WebGPU-f16 Desktop)
+          let rtWarm = null;
+          if (modelId === 'omnivoice-core' && res.packageKey === 'onnx') {
+            onProgress?.({
+              modelId,
+              stage: 'verifying',
+              loadedBytes: res.report?.verifiedBytes || 0,
+              totalBytes: res.report?.expectedBytes || spec.estimatedBytes,
+              percent: 99,
+              detail: 'Menyimpan runtime ONNX Desktop untuk mode offline...',
+            });
+            rtWarm = await warmOmniOrtRuntimeCache().catch(() => ({ ok: false, complete: false }));
+          }
+
           await saveModelMeta(modelId, {
             packageKey: res.packageKey,
             modelVersion: spec.version,
             onnxShards: res.onnxShards || [],
             serverSizes: res.serverSizes || {},
+            ...(rtWarm ? { runtimeCacheReady: !!rtWarm.complete, runtimeCdn: rtWarm.cdn || null } : {}),
             verifiedAt: Date.now(),
             lastError: null,
           });
@@ -1148,9 +1435,12 @@ export async function verifyModel(modelId, { capabilities = null } = {}) {
   notifyStateChange(modelId, { status: MODEL_STATUS.VERIFYING });
 
   let report;
+  let rtWarm = null;
   if (modelId === 'arbo-paradee-8m') {
     report = await verifyArboLocal();
-    if (report.verified) warmArboOrtRuntimeCache().catch(() => {});
+    if (report.verified) {
+      rtWarm = await warmArboOrtRuntimeCache().catch(() => ({ ok: false, complete: false }));
+    }
   } else {
     const res = await callDownloadWorker({
       type: 'verify-component',
@@ -1159,6 +1449,9 @@ export async function verifyModel(modelId, { capabilities = null } = {}) {
       storedMeta,
     });
     report = res.report;
+    if (modelId === 'omnivoice-core' && report?.verified && report.packageKey === 'onnx') {
+      rtWarm = await warmOmniOrtRuntimeCache().catch(() => ({ ok: false, complete: false }));
+    }
   }
 
   if (report) lastReports.set(modelId, report);
@@ -1172,6 +1465,7 @@ export async function verifyModel(modelId, { capabilities = null } = {}) {
       modelVersion: spec.version,
       onnxShards: report.onnxShards || storedMeta?.onnxShards || [],
       serverSizes,
+      ...(rtWarm ? { runtimeCacheReady: !!rtWarm.complete, runtimeCdn: rtWarm.cdn || null } : {}),
       verifiedAt: Date.now(),
       lastError: null,
     });
