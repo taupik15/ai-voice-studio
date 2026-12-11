@@ -1279,6 +1279,7 @@ export class EngineManager {
     onProgress = null,
   }) {
     this.activeSynthesisAbort = false;
+    const resolvedLang = typeof lang === 'string' && lang.trim() ? lang.trim() : null;
 
     // V3.3: Resolve user performance preferences safely
     const forceCPU = !this.capabilities.lowMemory && perfPrefs?.useWebGpu === false;
@@ -1393,6 +1394,7 @@ export class EngineManager {
         engine: 'omnivoice',
         title,
         text: text.slice(0, 800),
+        lang: resolvedLang,
         instruct,
         refTokens: refTokens ? new Int32Array(refTokens) : null,
         refText,
@@ -1550,7 +1552,7 @@ export class EngineManager {
             type: 'synthesize',
             jobId: subJobId,
             text: chunk.text,
-            lang: null,
+            lang: resolvedLang,
             instruct: refCopy ? null : instruct || null,
             refTokens: refCopy,
             refText: refCopy ? chainedText : null,

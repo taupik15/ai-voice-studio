@@ -771,7 +771,8 @@ function setProgress(visible, detail = '', percent = null, extra = null) {
 function buildCurrentJobSpec(overrides = {}) {
   const sel = getSelectedVoiceConfig();
   const engine = overrides.engine || activeEngine;
-  const lang = overrides.lang ?? ($('tts-lang').value || 'id');
+  const rawLang = $('tts-lang')?.value;
+  const lang = overrides.lang !== undefined ? (overrides.lang || null) : (rawLang === '' ? null : rawLang || 'id');
   const speed = overrides.speed ?? (parseFloat($('tts-speed').value) || 1.0);
   const pauseMs = overrides.pauseMs ?? (parseInt($('tts-pause').value, 10) || 300);
   const numStep = overrides.numStep ?? (parseInt($('tts-quality').value, 10) || 20);
@@ -1217,7 +1218,7 @@ async function handleResumeSavedJob() {
     engine: rj.engine,
     title: rj.title,
     text: rj.text,
-    lang: rj.lang || 'id',
+    lang: rj.lang !== undefined ? rj.lang : (rj.engine === 'arbo' ? 'id' : null),
     speed: rj.speed || 1.0,
     pauseMs: rj.pauseMs ?? 300,
     numStep: rj.numStep || 20,
@@ -2596,11 +2597,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.0';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.1';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.0';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.1';
     }
 
     perfModal?.syncUI();
