@@ -403,13 +403,17 @@ async function streamJoinedJobPcm(jobId, chunksMeta, gains, sampleRate, { onPcm,
 /**
  * Assemble a streaming WAV Blob from OPFS/IDB job chunks WITHOUT holding a giant Float32Array in RAM!
  */
-async function buildStreamedWavBlob(jobId, chunksMeta, gains, sampleRate, onProgress) {
+async function buildStreamedWavBlob(jobId, chunksMeta, gains, sampleRate, onProgress, requestId = null) {
   const blobParts = [null]; // slot 0 reserved for 44-byte WAV header
+  const checkCancel = () => checkExportCancelled(requestId);
   const totalSamples = await streamJoinedJobPcm(jobId, chunksMeta, gains, sampleRate, {
+    checkCancel,
     onPcm(pcm16) {
+      checkCancel();
       blobParts.push(new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength));
     },
     onSilence(samples) {
+      checkCancel();
       blobParts.push(new Uint8Array(samples * 2));
     },
     onChunkDone(done, total) {
@@ -417,6 +421,7 @@ async function buildStreamedWavBlob(jobId, chunksMeta, gains, sampleRate, onProg
     },
   });
 
+  checkCancel();
   blobParts[0] = buildWavHeader(totalSamples, sampleRate);
   return { blob: new Blob(blobParts, { type: 'audio/wav' }), totalSamples };
 }
@@ -889,7 +894,8 @@ self.onmessage = async (e) => {
         msg.chunksMeta,
         msg.gains,
         msg.sampleRate || 24000,
-        (pct) => postMessage({ type: 'progress', requestId, percent: pct, detail: `Menyusun audio WAV (${pct}%)...` })
+        (pct) => postMessage({ type: 'progress', requestId, percent: pct, detail: `Menyusun audio WAV (${pct}%)...` }),
+        requestId
       );
       postMessage({ type: 'result', requestId, blob, totalSamples });
     } else if (msg.type === 'export-mp3-job') {
@@ -907,8 +913,15 @@ self.onmessage = async (e) => {
       let pcm16 = msg.pcm16;
       if (!pcm16 && msg.wavBlob) {
         const ab = await msg.wavBlob.arrayBuffer();
-        // Skip standard 44-byte RIFF WAV header
-        pcm16 = new Int16Array(ab, 44);
+        if (ab.byteLength <= 44) {
+          throw new Error('Data WAV terlalu pendek atau rusak untuk dikonversi ke MP3.');
+        }
+        // Skip standard 44-byte RIFF WAV header safely (even sample count avoids RangeError on odd trailing byte)
+        const sampleCount = Math.floor((ab.byteLength - 44) / 2);
+        pcm16 = new Int16Array(ab, 44, sampleCount);
+      }
+      if (!pcm16 || pcm16.length === 0) {
+        throw new Error('Data audio kosong untuk ekspor MP3.');
       }
       const blob = await exportMp3FromSingleBuffer(
         pcm16,
