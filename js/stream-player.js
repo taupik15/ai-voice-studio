@@ -1,43 +1,70 @@
 /**
- * Progressive Streaming Audio Player, Media Session API & Completion Notifier (V3)
+ * Progressive Disk-Backed Streaming Audio Player, Media Session API & Notifier (V3.4)
  *
- * - Lets users tap "Putar Sambil Render" as soon as Chunk 1 finishes (~4–6 s) while
- *   chunks 2..N continue generating in the background via scheduled Web Audio nodes.
- * - Wires iPhone/Android/Desktop Media Session controls (Play, Pause, Seek ±10s, Lockscreen title).
- * - Provides an optional gentle completion chime, vibration, and background tab-title badge
- *   (adapted from VideoPlayer mobile.js).
+ * - BUG-04 Fix: Stores ONLY tiny chunk metadata (~64 bytes/chunk) instead of keeping
+ *   100+ MB of Int16 PCM arrays in main-thread RAM during long 5,000-word renders.
+ * - Lazily reads at most 2 upcoming chunks from OPFS/IndexedDB via `loadChunk` ONLY
+ *   while the user is actively listening ("Putar Sambil Render"), keeping RAM < 2 MB.
+ * - Wires Media Session API controls (Play, Pause, Seek ±10s, Lockscreen title).
+ * - Provides optional gentle completion chime, vibration, and background tab-title badge.
  */
 
+const MAX_INFLIGHT_SOURCES = 2;
+const FALLBACK_MAX_INLINE_CHUNKS = 6;
+
 export class StreamAudioPlayer {
-  constructor({ sampleRate = 24000, onStateChange = null } = {}) {
+  constructor({ sampleRate = 24000, loadChunk = null, onStateChange = null } = {}) {
     this.sampleRate = sampleRate;
+    this.loadChunk = loadChunk;
     this.onStateChange = onStateChange;
     this.ctx = null;
-    this.chunks = []; // [{ pcm16: Int16Array, pauseAfterMs: number }]
+    this.items = []; // [{ jobId, chunkIndex, storage, duration, pauseAfterMs, pcm16? }]
     this.nextIndexToSchedule = 0;
     this.nextStartTime = 0;
     this.activeSources = new Set();
     this.playing = false;
     this.finishedStream = false;
-    this.playedDuration = 0;
     this.totalBufferedSec = 0;
+    this._scheduling = false;
+    this._sessionGen = 0;
   }
 
   reset(sampleRate = 24000) {
     this.stop();
     this.sampleRate = sampleRate;
-    this.chunks = [];
+    this.items = [];
     this.nextIndexToSchedule = 0;
     this.totalBufferedSec = 0;
     this.finishedStream = false;
     this._emit();
   }
 
+  /**
+   * Registers a completed disk-backed chunk WITHOUT holding its Int16Array in RAM!
+   */
+  pushChunkMeta({ jobId, chunkIndex, storage = null, duration = 0, pauseAfterMs = 200 }) {
+    this.items.push({ jobId, chunkIndex, storage, duration, pauseAfterMs, pcm16: null });
+    this.totalBufferedSec += Math.max(0, duration) + Math.max(0, pauseAfterMs) / 1000;
+    if (this.playing) {
+      this._scheduleAvailable();
+    }
+    this._emit();
+  }
+
+  /**
+   * Legacy fallback if called directly with an Int16Array without `loadChunk`:
+   * enforces a strict sliding window so RAM never grows unboundedly.
+   */
   pushChunk(pcm16, pauseAfterMs = 200) {
     if (!pcm16 || pcm16.length === 0) return;
-    // Keep a compact Int16 copy for live streaming (only active during live session, cleared on finish)
-    this.chunks.push({ pcm16, pauseAfterMs });
-    this.totalBufferedSec += pcm16.length / this.sampleRate + pauseAfterMs / 1000;
+    const duration = pcm16.length / this.sampleRate;
+    this.items.push({ jobId: null, chunkIndex: this.items.length, storage: null, duration, pauseAfterMs, pcm16 });
+    this.totalBufferedSec += duration + Math.max(0, pauseAfterMs) / 1000;
+    // Drop old inline PCM references beyond sliding window
+    const pruneBefore = Math.max(0, Math.min(this.nextIndexToSchedule, this.items.length - FALLBACK_MAX_INLINE_CHUNKS));
+    for (let i = 0; i < pruneBefore; i++) {
+      if (this.items[i].pcm16) this.items[i].pcm16 = null;
+    }
     if (this.playing) {
       this._scheduleAvailable();
     }
@@ -50,7 +77,7 @@ export class StreamAudioPlayer {
   }
 
   async play() {
-    if (this.chunks.length === 0) return;
+    if (this.items.length === 0) return;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
 
@@ -61,8 +88,7 @@ export class StreamAudioPlayer {
       await this.ctx.resume().catch(() => {});
     }
 
-    if (this.nextIndexToSchedule >= this.chunks.length && this.activeSources.size === 0) {
-      // Restart from chunk 0 if playback already reached the end
+    if (this.nextIndexToSchedule >= this.items.length && this.activeSources.size === 0) {
       this.nextIndexToSchedule = 0;
     }
 
@@ -74,6 +100,7 @@ export class StreamAudioPlayer {
 
   pause() {
     this.playing = false;
+    this._sessionGen++;
     for (const src of this.activeSources) {
       try { src.onended = null; src.stop(); } catch { /* ignore */ }
     }
@@ -86,6 +113,7 @@ export class StreamAudioPlayer {
 
   stop() {
     this.playing = false;
+    this._sessionGen++;
     for (const src of this.activeSources) {
       try { src.onended = null; src.stop(); } catch { /* ignore */ }
     }
@@ -99,33 +127,58 @@ export class StreamAudioPlayer {
     this._emit();
   }
 
-  _scheduleAvailable() {
-    if (!this.playing || !this.ctx) return;
-    while (this.nextIndexToSchedule < this.chunks.length) {
-      const idx = this.nextIndexToSchedule++;
-      const { pcm16, pauseAfterMs } = this.chunks[idx];
-      const buf = this.ctx.createBuffer(1, pcm16.length, this.sampleRate);
-      const ch = buf.getChannelData(0);
-      for (let i = 0; i < pcm16.length; i++) ch[i] = pcm16[i] / 32768;
+  async _scheduleAvailable() {
+    if (this._scheduling || !this.playing || !this.ctx) return;
+    this._scheduling = true;
+    const gen = this._sessionGen;
 
-      const src = this.ctx.createBufferSource();
-      src.buffer = buf;
-      src.connect(this.ctx.destination);
-
-      const startAt = Math.max(this.ctx.currentTime + 0.02, this.nextStartTime);
-      src.start(startAt);
-      this.nextStartTime = startAt + buf.duration + Math.max(0, pauseAfterMs) / 1000;
-
-      this.activeSources.add(src);
-      src.onended = () => {
-        this.activeSources.delete(src);
-        if (this.playing && this.nextIndexToSchedule < this.chunks.length) {
-          this._scheduleAvailable();
-        } else if (this.playing && this.finishedStream && this.activeSources.size === 0) {
-          this.playing = false;
-          this._emit();
+    try {
+      while (
+        this.playing &&
+        this.ctx &&
+        gen === this._sessionGen &&
+        this.activeSources.size < MAX_INFLIGHT_SOURCES &&
+        this.nextIndexToSchedule < this.items.length
+      ) {
+        const idx = this.nextIndexToSchedule++;
+        const item = this.items[idx];
+        let pcm16 = item.pcm16;
+        if (!pcm16 && this.loadChunk && item.jobId != null) {
+          pcm16 = await this.loadChunk(item.jobId, item.chunkIndex, item.storage).catch(() => null);
         }
-      };
+        // Release inline reference immediately once copied into AudioBuffer
+        item.pcm16 = null;
+
+        if (!this.playing || !this.ctx || gen !== this._sessionGen) break;
+        if (!pcm16 || pcm16.length === 0) continue;
+
+        const buf = this.ctx.createBuffer(1, pcm16.length, this.sampleRate);
+        const ch = buf.getChannelData(0);
+        for (let i = 0; i < pcm16.length; i++) ch[i] = pcm16[i] / 32768;
+
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.ctx.destination);
+
+        const startAt = Math.max(this.ctx.currentTime + 0.02, this.nextStartTime);
+        src.start(startAt);
+        this.nextStartTime = startAt + buf.duration + Math.max(0, item.pauseAfterMs) / 1000;
+
+        this.activeSources.add(src);
+        src.onended = () => {
+          this.activeSources.delete(src);
+          if (this.playing && gen === this._sessionGen) {
+            if (this.nextIndexToSchedule < this.items.length) {
+              this._scheduleAvailable();
+            } else if (this.finishedStream && this.activeSources.size === 0) {
+              this.playing = false;
+              this._emit();
+            }
+          }
+        };
+      }
+    } finally {
+      this._scheduling = false;
     }
   }
 
@@ -133,7 +186,7 @@ export class StreamAudioPlayer {
     try {
       this.onStateChange?.({
         playing: this.playing,
-        bufferedChunks: this.chunks.length,
+        bufferedChunks: this.items.length,
         bufferedSec: this.totalBufferedSec,
         finished: this.finishedStream,
       });

@@ -9,12 +9,13 @@
  */
 
 const DB_NAME = 'AIVoiceStudio_Data_v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 export const STORE_VOICES = 'voices';
 export const STORE_HISTORY = 'history';
 export const STORE_HISTORY_AUDIO = 'history_audio';
 export const STORE_JOB_RUNS = 'job_runs';
 export const STORE_JOB_CHUNKS = 'job_chunks';
+export const STORE_JOB_TOKENS = 'job_tokens';
 
 const MAX_HISTORY_ITEMS = 25;
 
@@ -40,6 +41,9 @@ export function openDataDb() {
       }
       if (!db.objectStoreNames.contains(STORE_JOB_CHUNKS)) {
         db.createObjectStore(STORE_JOB_CHUNKS, { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains(STORE_JOB_TOKENS)) {
+        db.createObjectStore(STORE_JOB_TOKENS, { keyPath: 'key' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -232,13 +236,38 @@ export async function saveAudioHistoryItem(entry) {
   }
 
   const db = await openDataDb();
-  await new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_HISTORY, STORE_HISTORY_AUDIO], 'readwrite');
-    tx.objectStore(STORE_HISTORY).put(metaItem);
-    if (audioPayload) tx.objectStore(STORE_HISTORY_AUDIO).put(audioPayload);
-    tx.oncomplete = () => resolve(true);
-    tx.onerror = () => reject(tx.error || new Error('Gagal menyimpan riwayat audio'));
-  });
+  const putHistory = () =>
+    new Promise((resolve, reject) => {
+      const tx = db.transaction([STORE_HISTORY, STORE_HISTORY_AUDIO], 'readwrite');
+      tx.objectStore(STORE_HISTORY).put(metaItem);
+      if (audioPayload) tx.objectStore(STORE_HISTORY_AUDIO).put(audioPayload);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error || new Error('Gagal menyimpan riwayat audio'));
+      tx.onabort = () => reject(tx.error || Object.assign(new Error('Transaksi penyimpanan dibatalkan (kuota penuh)'), { name: 'QuotaExceededError' }));
+    });
+
+  try {
+    await putHistory();
+  } catch (err) {
+    const isQuota = err?.name === 'QuotaExceededError' || /quota|space|penuh/i.test(err?.message || '');
+    if (!isQuota) throw err;
+    // Auto-prune oldest 3 history records to free space and retry once (BUG-12)
+    const existing = await listAudioHistory();
+    const oldest = existing.slice(-3);
+    if (oldest.length === 0) throw err;
+    await new Promise((resolve) => {
+      const tx = db.transaction([STORE_HISTORY, STORE_HISTORY_AUDIO], 'readwrite');
+      const sMeta = tx.objectStore(STORE_HISTORY);
+      const sAud = tx.objectStore(STORE_HISTORY_AUDIO);
+      for (const old of oldest) {
+        sMeta.delete(old.id);
+        sAud.delete(old.id);
+      }
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    });
+    await putHistory();
+  }
 
   // Prune items beyond MAX_HISTORY_ITEMS from BOTH stores
   const all = await listAudioHistory();

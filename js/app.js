@@ -52,6 +52,7 @@ import {
   resetPerfPrefs,
 } from './storage-db.js';
 import {
+  readJobChunk,
   getLatestIncompleteJob,
   deleteJobData,
   pruneStaleJobStores,
@@ -111,6 +112,9 @@ let hasCloneAudio = false;
 let isCloningBusy = false;
 let mediaRecorder = null;
 let recordedChunks = [];
+let recMaxTimer = null;
+const MAX_CLONE_UPLOAD_BYTES = 80 * 1024 * 1024; // 80 MB safety limit (BUG-06)
+const MAX_MIC_REC_MS = 60 * 1000;                // 60 s safety limit (BUG-07)
 
 const SAMPLES = {
   id: 'Halo! Selamat datang di AI Voice Studio. Seluruh suara ini dihasilkan langsung secara lokal di perangkat kamu tanpa server dan tanpa biaya API.',
@@ -772,9 +776,16 @@ async function executeJob(job, { autoPlay = true } = {}) {
   streamPlayer?.reset(24000);
   $('stream-play-row')?.classList.add('hidden');
 
-  const handleChunkReady = ({ totalChunks, pcm16, pauseAfterMs }) => {
+  // BUG-04: Pass ONLY lightweight metadata (~64 B/chunk) to disk-backed StreamAudioPlayer — zero PCM retained in RAM!
+  const handleChunkReady = ({ jobId, chunkIndex, totalChunks, pauseAfterMs, meta }) => {
     if (totalChunks > 1 && streamPlayer) {
-      streamPlayer.pushChunk(pcm16, pauseAfterMs);
+      streamPlayer.pushChunkMeta({
+        jobId,
+        chunkIndex,
+        storage: meta?.storage || null,
+        duration: meta?.duration || 0,
+        pauseAfterMs,
+      });
       $('stream-play-row')?.classList.remove('hidden');
     }
   };
@@ -826,18 +837,34 @@ async function executeJob(job, { autoPlay = true } = {}) {
   streamPlayer?.stop();
   $('stream-play-row')?.classList.add('hidden');
 
-  const savedItem = await saveAudioHistoryItem({
+  // BUG-12: Even if storage quota is completely exhausted, NEVER discard the finished render — still load it into Player!
+  let savedItem = {
+    id: `temp-${Date.now()}`,
     title: job.title,
     text: job.text,
     engine: result.engine,
     duration: result.duration,
     sampleRate: result.sampleRate,
-    wavBlob: result.wavBlob,
     peaks: result.peaks,
     chunkCount: result.chunksMeta?.length || 1,
-  });
+  };
+  try {
+    savedItem = await saveAudioHistoryItem({
+      title: job.title,
+      text: job.text,
+      engine: result.engine,
+      duration: result.duration,
+      sampleRate: result.sampleRate,
+      wavBlob: result.wavBlob,
+      peaks: result.peaks,
+      chunkCount: result.chunksMeta?.length || 1,
+    });
+    await refreshHistoryFromDb();
+  } catch (histErr) {
+    console.warn('[History] Gagal menyimpan riwayat:', histErr);
+    showToast('Penyimpanan hampir penuh — audio tidak masuk riwayat, tetapi tetap siap diputar & diunduh.');
+  }
 
-  await refreshHistoryFromDb();
   loadAudioIntoPlayer({
     ...savedItem,
     jobId: result.jobId,
@@ -1048,7 +1075,11 @@ async function refreshResumableJobBanner() {
     return;
   }
   const decodedDone = pendingResumableJob.completedChunks?.length || 0;
-  const tokenDone = pendingResumableJob.completedTokens ? Object.keys(pendingResumableJob.completedTokens).length : 0;
+  const tokenDone = Array.isArray(pendingResumableJob.completedTokenIndices)
+    ? pendingResumableJob.completedTokenIndices.length
+    : pendingResumableJob.completedTokens
+    ? Object.keys(pendingResumableJob.completedTokens).length
+    : 0;
   const done = Math.min(pendingResumableJob.totalChunks || 0, decodedDone + tokenDone);
   const total = pendingResumableJob.totalChunks || 0;
   const engLabel = pendingResumableJob.engine === 'omnivoice' ? 'OmniVoice Pro' : 'ArboTTS Fast';
@@ -1344,8 +1375,31 @@ function setCloneProgress(visible, detail = '', percent = null) {
   $('clone-progress-bar').style.width = `${Math.max(5, percent ?? 25)}%`;
 }
 
+function resetCloneEditorState() {
+  trimEditor?.clear?.();
+  hasCloneAudio = false;
+  if ($('clone-file')) $('clone-file').value = '';
+  if ($('clone-file-label')) $('clone-file-label').textContent = 'Ketuk untuk unggah audio (WAV, MP3, M4A)';
+  if ($('clone-source-badge')) {
+    $('clone-source-badge').textContent = 'Belum ada';
+    $('clone-source-badge').className = 'badge';
+  }
+  $('clone-trim-card')?.classList.add('hidden');
+  $('clone-save-card')?.classList.add('hidden');
+}
+
 async function handleCloneAudioLoaded(blob, label) {
   showErrorBox('clone-error-box', null);
+  // BUG-06: Guard against oversized video/audio files crashing mobile Safari RAM during decode
+  if (blob && blob.size > MAX_CLONE_UPLOAD_BYTES) {
+    showErrorBox(
+      'clone-error-box',
+      `Ukuran file terlalu besar (${formatBytes(blob.size)}). Batas aman browser adalah ${formatBytes(MAX_CLONE_UPLOAD_BYTES)}.`,
+      'Potong audio terlebih dahulu menjadi klip pendek (10–30 detik) atau pilih file MP3/M4A yang lebih ringan.'
+    );
+    if ($('clone-file')) $('clone-file').value = '';
+    return;
+  }
   try {
     $('clone-file-label').textContent = `Memuat ${label}...`;
     const audioBuf = await trimEditor.loadBlob(blob);
@@ -1394,6 +1448,7 @@ async function handleWhisperTranscribe() {
   }
 
   isCloningBusy = true;
+  acquireDownloadWakeLock();
   $('btn-whisper-asr').disabled = true;
   $('btn-create-clone').disabled = true;
   $('btn-cancel-clone').classList.remove('hidden');
@@ -1410,14 +1465,20 @@ async function handleWhisperTranscribe() {
     showToast('Transkrip otomatis selesai! Periksa kembali ketepatan teksnya.');
   } catch (err) {
     const info = classifyModelError(err);
-    showErrorBox('clone-error-box', `${info.title}: ${info.message}`, info.recovery);
+    if (info.code !== 'aborted') {
+      showErrorBox('clone-error-box', `${info.title}: ${info.message}`, info.recovery);
+    } else {
+      showToast('Auto-transkrip Whisper dibatalkan.');
+    }
   } finally {
     isCloningBusy = false;
     $('btn-whisper-asr').disabled = false;
     $('btn-create-clone').disabled = false;
     $('btn-cancel-clone').classList.add('hidden');
     setCloneProgress(false);
-    await refreshAllModelUI();
+    releaseDownloadWakeLockIfIdle();
+    updateEngineStatusUI();
+    updateActiveRamBadge();
   }
 }
 
@@ -1448,6 +1509,7 @@ async function handleCreateCloneProfile() {
           ? `Profil "${profile.name}" disimpan & siap digunakan di ArboTTS!`
           : `Profil "${profile.name}" disimpan! Unduh ArboTTS (~9 MB) di menu TTS untuk memutarnya.`
       );
+      resetCloneEditorState();
       selectEngine('arbo', profile.id);
       switchView('tts');
     } catch (err) {
@@ -1508,6 +1570,7 @@ async function handleCreateCloneProfile() {
   }
 
   isCloningBusy = true;
+  acquireDownloadWakeLock();
   $('btn-create-clone').disabled = true;
   $('btn-whisper-asr').disabled = true;
   $('btn-cancel-clone').classList.remove('hidden');
@@ -1540,19 +1603,27 @@ async function handleCreateCloneProfile() {
         ? `Profil Neural Clone "${profile.name}" disimpan & siap dipakai!`
         : `Profil "${profile.name}" disimpan! Unduh OmniVoice Pro untuk memutar suara ini di menu TTS.`
     );
+    // BUG-06: Free decoded reference AudioBuffer RAM immediately before entering TTS view!
+    resetCloneEditorState();
     selectEngine('omnivoice', profile.id);
     switchView('tts');
   } catch (err) {
     console.error('[Clone]', err);
     const info = classifyModelError(err);
-    showErrorBox('clone-error-box', `${info.title}: ${info.message}`, info.recovery);
+    if (info.code !== 'aborted') {
+      showErrorBox('clone-error-box', `${info.title}: ${info.message}`, info.recovery);
+    } else {
+      showToast('Ekstraksi Voice Cloning dibatalkan.');
+    }
   } finally {
     isCloningBusy = false;
     $('btn-create-clone').disabled = false;
     $('btn-whisper-asr').disabled = false;
     $('btn-cancel-clone').classList.add('hidden');
     setCloneProgress(false);
-    await refreshAllModelUI();
+    releaseDownloadWakeLockIfIdle();
+    updateEngineStatusUI();
+    updateActiveRamBadge();
   }
 }
 
@@ -1904,6 +1975,7 @@ async function init() {
 
   streamPlayer = new StreamAudioPlayer({
     sampleRate: 24000,
+    loadChunk: readJobChunk,
     onStateChange: (st) => {
       const btn = $('btn-stream-toggle');
       const info = $('stream-play-info');
@@ -2354,42 +2426,72 @@ async function init() {
     if (e.dataTransfer.files?.[0]) handleCloneAudioLoaded(e.dataTransfer.files[0], e.dataTransfer.files[0].name);
   });
   fileInput.addEventListener('change', (e) => {
-    if (e.target.files?.[0]) handleCloneAudioLoaded(e.target.files[0], e.target.files[0].name);
+    const file = e.target.files?.[0];
+    // BUG-06: Reset value so re-selecting the same file still fires 'change'
+    e.target.value = '';
+    if (file) handleCloneAudioLoaded(file, file.name);
   });
 
+  const resetRecUI = () => {
+    clearTimeout(recMaxTimer);
+    recMaxTimer = null;
+    $('btn-rec-start').classList.remove('hidden');
+    $('btn-rec-stop').classList.add('hidden');
+    $('rec-status').classList.add('hidden');
+  };
+
   $('btn-rec-start').addEventListener('click', async () => {
+    let stream = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       recordedChunks = [];
       mediaRecorder = new MediaRecorder(stream);
+      const stopTracks = () => {
+        try { stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
+      };
       mediaRecorder.ondataavailable = (ev) => { if (ev.data.size > 0) recordedChunks.push(ev.data); };
+      mediaRecorder.onerror = (ev) => {
+        stopTracks();
+        resetRecUI();
+        showErrorBox('clone-error-box', `Perekaman mikrofon terhenti: ${ev?.error?.message || 'Error perekam'}`);
+      };
       mediaRecorder.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
-        handleCloneAudioLoaded(blob, 'Rekaman Mikrofon');
+        stopTracks();
+        resetRecUI();
+        if (recordedChunks.length > 0) {
+          const blob = new Blob(recordedChunks, { type: mediaRecorder?.mimeType || 'audio/webm' });
+          handleCloneAudioLoaded(blob, 'Rekaman Mikrofon');
+        }
       };
       mediaRecorder.start();
       $('btn-rec-start').classList.add('hidden');
       $('btn-rec-stop').classList.remove('hidden');
       $('rec-status').classList.remove('hidden');
+      // BUG-07: Auto-stop after 60 s so recordings never grow unbounded in RAM
+      recMaxTimer = setTimeout(() => {
+        if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+          mediaRecorder.stop();
+          showToast('Perekaman otomatis berhenti di batas maksimal 60 detik.');
+        }
+      }, MAX_MIC_REC_MS);
     } catch (err) {
+      // BUG-07: Always release microphone tracks if MediaRecorder setup/start throws!
+      try { stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
+      resetRecUI();
       showErrorBox('clone-error-box', `Mikrofon tidak dapat diakses: ${err.message}`);
     }
   });
   $('btn-rec-stop').addEventListener('click', () => {
     if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
-    $('btn-rec-start').classList.remove('hidden');
-    $('btn-rec-stop').classList.add('hidden');
-    $('rec-status').classList.add('hidden');
+    else resetRecUI();
   });
 
   $('btn-trim-play').addEventListener('click', () => trimEditor?.playSelection());
   $('btn-whisper-asr').addEventListener('click', handleWhisperTranscribe);
   $('btn-create-clone').addEventListener('click', handleCreateCloneProfile);
   $('btn-cancel-clone').addEventListener('click', () => {
-    engineManager.unload('encoder');
-    engineManager.unload('asr');
-    showToast('Proses cloning dibatalkan.');
+    // BUG-01: Properly rejects pending encoder/ASR Promise so UI buttons unlock cleanly!
+    engineManager.cancelCloning();
   });
 
   $('btn-refresh-storage').addEventListener('click', refreshAllModelUI);
@@ -2527,11 +2629,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.3';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.4';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.3';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.4';
     }
 
     syncPerfModalUI();

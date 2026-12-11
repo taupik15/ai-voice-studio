@@ -285,6 +285,22 @@ export class TrimEditor {
     }
   }
 
+  /** Releases decoded AudioBuffer & mono Float32Array from RAM (BUG-06). */
+  clear() {
+    this.stopPreview();
+    this.audioBuffer = null;
+    this.monoData = null;
+    this.peaks = null;
+    this.startSec = 0;
+    this.endSec = 0;
+    if (this.infoEl) this.infoEl.textContent = '-';
+    if (this.canvas) {
+      const ctx = this.canvas.getContext('2d');
+      ctx?.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    }
+    this.onSelectionChange?.(null);
+  }
+
   /** Export the trimmed selection as a resampled mono Float32Array (e.g. 24000 or 16000 Hz). */
   async getTrimmedPcm(targetSampleRate = 24000) {
     if (!this.audioBuffer) throw new Error('Belum ada rekaman suara.');

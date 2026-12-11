@@ -17,6 +17,9 @@ import { getArboModelData, releaseIdleDownloadWorker, HF_OMNIVOICE_BASE } from '
 import { chunkText } from '../vendor/text-chunker.js';
 import {
   writeJobChunk,
+  writeJobToken,
+  readAllJobTokens,
+  deleteJobToken,
   saveJobCheckpoint,
   mergeSummaryPeaks,
   computeLevelingGains,
@@ -70,6 +73,11 @@ export class EngineManager {
     this.decoderWorker = null;
     this.encoderWorker = null;
     this.asrWorker = null;
+
+    // Active Promise rejectors so terminating a worker on Cancel NEVER leaves awaiting UI deadlocked (BUG-01, BUG-02)
+    this._decoderReject = null;
+    this._encoderReject = null;
+    this._asrReject = null;
 
     this.exportWorker = null;
     this.exportSeq = 0;
@@ -140,27 +148,40 @@ export class EngineManager {
       this.omniBackend = null;
       this._setRuntime('omnivoice-core', null);
     }
-    if ((engineId === 'all' || engineId === 'decoder') && this.decoderWorker) {
-      try { this.decoderWorker.postMessage({ type: 'unload' }); } catch { /* ignore */ }
-      try { this.decoderWorker.terminate(); } catch { /* ignore */ }
+    if ((engineId === 'all' || engineId === 'decoder') && (this.decoderWorker || this._decoderReject)) {
+      const rej = this._decoderReject;
+      this._decoderReject = null;
+      try { this.decoderWorker?.postMessage({ type: 'unload' }); } catch { /* ignore */ }
+      try { this.decoderWorker?.terminate(); } catch { /* ignore */ }
       this.decoderWorker = null;
+      if (rej) rej(this._abortError('Decode audio dibatalkan oleh pengguna.'));
     }
     if ((engineId === 'all' || engineId === 'export') && this.exportWorker && this.exportPending.size === 0) {
       try { this.exportWorker.terminate(); } catch { /* ignore */ }
       this.exportWorker = null;
     }
-    if ((engineId === 'all' || engineId === 'encoder') && (this.encoderWorker || this.runtimeStates['higgs-audio-encoder'])) {
+    if ((engineId === 'all' || engineId === 'encoder') && (this.encoderWorker || this._encoderReject || this.runtimeStates['higgs-audio-encoder'])) {
+      const rej = this._encoderReject;
+      this._encoderReject = null;
       try { this.encoderWorker?.postMessage({ type: 'unload' }); } catch { /* ignore */ }
       try { this.encoderWorker?.terminate(); } catch { /* ignore */ }
       this.encoderWorker = null;
       this._setRuntime('higgs-audio-encoder', null);
+      if (rej) rej(this._abortError('Ekstraksi Voice Cloning dibatalkan oleh pengguna.'));
     }
-    if ((engineId === 'all' || engineId === 'asr') && (this.asrWorker || this.runtimeStates['whisper-large-v3-turbo'])) {
+    if ((engineId === 'all' || engineId === 'asr') && (this.asrWorker || this._asrReject || this.runtimeStates['whisper-large-v3-turbo'])) {
+      const rej = this._asrReject;
+      this._asrReject = null;
       try { this.asrWorker?.postMessage({ type: 'unload' }); } catch { /* ignore */ }
       try { this.asrWorker?.terminate(); } catch { /* ignore */ }
       this.asrWorker = null;
       this._setRuntime('whisper-large-v3-turbo', null);
+      if (rej) rej(this._abortError('Auto-transkrip Whisper dibatalkan oleh pengguna.'));
     }
+  }
+
+  _abortError(message = 'Dibatalkan oleh pengguna.') {
+    return Object.assign(new Error(message), { name: 'AbortError', code: 'aborted' });
   }
 
   cancelSynthesis() {
@@ -168,8 +189,17 @@ export class EngineManager {
     if (this.omniWorker) {
       this.omniWorker.postMessage({ type: 'cancel' });
     }
-    if (this.decoderWorker) {
+    if (this.decoderWorker || this._decoderReject) {
       this.unload('decoder');
+    }
+  }
+
+  cancelCloning() {
+    if (this.encoderWorker || this._encoderReject) {
+      this.unload('encoder');
+    }
+    if (this.asrWorker || this._asrReject) {
+      this.unload('asr');
     }
   }
 
@@ -336,9 +366,14 @@ export class EngineManager {
   _runArboChunk(worker, { text, lang, speed, dspRecipe }) {
     const jobId = ++this.jobSeq;
     return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        worker.removeEventListener('message', handler);
+        reject(Object.assign(new Error('ArboTTS tidak merespons (timeout 60 dtk).'), { code: 'timeout' }));
+      }, 60000);
       const handler = (e) => {
         const msg = e.data;
         if (msg.jobId !== jobId) return;
+        clearTimeout(timer);
         worker.removeEventListener('message', handler);
         if (msg.type === 'audio') resolve(msg);
         else reject(Object.assign(new Error(msg.message || 'Gagal sintesis ArboTTS'), { code: msg.code }));
@@ -694,8 +729,23 @@ export class EngineManager {
 
   _omniRunOneChunk(payload, { onStepProgress = null, onRefInfo = null } = {}) {
     return new Promise((resolve, reject) => {
+      // Heartbeat-reset stall watchdog (90 s with zero step progress) prevents silent GPU hang (BUG-11)
+      let stallTimer = null;
+      const resetWatchdog = () => {
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          this.omniWorker?.removeEventListener('message', handler);
+          this.unload('omnivoice');
+          reject(Object.assign(new Error('GPU/OmniVoice tidak merespons selama 90 detik (stalled). Coba ulangi atau pilih Mode Pacing Ketat di Pengaturan Lanjutan.'), { code: 'timeout' }));
+        }, 90000);
+      };
+      const cleanup = () => {
+        clearTimeout(stallTimer);
+        this.omniWorker?.removeEventListener('message', handler);
+      };
       const handler = (e) => {
         const msg = e.data;
+        resetWatchdog();
         if (msg.type === 'ref-info') {
           onRefInfo?.({ key: msg.key, pitch: msg.pitch });
           return;
@@ -705,22 +755,23 @@ export class EngineManager {
           return;
         }
         if (msg.type === 'error' && msg.code === 'gpu-lost') {
-          this.omniWorker?.removeEventListener('message', handler);
+          cleanup();
           reject(Object.assign(new Error(msg.message), { code: 'gpu-lost' }));
           return;
         }
         if (msg.jobId !== undefined && msg.jobId !== payload.jobId) return;
         if (msg.type === 'audio' || msg.type === 'tokens-ready') {
-          this.omniWorker.removeEventListener('message', handler);
+          cleanup();
           resolve(msg);
         } else if (msg.type === 'cancelled') {
-          this.omniWorker.removeEventListener('message', handler);
+          cleanup();
           reject(Object.assign(new Error('Dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' }));
         } else if (msg.type === 'error') {
-          this.omniWorker.removeEventListener('message', handler);
+          cleanup();
           reject(Object.assign(new Error(msg.message || 'OmniVoice synthesis gagal'), { code: msg.code }));
         }
       };
+      resetWatchdog();
       this.omniWorker.addEventListener('message', handler);
       this.omniWorker.postMessage(payload);
     });
@@ -767,18 +818,37 @@ export class EngineManager {
     const transfers = payloadItems.map((it) => it.tokens.buffer);
     try {
       return await new Promise((resolve, reject) => {
+        let settled = false;
+        let stallTimer = null;
+        const finish = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(stallTimer);
+          if (this._decoderReject === cancelRej) this._decoderReject = null;
+          fn(val);
+        };
+        const cancelRej = (err) => finish(reject, err);
+        this._decoderReject = cancelRej;
+        const resetWatchdog = () => {
+          clearTimeout(stallTimer);
+          stallTimer = setTimeout(() => {
+            finish(reject, Object.assign(new Error('AudioDecoder terisolasi tidak merespons (timeout 180 dtk).'), { code: 'timeout' }));
+          }, 180000);
+        };
+        resetWatchdog();
         worker.onerror = (err) =>
-          reject(Object.assign(new Error(err?.message || 'Decoder worker error'), { code: 'worker-crashed' }));
+          finish(reject, Object.assign(new Error(err?.message || 'Decoder worker error'), { code: 'worker-crashed' }));
         worker.onmessage = (e) => {
           const msg = e.data;
+          resetWatchdog();
           if (msg.type === 'progress' && msg.stage === 'decoding') {
             onStatus?.(msg.detail);
             return;
           }
           if (msg.batchId === batchId && msg.type === 'batch-decoded') {
-            resolve(msg.items);
+            finish(resolve, msg.items);
           } else if (msg.type === 'error') {
-            reject(Object.assign(new Error(msg.message || 'Decoder terisolasi gagal'), { code: msg.code }));
+            finish(reject, Object.assign(new Error(msg.message || 'Decoder terisolasi gagal'), { code: msg.code }));
           }
         };
         worker.postMessage(
@@ -794,6 +864,7 @@ export class EngineManager {
         );
       });
     } finally {
+      this._decoderReject = null;
       this.unload('decoder');
     }
   }
@@ -924,11 +995,11 @@ export class EngineManager {
     const jobId = resumeJob?.id || externalJobId || `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const completedChunks = resumeJob?.completedChunks ? [...resumeJob.completedChunks] : [];
     const completedChunkSet = new Set(completedChunks.map((c) => c.index));
-    // Token-level resume map: { [chunkIndex]: { tokens: Int32Array, tokenCount, leadMs, trailMs } }
-    const completedTokens = {};
+    // BUG-08: Load O(1) per-chunk token checkpoints from dedicated `job_tokens` store (with legacy fallback)
+    const completedTokens = resumeJob?.id ? await readAllJobTokens(resumeJob.id) : {};
     if (resumeJob?.completedTokens) {
       for (const [k, v] of Object.entries(resumeJob.completedTokens)) {
-        if (v?.tokens) {
+        if (v?.tokens && !completedTokens[k]) {
           completedTokens[k] = { ...v, tokens: new Int32Array(v.tokens) };
         }
       }
@@ -973,13 +1044,11 @@ export class EngineManager {
 
     const saveCheckpoint = async (status = 'running') => {
       if (totalChunks < 2) return;
-      // Store lean copies of pending (not-yet-decoded) tokens so resume never redoes diffusion!
-      const tokSnapshot = {};
-      for (const [k, v] of Object.entries(completedTokens)) {
-        if (!completedChunkSet.has(Number(k)) && v?.tokens) {
-          tokSnapshot[k] = { ...v, tokens: new Int32Array(v.tokens) };
-        }
-      }
+      // BUG-08: Store ONLY lightweight pending token indices in `job_runs` — payloads live O(1) in `job_tokens`!
+      const pendingTokenIndices = Object.keys(completedTokens)
+        .map(Number)
+        .filter((idx) => !completedChunkSet.has(idx))
+        .sort((a, b) => a - b);
       await saveJobCheckpoint({
         id: jobId,
         engine: 'omnivoice',
@@ -995,7 +1064,7 @@ export class EngineManager {
         totalChunks,
         chunks: items,
         completedChunks: [...completedChunks].sort((a, b) => a.index - b.index),
-        completedTokens: tokSnapshot,
+        completedTokenIndices: pendingTokenIndices,
         chainedTokens: !refTokens && chainedTokens ? new Int32Array(chainedTokens) : null,
         chainedText: !refTokens ? chainedText : null,
         chainedRateTokens: !refTokens ? chainedRateTokens : null,
@@ -1026,6 +1095,7 @@ export class EngineManager {
         completedChunkSet.add(chunkIndex);
       }
       delete completedTokens[chunkIndex];
+      await deleteJobToken(jobId, chunkIndex);
       renderedAudioSec += meta.duration;
       onChunkReady?.({
         jobId,
@@ -1188,15 +1258,19 @@ export class EngineManager {
         diffusedCountRun++;
 
         if (useIsolatedMobile) {
-          completedTokens[i] = {
+          const tokEntry = {
             tokens: new Int32Array(res.tokens),
             tokenCount: res.tokenCount,
             leadMs,
             trailMs,
           };
+          completedTokens[i] = tokEntry;
           diffusedThisWave++;
-          // Save token checkpoint immediately so ZERO diffusion work is ever lost on cancel/reload!
-          await saveCheckpoint('running');
+          // BUG-08: Write single chunk token O(1) to `job_tokens` + lightweight index metadata to `job_runs`
+          if (totalChunks >= 2) {
+            await writeJobToken(jobId, i, tokEntry);
+            await saveCheckpoint('running');
+          }
 
           // For ultra-long scripts (> 18 chunks), decode in waves of 18 chunks (1 clean worker reset per ~2 min audio)
           if (diffusedThisWave >= DIFFUSION_WAVE_SIZE) {
@@ -1296,7 +1370,10 @@ export class EngineManager {
       }
     }
 
+    // BUG-03: Clean GPU teardown + 300ms WebKit cooldown before loading Encoder, and stage-by-stage (resident:false) on mobile!
+    await this.releaseOmniWorkerCleanly(this.omniWorker ? 300 : 0);
     this.unload('all');
+    if (this.capabilities.lowMemory) releaseIdleDownloadWorker();
     this._setRuntime('higgs-audio-encoder', 'loading');
 
     const id = ++this.jobSeq;
@@ -1305,10 +1382,29 @@ export class EngineManager {
 
     try {
       return await new Promise((resolve, reject) => {
+        let settled = false;
+        let stallTimer = null;
+        const finish = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(stallTimer);
+          if (this._encoderReject === cancelRej) this._encoderReject = null;
+          fn(val);
+        };
+        const cancelRej = (err) => finish(reject, err);
+        this._encoderReject = cancelRej;
+        const resetWatchdog = () => {
+          clearTimeout(stallTimer);
+          stallTimer = setTimeout(() => {
+            finish(reject, Object.assign(new Error('Voice Encoder tidak merespons (timeout 240 dtk).'), { code: 'timeout' }));
+          }, 240000);
+        };
+        resetWatchdog();
         worker.onerror = (err) =>
-          reject(Object.assign(new Error(err?.message || 'Encoder worker error'), { code: 'worker-crashed' }));
+          finish(reject, Object.assign(new Error(err?.message || 'Encoder worker error'), { code: 'worker-crashed' }));
         worker.onmessage = (e) => {
           const msg = e.data;
+          resetWatchdog();
           if (msg.type === 'progress') {
             if (msg.stage === 'encoding') this._setRuntime('higgs-audio-encoder', 'active');
             let pct = null;
@@ -1317,16 +1413,20 @@ export class EngineManager {
             }
             onProgress?.({ stage: msg.stage || 'encoding', percent: pct, detail: msg.detail || 'Mengekstrak embedding suara...' });
           } else if (msg.type === 'encoded' && msg.id === id) {
-            resolve({ tokens: msg.tokens, tokenCount: msg.tokenCount, numCodebooks: msg.numCodebooks, duration: msg.duration });
+            finish(resolve, { tokens: msg.tokens, tokenCount: msg.tokenCount, numCodebooks: msg.numCodebooks, duration: msg.duration });
           } else if (msg.type === 'error') {
-            reject(Object.assign(new Error(msg.message || 'Gagal mengekstrak voice embedding'), { code: msg.code }));
+            finish(reject, Object.assign(new Error(msg.message || 'Gagal mengekstrak voice embedding'), { code: msg.code }));
           }
         };
 
         const copy = new Float32Array(pcm24k);
-        worker.postMessage({ type: 'encode', id, pcm: copy, base: HF_OMNIVOICE_BASE, localOnly }, [copy.buffer]);
+        worker.postMessage(
+          { type: 'encode', id, pcm: copy, base: HF_OMNIVOICE_BASE, resident: !this.capabilities.lowMemory, localOnly },
+          [copy.buffer]
+        );
       });
     } finally {
+      this._encoderReject = null;
       this.unload('encoder');
     }
   }
@@ -1341,7 +1441,9 @@ export class EngineManager {
       );
     }
 
+    await this.releaseOmniWorkerCleanly(this.omniWorker ? 300 : 0);
     this.unload('all');
+    if (this.capabilities.lowMemory) releaseIdleDownloadWorker();
     this._setRuntime('whisper-large-v3-turbo', 'loading');
 
     const id = ++this.jobSeq;
@@ -1350,10 +1452,29 @@ export class EngineManager {
 
     try {
       return await new Promise((resolve, reject) => {
+        let settled = false;
+        let stallTimer = null;
+        const finish = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(stallTimer);
+          if (this._asrReject === cancelRej) this._asrReject = null;
+          fn(val);
+        };
+        const cancelRej = (err) => finish(reject, err);
+        this._asrReject = cancelRej;
+        const resetWatchdog = () => {
+          clearTimeout(stallTimer);
+          stallTimer = setTimeout(() => {
+            finish(reject, Object.assign(new Error('Whisper ASR tidak merespons (timeout 240 dtk).'), { code: 'timeout' }));
+          }, 240000);
+        };
+        resetWatchdog();
         worker.onerror = (err) =>
-          reject(Object.assign(new Error(err?.message || 'Whisper ASR worker error'), { code: 'worker-crashed' }));
+          finish(reject, Object.assign(new Error(err?.message || 'Whisper ASR worker error'), { code: 'worker-crashed' }));
         worker.onmessage = (e) => {
           const msg = e.data;
+          resetWatchdog();
           if (msg.type === 'progress') {
             if (msg.phase === 'transcribe') this._setRuntime('whisper-large-v3-turbo', 'active');
             let pct = null;
@@ -1368,9 +1489,9 @@ export class EngineManager {
                 : 'Mentranskrip rekaman suara...';
             onProgress?.({ stage: msg.phase || 'transcribe', percent: pct, detail: label });
           } else if (msg.type === 'result' && msg.id === id) {
-            resolve({ text: msg.text || '', lang: msg.lang || null });
+            finish(resolve, { text: msg.text || '', lang: msg.lang || null });
           } else if (msg.type === 'error') {
-            reject(Object.assign(new Error(msg.message || 'Transkripsi Whisper gagal'), { code: msg.code }));
+            finish(reject, Object.assign(new Error(msg.message || 'Transkripsi Whisper gagal'), { code: msg.code }));
           }
         };
 
@@ -1381,6 +1502,7 @@ export class EngineManager {
         );
       });
     } finally {
+      this._asrReject = null;
       this.unload('asr');
     }
   }

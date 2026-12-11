@@ -605,6 +605,54 @@ export async function getArboModelData() {
   }
 }
 
+const ARBO_ORT_RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
+const ARBO_ORT_CDNS = [
+  'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/',
+  'https://unpkg.com/onnxruntime-web@1.20.1/dist/',
+];
+const ARBO_ORT_FILES = [
+  'ort.wasm.min.mjs',
+  'ort-wasm-simd-threaded.mjs',
+  'ort-wasm-simd-threaded.wasm',
+];
+
+/**
+ * Pre-warms onnxruntime-web@1.20.1 WASM runtime assets in Cache Storage (`ai-voice-studio-runtime-v1`)
+ * right when ArboTTS is downloaded or verified while online, so ArboTTS works 100% offline even on first run (BUG-09).
+ */
+export async function warmArboOrtRuntimeCache(signal = null) {
+  if (typeof caches === 'undefined' || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+    return false;
+  }
+  try {
+    const cache = await caches.open(ARBO_ORT_RUNTIME_CACHE);
+    for (const base of ARBO_ORT_CDNS) {
+      let allOk = true;
+      for (const fname of ARBO_ORT_FILES) {
+        if (signal?.aborted) return false;
+        const url = `${base}${fname}`;
+        const hit = await cache.match(url);
+        if (hit) continue;
+        try {
+          const resp = await fetch(url, { mode: 'cors', signal });
+          if (resp && resp.status === 200) {
+            await cache.put(url, resp.clone());
+          } else {
+            allOk = false;
+            break;
+          }
+        } catch (err) {
+          if (err?.name === 'AbortError') return false;
+          allOk = false;
+          break;
+        }
+      }
+      if (allOk) return true;
+    }
+  } catch { /* non-fatal */ }
+  return false;
+}
+
 async function runArboDownloadOnly(onProgress) {
   const spec = getModelSpec('arbo-paradee-8m');
   const controller = new AbortController();
@@ -651,6 +699,17 @@ async function runArboDownloadOnly(onProgress) {
     if (!verified.verified) {
       throw Object.assign(new Error(verified.reason || 'Verifikasi ArboTTS gagal'), { code: 'verify-failed' });
     }
+
+    // BUG-09: Pre-warm ORT WASM runtime into PWA cache so ArboTTS works 100% offline on first run!
+    onProgress?.({
+      modelId: spec.id,
+      stage: 'verifying',
+      loadedBytes: completedBase,
+      totalBytes: completedBase,
+      percent: 99,
+      detail: 'Menyimpan runtime WebAssembly untuk mode offline...',
+    });
+    await warmArboOrtRuntimeCache(controller.signal).catch(() => {});
 
     await saveModelMeta(spec.id, {
       packageKey: 'idb',
@@ -1077,6 +1136,7 @@ export async function verifyModel(modelId, { capabilities = null } = {}) {
   let report;
   if (modelId === 'arbo-paradee-8m') {
     report = await verifyArboLocal();
+    if (report.verified) warmArboOrtRuntimeCache().catch(() => {});
   } else {
     const res = await callDownloadWorker({
       type: 'verify-component',

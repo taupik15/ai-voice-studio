@@ -16,6 +16,7 @@ import {
   txRun,
   STORE_JOB_RUNS,
   STORE_JOB_CHUNKS,
+  STORE_JOB_TOKENS,
   float32ToInt16,
 } from './storage-db.js';
 
@@ -200,6 +201,57 @@ export async function readJobChunk(jobId, chunkIndex, storageHint = null) {
   return null;
 }
 
+// ─── O(1) Per-Chunk Diffusion Token Checkpoints (BUG-08) ────────────────────
+
+export async function writeJobToken(jobId, chunkIndex, tokenData) {
+  const key = `${jobId}:${chunkIndex}`;
+  const tokensCopy = tokenData.tokens instanceof Int32Array ? new Int32Array(tokenData.tokens) : new Int32Array(tokenData.tokens || []);
+  await txRun(STORE_JOB_TOKENS, 'readwrite', (store) =>
+    store.put({
+      key,
+      jobId,
+      chunkIndex,
+      tokens: tokensCopy,
+      tokenCount: tokenData.tokenCount,
+      leadMs: tokenData.leadMs ?? 120,
+      trailMs: tokenData.trailMs ?? 180,
+    })
+  );
+}
+
+export async function readAllJobTokens(jobId) {
+  const out = {};
+  try {
+    const db = await openDataDb();
+    await new Promise((resolve) => {
+      const tx = db.transaction(STORE_JOB_TOKENS, 'readonly');
+      const req = tx.objectStore(STORE_JOB_TOKENS).openCursor();
+      req.onsuccess = (e) => {
+        const c = e.target.result;
+        if (!c) { resolve(); return; }
+        const v = c.value;
+        if (v?.jobId === jobId && v.tokens) {
+          out[v.chunkIndex] = {
+            tokens: v.tokens instanceof Int32Array ? v.tokens : new Int32Array(v.tokens),
+            tokenCount: v.tokenCount,
+            leadMs: v.leadMs ?? 120,
+            trailMs: v.trailMs ?? 180,
+          };
+        }
+        c.continue();
+      };
+      req.onerror = () => resolve();
+    });
+  } catch { /* ignore */ }
+  return out;
+}
+
+export async function deleteJobToken(jobId, chunkIndex) {
+  try {
+    await txRun(STORE_JOB_TOKENS, 'readwrite', (store) => store.delete(`${jobId}:${chunkIndex}`));
+  } catch { /* ignore */ }
+}
+
 // ─── Persistent Job Checkpoints (Stop / Resume) ─────────────────────────────
 
 export async function saveJobCheckpoint(jobRecord) {
@@ -221,7 +273,11 @@ export async function getLatestIncompleteJob() {
       .filter((j) => j.status === 'paused' || j.status === 'running')
       .filter((j) => {
         const decodedDone = j.completedChunks?.length || 0;
-        const tokenDone = j.completedTokens ? Object.keys(j.completedTokens).length : 0;
+        const tokenDone = Array.isArray(j.completedTokenIndices)
+          ? j.completedTokenIndices.length
+          : j.completedTokens
+          ? Object.keys(j.completedTokens).length
+          : 0;
         const total = j.totalChunks || 0;
         return total > 0 && (decodedDone > 0 || tokenDone > 0) && decodedDone < total;
       })
@@ -243,20 +299,22 @@ export async function deleteJobData(jobId) {
     }
   } catch { /* ignore */ }
 
-  // 2. Delete IndexedDB job record & chunks
+  // 2. Delete IndexedDB job record, chunks, & per-chunk token checkpoints
   try {
     const db = await openDataDb();
     await new Promise((resolve) => {
-      const tx = db.transaction([STORE_JOB_RUNS, STORE_JOB_CHUNKS], 'readwrite');
+      const tx = db.transaction([STORE_JOB_RUNS, STORE_JOB_CHUNKS, STORE_JOB_TOKENS], 'readwrite');
       tx.objectStore(STORE_JOB_RUNS).delete(jobId);
-      const chunkStore = tx.objectStore(STORE_JOB_CHUNKS);
-      const cursorReq = chunkStore.openCursor();
-      cursorReq.onsuccess = (e) => {
-        const c = e.target.result;
-        if (!c) return;
-        if (c.value?.jobId === jobId) c.delete();
-        c.continue();
-      };
+      for (const sName of [STORE_JOB_CHUNKS, STORE_JOB_TOKENS]) {
+        const st = tx.objectStore(sName);
+        const cursorReq = st.openCursor();
+        cursorReq.onsuccess = (e) => {
+          const c = e.target.result;
+          if (!c) return;
+          if (c.value?.jobId === jobId) c.delete();
+          c.continue();
+        };
+      }
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
     });
