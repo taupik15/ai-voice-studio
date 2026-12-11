@@ -75,10 +75,14 @@ export class EngineManager {
     this.encoderWorker = null;
     this.asrWorker = null;
 
-    // Active Promise rejectors so terminating a worker on Cancel NEVER leaves awaiting UI deadlocked (BUG-01, BUG-02)
+    // Active Promise rejectors so terminating a worker on Cancel NEVER leaves awaiting UI deadlocked (BUG-01, BUG-02, QA-05)
+    this._omniInitReject = null;
+    this._omniActiveReject = null;
     this._decoderReject = null;
     this._encoderReject = null;
     this._asrReject = null;
+    this._arboSpawning = new Set(); // { worker, cancel }
+    this._arboPending = new Set();  // { worker, cancel }
 
     this.exportWorker = null;
     this.exportSeq = 0;
@@ -138,20 +142,45 @@ export class EngineManager {
   }
 
   unload(engineId = 'all') {
-    if ((engineId === 'all' || engineId === 'arbo') && (this.arboWorker || this.arboPool.length > 0 || this.runtimeStates['arbo-paradee-8m'])) {
+    if (
+      (engineId === 'all' || engineId === 'arbo') &&
+      (this.arboWorker || this.arboPool.length > 0 || this._arboSpawning.size > 0 || this._arboPending.size > 0 || this.runtimeStates['arbo-paradee-8m'])
+    ) {
+      const spawning = [...this._arboSpawning];
+      this._arboSpawning.clear();
+      const pending = [...this._arboPending];
+      this._arboPending.clear();
+
       this._releaseArboExtraPool();
       try { this.arboWorker?.postMessage({ type: 'unload' }); } catch { /* ignore */ }
       try { this.arboWorker?.terminate(); } catch { /* ignore */ }
       this.arboWorker = null;
       this.arboReady = false;
       this._setRuntime('arbo-paradee-8m', null);
+
+      const abortErr = this._abortError('Proses ArboTTS dibatalkan oleh pengguna.');
+      for (const entry of spawning) {
+        try { entry.cancel(abortErr); } catch { /* ignore */ }
+      }
+      for (const entry of pending) {
+        try { entry.cancel(abortErr); } catch { /* ignore */ }
+      }
     }
-    if ((engineId === 'all' || engineId === 'omnivoice') && (this.omniWorker || this.runtimeStates['omnivoice-core'])) {
+    if (
+      (engineId === 'all' || engineId === 'omnivoice') &&
+      (this.omniWorker || this._omniInitReject || this._omniActiveReject || this.runtimeStates['omnivoice-core'])
+    ) {
+      const initRej = this._omniInitReject;
+      const activeRej = this._omniActiveReject;
+      this._omniInitReject = null;
+      this._omniActiveReject = null;
       try { this.omniWorker?.terminate(); } catch { /* ignore */ }
       this.omniWorker = null;
       this.omniReady = false;
       this.omniBackend = null;
       this._setRuntime('omnivoice-core', null);
+      if (initRej) initRej(this._abortError('Pemuatan OmniVoice dibatalkan oleh pengguna.'));
+      if (activeRej) activeRej(this._abortError('Sintesis OmniVoice dibatalkan oleh pengguna.'));
     }
     if ((engineId === 'all' || engineId === 'decoder') && (this.decoderWorker || this._decoderReject)) {
       const rej = this._decoderReject;
@@ -191,11 +220,18 @@ export class EngineManager {
 
   cancelSynthesis() {
     this.activeSynthesisAbort = true;
-    if (this.omniWorker) {
-      this.omniWorker.postMessage({ type: 'cancel' });
+    // QA-05 Target 1: Immediately terminate & reject OmniVoice if still initializing
+    if (this._omniInitReject) {
+      this.unload('omnivoice');
+    } else if (this.omniWorker) {
+      try { this.omniWorker.postMessage({ type: 'cancel' }); } catch { /* ignore */ }
     }
     if (this.decoderWorker || this._decoderReject) {
       this.unload('decoder');
+    }
+    // QA-05 Target 2: Immediately abort active ArboTTS chunks/pool & reject pending Promises
+    if (this._arboPending.size > 0 || this._arboSpawning.size > 0) {
+      this.unload('arbo');
     }
   }
 
@@ -314,20 +350,40 @@ export class EngineManager {
   _spawnArboWorker(modelBuffer, vocab, onStatus = null) {
     return new Promise((resolve, reject) => {
       const worker = new Worker('./workers/arbo-worker.js', { type: 'module' });
+      let settled = false;
+      const cleanup = () => {
+        worker.onerror = null;
+        worker.onmessage = null;
+        this._arboSpawning.delete(entry);
+      };
+      const finish = (fn, val, terminateWorker = false) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (terminateWorker) {
+          try { worker.terminate(); } catch { /* ignore */ }
+        }
+        fn(val);
+      };
+      const entry = {
+        worker,
+        cancel: (err) => finish(reject, err || this._abortError('Pemuatan ArboTTS dibatalkan oleh pengguna.'), true),
+      };
+      this._arboSpawning.add(entry);
+
       worker.onerror = (err) => {
-        try { worker.terminate(); } catch { /* ignore */ }
-        reject(Object.assign(new Error(err?.message || 'ArboTTS worker error'), { code: 'worker-crashed' }));
+        finish(reject, Object.assign(new Error(err?.message || 'ArboTTS worker error'), { code: 'worker-crashed' }), true);
       };
       worker.onmessage = (e) => {
+        if (settled) return;
         const msg = e.data;
+        if (!msg) return;
         if (msg.type === 'progress') {
           onStatus?.({ stage: 'loading', percent: 75, detail: msg.detail });
         } else if (msg.type === 'ready') {
-          worker.onerror = null;
-          resolve(worker);
+          finish(resolve, worker, false);
         } else if (msg.type === 'error') {
-          try { worker.terminate(); } catch { /* ignore */ }
-          reject(Object.assign(new Error(msg.message), { code: msg.code || 'arbo-init-failed' }));
+          finish(reject, Object.assign(new Error(msg.message), { code: msg.code || 'arbo-init-failed' }), true);
         }
       };
       const copy = modelBuffer.slice(0);
@@ -338,14 +394,30 @@ export class EngineManager {
     });
   }
 
-  async ensureArboReady(onStatus) {
-    if (this.arboReady && this.arboWorker) return { backend: 'wasm-simd' };
-
-    if (this.capabilities.lowMemory && this.omniWorker) {
-      this.unload('omnivoice');
+  async ensureArboReady(onStatus, { abortOnCancel = false } = {}) {
+    if (abortOnCancel && this.activeSynthesisAbort) {
+      throw this._abortError('Pemuatan ArboTTS dibatalkan oleh pengguna.');
     }
 
+    // QA-05 Target 3: Safe OmniVoice -> ArboTTS GPU teardown before activating ArboTTS worker.
+    // Zero delay if OmniVoice is already unloaded; 250ms Metal VRAM reclamation cooldown on lowMemory phones only when active.
+    if (this.omniWorker || this.runtimeStates['omnivoice-core']) {
+      const gpuCooldown = this.capabilities.lowMemory && this.omniWorker ? 250 : 0;
+      await this.releaseOmniWorkerCleanly(gpuCooldown, { timeoutMs: 1200 });
+    }
+    if (this.decoderWorker || this._decoderReject) {
+      this.unload('decoder');
+    }
+
+    if (abortOnCancel && this.activeSynthesisAbort) {
+      throw this._abortError('Pemuatan ArboTTS dibatalkan oleh pengguna.');
+    }
+    if (this.arboReady && this.arboWorker) return { backend: 'wasm-simd' };
+
     const data = await getArboModelData();
+    if (abortOnCancel && this.activeSynthesisAbort) {
+      throw this._abortError('Pemuatan ArboTTS dibatalkan oleh pengguna.');
+    }
     if (!data) {
       throw Object.assign(
         new Error('Model ArboTTS Fast belum diunduh atau belum lengkap. Unduh ArboTTS terlebih dahulu.'),
@@ -356,13 +428,26 @@ export class EngineManager {
     this._setRuntime('arbo-paradee-8m', 'loading');
     onStatus?.({ stage: 'loading', percent: 30, detail: 'Memuat ArboTTS ke runtime WebAssembly SIMD...' });
 
+    let spawned = null;
     try {
-      if (this.arboWorker) this.arboWorker.terminate();
-      this.arboWorker = await this._spawnArboWorker(data.modelBuffer, data.vocab, onStatus);
+      if (this.arboWorker) {
+        try { this.arboWorker.terminate(); } catch { /* ignore */ }
+        this.arboWorker = null;
+        this.arboReady = false;
+      }
+      spawned = await this._spawnArboWorker(data.modelBuffer, data.vocab, onStatus);
+      if (abortOnCancel && this.activeSynthesisAbort) {
+        try { spawned.terminate(); } catch { /* ignore */ }
+        throw this._abortError('Pemuatan ArboTTS dibatalkan oleh pengguna.');
+      }
+      this.arboWorker = spawned;
       this.arboReady = true;
       this._setRuntime('arbo-paradee-8m', 'active');
       return { backend: 'wasm-simd' };
     } catch (err) {
+      if (spawned && spawned !== this.arboWorker) {
+        try { spawned.terminate(); } catch { /* ignore */ }
+      }
       this.unload('arbo');
       throw err;
     }
@@ -371,28 +456,53 @@ export class EngineManager {
   _runArboChunk(worker, { text, lang, speed, dspRecipe }) {
     const jobId = ++this.jobSeq;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        worker.removeEventListener('message', handler);
-        reject(Object.assign(new Error('ArboTTS tidak merespons (timeout 60 dtk).'), { code: 'timeout' }));
-      }, 60000);
-      const handler = (e) => {
-        const msg = e.data;
-        if (msg.jobId !== jobId) return;
+      let settled = false;
+      const cleanup = () => {
         clearTimeout(timer);
         worker.removeEventListener('message', handler);
-        if (msg.type === 'audio') resolve(msg);
-        else reject(Object.assign(new Error(msg.message || 'Gagal sintesis ArboTTS'), { code: msg.code }));
+        worker.removeEventListener('error', onErr);
+        this._arboPending.delete(entry);
       };
+      const finish = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(val);
+      };
+      const entry = {
+        worker,
+        cancel: (err) => finish(reject, err || this._abortError('Proses ArboTTS dibatalkan oleh pengguna.')),
+      };
+      this._arboPending.add(entry);
+
+      const timer = setTimeout(() => {
+        finish(reject, Object.assign(new Error('ArboTTS tidak merespons (timeout 60 dtk).'), { code: 'timeout' }));
+      }, 60000);
+      const onErr = (err) => {
+        finish(reject, Object.assign(new Error(err?.message || 'ArboTTS worker terhenti'), { code: 'worker-crashed' }));
+      };
+      const handler = (e) => {
+        const msg = e.data;
+        if (!msg || msg.jobId !== jobId) return;
+        if (msg.type === 'audio') finish(resolve, msg);
+        else finish(reject, Object.assign(new Error(msg.message || 'Gagal sintesis ArboTTS'), { code: msg.code }));
+      };
+
       worker.addEventListener('message', handler);
-      worker.postMessage({
-        type: 'synthesize',
-        jobId,
-        text,
-        lang: lang === 'en' ? 'en' : 'id',
-        speed,
-        dspRecipe,
-        outputInt16: true,
-      });
+      worker.addEventListener('error', onErr);
+      try {
+        worker.postMessage({
+          type: 'synthesize',
+          jobId,
+          text,
+          lang: lang === 'en' ? 'en' : 'id',
+          speed,
+          dspRecipe,
+          outputInt16: true,
+        });
+      } catch (postErr) {
+        finish(reject, postErr);
+      }
     });
   }
 
@@ -411,7 +521,7 @@ export class EngineManager {
     onProgress = null,
   }) {
     this.activeSynthesisAbort = false;
-    await this.ensureArboReady(onProgress);
+    await this.ensureArboReady(onProgress, { abortOnCancel: true });
 
     const speaker = SPEAKERS[speakerId] || SPEAKERS.arbo;
     const dspRecipe = customDsp || speaker.dsp;
@@ -451,10 +561,23 @@ export class EngineManager {
           detail: `Menyiapkan ${desiredWorkers} worker paralel ArboTTS untuk teks panjang...`,
         });
         while (this.arboPool.length < desiredWorkers - 1) {
+          if (this.activeSynthesisAbort) {
+            this._releaseArboExtraPool();
+            throw this._abortError('Proses ArboTTS dibatalkan oleh pengguna.');
+          }
           try {
             const extra = await this._spawnArboWorker(data.modelBuffer, data.vocab);
+            if (this.activeSynthesisAbort) {
+              try { extra.terminate(); } catch { /* ignore */ }
+              this._releaseArboExtraPool();
+              throw this._abortError('Proses ArboTTS dibatalkan oleh pengguna.');
+            }
             this.arboPool.push(extra);
-          } catch {
+          } catch (spawnErr) {
+            if (this.activeSynthesisAbort || spawnErr?.code === 'aborted') {
+              this._releaseArboExtraPool();
+              throw this._abortError('Proses ArboTTS dibatalkan oleh pengguna.');
+            }
             break;
           }
         }
@@ -485,16 +608,19 @@ export class EngineManager {
     let totalLatencyMs = 0;
     let poolError = null;
 
-    const flushOrdered = async () => {
+    // Serialized ordered commit queue prevents concurrent multi-worker out-of-order writes & preserves completed chunks on cancel
+    let flushChain = Promise.resolve();
+    const _flushOrderedInner = async () => {
       while (pendingResults.has(nextToCommit)) {
-        const res = pendingResults.get(nextToCommit);
-        pendingResults.delete(nextToCommit);
+        const curIdx = nextToCommit;
+        const res = pendingResults.get(curIdx);
+        pendingResults.delete(curIdx);
 
-        const meta = await writeJobChunk(jobId, nextToCommit, res.pcm16, {
+        const meta = await writeJobChunk(jobId, curIdx, res.pcm16, {
           sampleRate: 24000,
           pauseAfterMs: res.pauseAfterMs,
           crossfadeMs: 0,
-          boundary: rawChunks[nextToCommit]?.boundary || 'sentence',
+          boundary: rawChunks[curIdx]?.boundary || 'sentence',
         });
         completedChunks.push(meta);
         renderedAudioSec += meta.duration;
@@ -502,14 +628,14 @@ export class EngineManager {
 
         onChunkReady?.({
           jobId,
-          chunkIndex: nextToCommit,
+          chunkIndex: curIdx,
           totalChunks,
           pcm16: res.pcm16,
           pauseAfterMs: res.pauseAfterMs,
           meta,
         });
 
-        nextToCommit++;
+        nextToCommit = curIdx + 1;
 
         const elapsedSec = (performance.now() - tStart) / 1000;
         const doneThisRun = nextToCommit - startIdx;
@@ -537,6 +663,10 @@ export class EngineManager {
         }
       }
     };
+    const flushOrdered = () => {
+      flushChain = flushChain.then(_flushOrderedInner);
+      return flushChain;
+    };
 
     try {
       const workerLoops = workers.map(async (w) => {
@@ -558,7 +688,9 @@ export class EngineManager {
             });
             await flushOrdered();
           } catch (err) {
-            if (!poolError) poolError = err;
+            if (!this.activeSynthesisAbort && err?.code !== 'aborted' && !poolError) {
+              poolError = err;
+            }
             break;
           }
         }
@@ -568,6 +700,8 @@ export class EngineManager {
       await flushOrdered();
 
       if (this.activeSynthesisAbort) {
+        // Discard any non-contiguous future chunks so resume starts cleanly from completedChunks.length
+        pendingResults.clear();
         if (completedChunks.length > 0 && completedChunks.length < totalChunks) {
           await saveJobCheckpoint({ ...checkpointBase, completedChunks: [...completedChunks], status: 'paused' });
         }
@@ -613,7 +747,7 @@ export class EngineManager {
         backend: workers.length > 1 ? `wasm-simd (${workers.length}x pool)` : 'wasm-simd',
       };
     } finally {
-      if (this.capabilities.lowMemory) {
+      if (this.capabilities.lowMemory || this.activeSynthesisAbort) {
         this._releaseArboExtraPool();
       } else if (this.arboPool.length > 0) {
         this._arboPoolIdleTimer = setTimeout(() => this._releaseArboExtraPool(), 45000);
@@ -623,7 +757,10 @@ export class EngineManager {
 
   // ─── OmniVoice (WebGPU Custom Engine + Micro-Batch Decode + Disk Streaming V3) ─
 
-  async ensureOmniVoiceReady({ forceCPU = false, localOnly = true, skipDecoder = null, onStatus } = {}) {
+  async ensureOmniVoiceReady({ forceCPU = false, localOnly = true, skipDecoder = null, abortOnCancel = false, onStatus } = {}) {
+    if (abortOnCancel && this.activeSynthesisAbort) {
+      throw this._abortError('Pemuatan OmniVoice dibatalkan oleh pengguna.');
+    }
     if (this.omniReady && this.omniWorker) {
       return { backend: this.omniBackend };
     }
@@ -644,37 +781,75 @@ export class EngineManager {
       releaseIdleDownloadWorker();
     }
 
+    if (abortOnCancel && this.activeSynthesisAbort) {
+      throw this._abortError('Pemuatan OmniVoice dibatalkan oleh pengguna.');
+    }
+
     this._setRuntime('omnivoice-core', 'loading');
     onStatus?.({ stage: 'loading', percent: 10, detail: 'Memuat OmniVoice Pro dari penyimpanan lokal...' });
 
+    let worker = null;
     try {
       const res = await new Promise((resolve, reject) => {
-        if (this.omniWorker) this.omniWorker.terminate();
-        const worker = new Worker('./workers/tts-worker.js', { type: 'module' });
+        if (this.omniWorker || this._omniInitReject) {
+          this.unload('omnivoice');
+          this._setRuntime('omnivoice-core', 'loading');
+        }
+        worker = new Worker('./workers/tts-worker.js', { type: 'module' });
         this.omniWorker = worker;
 
+        let settled = false;
+        let cancelled = false;
+
+        const cleanupInit = () => {
+          worker.removeEventListener('message', onMsg);
+          worker.onerror = null;
+          if (this._omniInitReject === cancelInit) {
+            this._omniInitReject = null;
+          }
+        };
+
+        const settleResolve = (val) => {
+          if (settled) return;
+          settled = true;
+          cleanupInit();
+          resolve(val);
+        };
+
+        const settleReject = (err) => {
+          if (settled) return;
+          settled = true;
+          cleanupInit();
+          reject(err);
+        };
+
+        const cancelInit = (err) => {
+          cancelled = true;
+          settleReject(err || this._abortError('Pemuatan OmniVoice dibatalkan oleh pengguna.'));
+        };
+        this._omniInitReject = cancelInit;
+
         worker.onerror = (err) => {
+          if (settled || cancelled || this.omniWorker !== worker) return;
           this.omniReady = false;
-          reject(Object.assign(new Error(err?.message || 'OmniVoice worker error'), { code: 'worker-crashed' }));
+          settleReject(Object.assign(new Error(err?.message || 'OmniVoice worker error'), { code: 'worker-crashed' }));
         };
 
         const onMsg = (e) => {
+          if (settled || cancelled || this.omniWorker !== worker) return;
           const msg = e.data;
+          if (!msg) return;
           if (msg.type === 'memory-check' && msg.state === 'start') {
             worker.postMessage({ type: 'memory-check-go' });
             return;
           }
           if (msg.type === 'memory-check' && msg.ok === false) {
-            worker.removeEventListener('message', onMsg);
-            this.unload('omnivoice');
-            reject(Object.assign(new Error('Memori GPU perangkat tidak mencukupi untuk OmniVoice (~1.2 GB). Gunakan ArboTTS Fast.'), { code: 'gpu-lost' }));
+            settleReject(Object.assign(new Error('Memori GPU perangkat tidak mencukupi untuk OmniVoice (~1.2 GB). Gunakan ArboTTS Fast.'), { code: 'gpu-lost' }));
             return;
           }
           if (msg.type === 'plan') {
             if (localOnly && msg.filesToDownload > 0) {
-              worker.removeEventListener('message', onMsg);
-              this.unload('omnivoice');
-              reject(Object.assign(new Error('OmniVoice Pro belum lengkap di penyimpanan lokal. Unduh terlebih dahulu di Model Manager.'), { code: 'models-gone' }));
+              settleReject(Object.assign(new Error('OmniVoice Pro belum lengkap di penyimpanan lokal. Unduh terlebih dahulu di Model Manager.'), { code: 'models-gone' }));
               return;
             }
             worker.postMessage({ type: 'start-download' });
@@ -695,22 +870,23 @@ export class EngineManager {
             return;
           }
           if (msg.type === 'ready') {
-            worker.removeEventListener('message', onMsg);
-            worker.onerror = null;
+            if (abortOnCancel && this.activeSynthesisAbort) {
+              settleReject(this._abortError('Pemuatan OmniVoice dibatalkan oleh pengguna.'));
+              return;
+            }
             this.omniReady = true;
             this.omniBackend = msg.backend;
             worker.addEventListener('message', (ev) => {
-              if (ev.data?.type === 'error' && ev.data?.code === 'gpu-lost') {
+              if (this.omniWorker === worker && ev.data?.type === 'error' && ev.data?.code === 'gpu-lost') {
                 this.unload('omnivoice');
               }
             });
-            resolve({ backend: msg.backend, encoderCached: msg.encoderCached });
+            settleResolve({ backend: msg.backend, encoderCached: msg.encoderCached });
             return;
           }
           if (msg.type === 'error') {
-            worker.removeEventListener('message', onMsg);
             this.omniReady = false;
-            reject(Object.assign(new Error(msg.message || 'Gagal memuat OmniVoice'), { code: msg.code }));
+            settleReject(Object.assign(new Error(msg.message || 'Gagal memuat OmniVoice'), { code: msg.code }));
           }
         };
 
@@ -731,32 +907,63 @@ export class EngineManager {
         });
       });
 
+      // Guard race between 'ready' resolution and a same-tick cancel/unload
+      if (this.omniWorker !== worker || !this.omniReady || (abortOnCancel && this.activeSynthesisAbort)) {
+        throw this._abortError('Pemuatan OmniVoice dibatalkan oleh pengguna.');
+      }
+
       this._setRuntime('omnivoice-core', 'active');
       return res;
     } catch (err) {
-      this.unload('omnivoice');
+      if (!worker || this.omniWorker === worker || this.runtimeStates['omnivoice-core'] === 'loading') {
+        this.unload('omnivoice');
+      }
       throw err;
     }
   }
 
   _omniRunOneChunk(payload, { onStepProgress = null, onRefInfo = null } = {}) {
+    const worker = this.omniWorker;
+    if (!worker) {
+      return Promise.reject(this._abortError('Worker OmniVoice tidak aktif.'));
+    }
     return new Promise((resolve, reject) => {
       // Heartbeat-reset stall watchdog (90 s with zero step progress) prevents silent GPU hang (BUG-11)
+      let settled = false;
       let stallTimer = null;
+      const cleanup = () => {
+        clearTimeout(stallTimer);
+        worker.removeEventListener('message', handler);
+        if (this._omniActiveReject === cancelActive) {
+          this._omniActiveReject = null;
+        }
+      };
+      const finish = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(val);
+      };
+      const cancelActive = (err) => finish(reject, err || this._abortError('Sintesis OmniVoice dibatalkan oleh pengguna.'));
+      this._omniActiveReject = cancelActive;
+
       const resetWatchdog = () => {
         clearTimeout(stallTimer);
         stallTimer = setTimeout(() => {
-          this.omniWorker?.removeEventListener('message', handler);
-          this.unload('omnivoice');
-          reject(Object.assign(new Error('GPU/OmniVoice tidak merespons selama 90 detik (stalled). Coba ulangi atau pilih Mode Pacing Ketat di Pengaturan Lanjutan.'), { code: 'timeout' }));
+          finish(
+            reject,
+            Object.assign(
+              new Error('GPU/OmniVoice tidak merespons selama 90 detik (stalled). Coba ulangi atau pilih Mode Pacing Ketat di Pengaturan Lanjutan.'),
+              { code: 'timeout' }
+            )
+          );
+          if (this.omniWorker === worker) this.unload('omnivoice');
         }, 90000);
       };
-      const cleanup = () => {
-        clearTimeout(stallTimer);
-        this.omniWorker?.removeEventListener('message', handler);
-      };
       const handler = (e) => {
+        if (settled) return;
         const msg = e.data;
+        if (!msg) return;
         resetWatchdog();
         if (msg.type === 'ref-info') {
           onRefInfo?.({ key: msg.key, pitch: msg.pitch });
@@ -767,50 +974,66 @@ export class EngineManager {
           return;
         }
         if (msg.type === 'error' && msg.code === 'gpu-lost') {
-          cleanup();
-          reject(Object.assign(new Error(msg.message), { code: 'gpu-lost' }));
+          finish(reject, Object.assign(new Error(msg.message), { code: 'gpu-lost' }));
           return;
         }
         if (msg.jobId !== undefined && msg.jobId !== payload.jobId) return;
         if (msg.type === 'audio' || msg.type === 'tokens-ready') {
-          cleanup();
-          resolve(msg);
+          finish(resolve, msg);
         } else if (msg.type === 'cancelled') {
-          cleanup();
-          reject(Object.assign(new Error('Dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' }));
+          finish(reject, this._abortError('Dibatalkan oleh pengguna.'));
         } else if (msg.type === 'error') {
-          cleanup();
-          reject(Object.assign(new Error(msg.message || 'OmniVoice synthesis gagal'), { code: msg.code }));
+          finish(reject, Object.assign(new Error(msg.message || 'OmniVoice synthesis gagal'), { code: msg.code }));
         }
       };
       resetWatchdog();
-      this.omniWorker.addEventListener('message', handler);
-      this.omniWorker.postMessage(payload);
+      worker.addEventListener('message', handler);
+      worker.postMessage(payload);
     });
   }
 
   _omniDecodeBatch(items, onStatus = null) {
+    const worker = this.omniWorker;
+    if (!worker) {
+      return Promise.reject(this._abortError('Worker OmniVoice tidak aktif.'));
+    }
     const batchId = ++this.jobSeq;
     const transfers = items.map((it) => it.tokens.buffer);
     return new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        worker.removeEventListener('message', handler);
+        if (this._omniActiveReject === cancelActive) {
+          this._omniActiveReject = null;
+        }
+      };
+      const finish = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(val);
+      };
+      const cancelActive = (err) => finish(reject, err || this._abortError('Decode audio dibatalkan oleh pengguna.'));
+      this._omniActiveReject = cancelActive;
+
       const handler = (e) => {
+        if (settled) return;
         const msg = e.data;
+        if (!msg) return;
         if (msg.type === 'progress' && msg.stage === 'decoding') {
           onStatus?.(msg.detail);
           return;
         }
         if (msg.type === 'error' && msg.code === 'gpu-lost') {
-          this.omniWorker?.removeEventListener('message', handler);
-          reject(Object.assign(new Error(msg.message), { code: 'gpu-lost' }));
+          finish(reject, Object.assign(new Error(msg.message), { code: 'gpu-lost' }));
           return;
         }
         if (msg.batchId !== batchId) return;
-        this.omniWorker.removeEventListener('message', handler);
-        if (msg.type === 'batch-decoded') resolve(msg.items);
-        else reject(Object.assign(new Error(msg.message || 'Batch decode gagal'), { code: msg.code }));
+        if (msg.type === 'batch-decoded') finish(resolve, msg.items);
+        else finish(reject, Object.assign(new Error(msg.message || 'Batch decode gagal'), { code: msg.code }));
       };
-      this.omniWorker.addEventListener('message', handler);
-      this.omniWorker.postMessage({ type: 'decode-batch', batchId, items }, transfers);
+      worker.addEventListener('message', handler);
+      worker.postMessage({ type: 'decode-batch', batchId, items }, transfers);
     });
   }
 
@@ -888,28 +1111,48 @@ export class EngineManager {
    * Gracefully destroys the GPUDevice & buffers INSIDE tts-worker BEFORE terminating it,
    * then waits 350 ms so iOS WebKit GPUProcess reclaims 100% of Metal VRAM cleanly.
    */
-  async releaseOmniWorkerCleanly(cooldownMs = 350) {
+  async releaseOmniWorkerCleanly(cooldownMs = 350, { timeoutMs = 1500 } = {}) {
     const w = this.omniWorker;
     if (!w) {
       this.unload('omnivoice');
       return;
     }
+    // If worker is still initializing, it cannot reply to 'release-model'; terminate immediately with zero timeout stall
+    if (!this.omniReady || this._omniInitReject) {
+      this.unload('omnivoice');
+      if (cooldownMs > 0) {
+        await new Promise((r) => setTimeout(r, cooldownMs));
+      }
+      return;
+    }
     try {
-      await Promise.race([
-        new Promise((resolve) => {
-          const onMsg = (e) => {
-            if (e.data?.type === 'released') {
-              w.removeEventListener('message', onMsg);
-              resolve();
-            }
-          };
-          w.addEventListener('message', onMsg);
-          try { w.postMessage({ type: 'release-model' }); } catch { resolve(); }
-        }),
-        new Promise((r) => setTimeout(r, 1500)),
-      ]);
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          w.removeEventListener('message', onMsg);
+          w.removeEventListener('error', onErr);
+          resolve();
+        };
+        const onMsg = (e) => {
+          if (e.data?.type === 'released') finish();
+        };
+        const onErr = () => finish();
+        const timer = setTimeout(finish, Math.max(100, timeoutMs));
+        w.addEventListener('message', onMsg);
+        w.addEventListener('error', onErr);
+        try {
+          w.postMessage({ type: 'release-model' });
+        } catch {
+          finish();
+        }
+      });
     } catch { /* ignore */ }
-    this.unload('omnivoice');
+    if (this.omniWorker === w) {
+      this.unload('omnivoice');
+    }
     if (cooldownMs > 0) {
       await new Promise((r) => setTimeout(r, cooldownMs));
     }
@@ -923,13 +1166,25 @@ export class EngineManager {
     const copy = new Int32Array(refTokens);
     try {
       return await new Promise((resolve, reject) => {
-        worker.onerror = () => resolve(null);
+        let settled = false;
+        const finish = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (this._decoderReject === cancelRej) this._decoderReject = null;
+          fn(val);
+        };
+        const cancelRej = (err) => finish(reject, err || this._abortError('Analisis referensi dibatalkan oleh pengguna.'));
+        this._decoderReject = cancelRej;
+        const timer = setTimeout(() => finish(resolve, null), 60000);
+        worker.onerror = () => finish(resolve, null);
         worker.onmessage = (e) => {
           const msg = e.data;
+          if (!msg) return;
           if (msg.requestId === requestId && msg.type === 'pitch-measured') {
-            resolve({ key: msg.key, pitch: msg.pitch });
+            finish(resolve, { key: msg.key, pitch: msg.pitch });
           } else if (msg.type === 'error') {
-            resolve(null);
+            finish(resolve, null);
           }
         };
         worker.postMessage(
@@ -938,6 +1193,7 @@ export class EngineManager {
         );
       });
     } finally {
+      this._decoderReject = null;
       this.unload('decoder');
     }
   }
@@ -1033,9 +1289,19 @@ export class EngineManager {
     let renderedAudioSec = 0;
 
     // Measure cloned voice pitch ONCE in isolated decoder-worker BEFORE loading the 1.08 GB main model
+    if (this.activeSynthesisAbort) {
+      throw this._abortError('Dibatalkan oleh pengguna.');
+    }
+
     if (useIsolatedMobile && refTokens && !knownRefInfo) {
       onProgress?.({ stage: 'loading', percent: 3, detail: 'Menganalisis pitch referensi suara (worker terisolasi)...' });
-      const measured = await this._measureRefPitchIsolated(refTokens, 8).catch(() => null);
+      const measured = await this._measureRefPitchIsolated(refTokens, 8).catch((e) => {
+        if (e?.code === 'aborted' || this.activeSynthesisAbort) throw e;
+        return null;
+      });
+      if (this.activeSynthesisAbort) {
+        throw this._abortError('Dibatalkan oleh pengguna.');
+      }
       if (measured) {
         knownRefInfo = measured;
         try { onRefInfo?.(measured); } catch { /* ignore */ }
@@ -1043,7 +1309,7 @@ export class EngineManager {
     }
 
     if (!useIsolatedMobile) {
-      await this.ensureOmniVoiceReady({ forceCPU, localOnly: true, skipDecoder: false, onStatus: onProgress });
+      await this.ensureOmniVoiceReady({ forceCPU, localOnly: true, skipDecoder: false, abortOnCancel: true, onStatus: onProgress });
     }
 
     // V3.3: Configurable wave reset size (default 18, eco 8, fast 30)
@@ -1177,7 +1443,10 @@ export class EngineManager {
         const subJobId = ++this.jobSeq;
 
         if (!this.omniReady || !this.omniWorker) {
-          await this.ensureOmniVoiceReady({ forceCPU, localOnly: true, skipDecoder: useIsolatedMobile, onStatus: onProgress });
+          await this.ensureOmniVoiceReady({ forceCPU, localOnly: true, skipDecoder: useIsolatedMobile, abortOnCancel: true, onStatus: onProgress });
+        }
+        if (this.activeSynthesisAbort) {
+          throw this._abortError('Dibatalkan oleh pengguna.');
         }
 
         const elapsedSec = (performance.now() - t0) / 1000;
