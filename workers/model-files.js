@@ -15,6 +15,8 @@
  *    so EOF-padded binary files are never falsely flagged as corrupted.
  */
 
+import { IncrementalSha256, computeSha256Streamed, STREAM_SHA256_CHUNK_BYTES } from './sha256-stream.js';
+
 export const PART_BYTES = 32 * 1024 * 1024;
 export const SUBPART_BYTES = 4 * 1024 * 1024;
 const SUBS_PER_PART = PART_BYTES / SUBPART_BYTES; // 8
@@ -699,41 +701,101 @@ export function expectedBinSizeFromManifest(manifest) {
   return maxEnd;
 }
 
-export const MAX_SHA256_BYTES = 25 * 1024 * 1024; // 25 MiB safe non-streaming RAM cap (iPhone Safari safe)
+export const MAX_SHA256_BYTES = 25 * 1024 * 1024; // 25 MiB cap for single-shot Web Crypto subtle.digest
 
 export async function computeSha256Hex(bufferOrView) {
-  if (typeof crypto === 'undefined' || !crypto.subtle) return null;
+  const view =
+    bufferOrView instanceof ArrayBuffer
+      ? new Uint8Array(bufferOrView)
+      : ArrayBuffer.isView(bufferOrView)
+      ? new Uint8Array(bufferOrView.buffer, bufferOrView.byteOffset, bufferOrView.byteLength)
+      : null;
+  if (!view) return null;
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    try {
+      const digest = await crypto.subtle.digest('SHA-256', view);
+      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    } catch { /* fall through to IncrementalSha256 */ }
+  }
   try {
-    const view =
-      bufferOrView instanceof ArrayBuffer
-        ? new Uint8Array(bufferOrView)
-        : ArrayBuffer.isView(bufferOrView)
-        ? new Uint8Array(bufferOrView.buffer, bufferOrView.byteOffset, bufferOrView.byteLength)
-        : null;
-    if (!view) return null;
-    const digest = await crypto.subtle.digest('SHA-256', view);
-    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    return new IncrementalSha256().update(view).digestHex();
   } catch {
     return null;
   }
 }
 
 /**
- * Evaluates SHA-256 integrity strictly without exceeding MAX_SHA256_BYTES in RAM (QA-02).
+ * Evaluates SHA-256 integrity safely across both small (<= 25 MiB via subtle.digest)
+ * and large (> 25 MiB via constant-RAM 2 MiB incremental streaming SHA-256 in Worker).
  * Never claims `sha256_verified` unless `expectedSha256` was actually computed and matched.
  */
-export async function evaluateSha256Integrity({ size = 0, expectedSha256 = null, readFullBuffer = null, preloadedBuffer = null } = {}) {
+export async function evaluateSha256Integrity({
+  size = 0,
+  expectedSha256 = null,
+  readFullBuffer = null,
+  preloadedBuffer = null,
+  readStreamChunk = null,
+  computeStreamHash = null,
+} = {}) {
   const normExpected = typeof expectedSha256 === 'string' && /^[0-9a-f]{64}$/i.test(expectedSha256.trim())
     ? expectedSha256.trim().toLowerCase()
     : null;
 
+  // Large files (> 25 MiB): NEVER load full buffer into RAM!
   if (size > MAX_SHA256_BYTES) {
+    if (!normExpected) {
+      return {
+        ok: true,
+        sha256: null,
+        expectedSha256: null,
+        integrityStatus: 'checksum_unavailable',
+        sha256SkippedReason: 'Checksum SHA-256 resmi belum tersedia; diperiksa ukuran & struktur saja',
+        reason: null,
+      };
+    }
+
+    let streamedSha = null;
+    if (typeof computeStreamHash === 'function') {
+      streamedSha = await computeStreamHash();
+    } else if (typeof readStreamChunk === 'function') {
+      streamedSha = await computeSha256Streamed(readStreamChunk, size, { chunkBytes: STREAM_SHA256_CHUNK_BYTES });
+    } else {
+      return {
+        ok: true,
+        sha256: null,
+        expectedSha256: normExpected,
+        integrityStatus: 'size_structure_valid',
+        sha256SkippedReason: 'File > 25 MiB (streaming reader tidak tersedia; diperiksa ukuran & struktur saja)',
+        reason: null,
+      };
+    }
+
+    if (!streamedSha) {
+      return {
+        ok: false,
+        sha256: null,
+        expectedSha256: normExpected,
+        integrityStatus: 'corrupted',
+        sha256SkippedReason: null,
+        reason: 'Konten file besar tidak dapat dibaca untuk streaming SHA-256',
+      };
+    }
+    if (streamedSha.toLowerCase() !== normExpected) {
+      return {
+        ok: false,
+        sha256: streamedSha,
+        expectedSha256: normExpected,
+        integrityStatus: 'sha256_mismatch',
+        sha256SkippedReason: null,
+        reason: `Checksum SHA-256 tidak cocok (diharapkan ${normExpected.slice(0, 10)}…, aktual ${streamedSha.slice(0, 10)}…)`,
+      };
+    }
     return {
       ok: true,
-      sha256: null,
+      sha256: streamedSha,
       expectedSha256: normExpected,
-      integrityStatus: 'size_structure_valid',
-      sha256SkippedReason: 'File > 25 MiB (diperiksa ukuran & struktur saja demi keamanan RAM iPhone)',
+      integrityStatus: 'sha256_verified',
+      sha256SkippedReason: null,
       reason: null,
     };
   }
@@ -761,7 +823,7 @@ export async function evaluateSha256Integrity({ size = 0, expectedSha256 = null,
         sha256: null,
         expectedSha256: normExpected,
         integrityStatus: 'size_structure_valid',
-        sha256SkippedReason: 'Web Crypto SHA-256 tidak tersedia pada konteks browser ini',
+        sha256SkippedReason: 'Hashing SHA-256 tidak tersedia pada konteks browser ini',
         reason: null,
       };
     }
@@ -955,23 +1017,28 @@ export async function verifyStoredFile(
         };
       }
 
-      // Large file (> 25 MiB): verify readability of head & tail without loading hundreds of MB into RAM
+      // Large file (> 25 MiB): check head/tail first, then stream 2 MiB incremental SHA-256 if official hash is pinned
       const head = await file.slice(0, Math.min(64, file.size)).arrayBuffer();
       const tailStart = Math.max(0, file.size - 64);
       const tail = await file.slice(tailStart, file.size).arrayBuffer();
       if (head.byteLength === 0 || tail.byteLength === 0) {
         return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: 'File OPFS tidak dapat dibaca' };
       }
-      const integ = await evaluateSha256Integrity({ size: file.size, expectedSha256 });
+      const integ = await evaluateSha256Integrity({
+        size: file.size,
+        expectedSha256,
+        readStreamChunk: (off, len) => file.slice(off, off + len).arrayBuffer(),
+      });
       return {
         ...info,
-        sha256: null,
+        verifiedBytes: integ.ok ? file.size : 0,
+        sha256: integ.sha256,
         expectedSha256: integ.expectedSha256,
         integrityStatus: integ.integrityStatus,
         sha256SkippedReason: integ.sha256SkippedReason,
-        verified: true,
-        corrupted: false,
-        reason: null,
+        verified: integ.ok,
+        corrupted: !integ.ok,
+        reason: integ.reason || null,
       };
     }
 
@@ -1038,22 +1105,26 @@ export async function verifyStoredFile(
         if (slice.byteLength === 0) {
           return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: 'Data Cache API tidak dapat dibaca' };
         }
-        const integ = await evaluateSha256Integrity({ size: blob.size, expectedSha256 });
+        const integ = await evaluateSha256Integrity({
+          size: blob.size,
+          expectedSha256,
+          readStreamChunk: (off, len) => blob.slice(off, off + len).arrayBuffer(),
+        });
         return {
           ...info,
           actualBytes: blob.size,
-          verifiedBytes: blob.size,
-          sha256: null,
+          verifiedBytes: integ.ok ? blob.size : 0,
+          sha256: integ.sha256,
           expectedSha256: integ.expectedSha256,
           integrityStatus: integ.integrityStatus,
           sha256SkippedReason: integ.sha256SkippedReason,
-          verified: true,
-          corrupted: false,
-          reason: null,
+          verified: integ.ok,
+          corrupted: !integ.ok,
+          reason: integ.reason || null,
         };
       }
 
-      // Cache API part storage
+      // Cache API part storage: verify every part length, then stream 2 MiB incremental SHA-256 if official hash is pinned
       const idx = await cache.match(indexKey(url));
       if (!idx) return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: 'Index part Cache API hilang' };
       const { size } = await idx.json();
@@ -1072,6 +1143,28 @@ export async function verifyStoredFile(
         size,
         expectedSha256,
         readFullBuffer: size <= MAX_SHA256_BYTES ? () => readCached(cache, url) : null,
+        computeStreamHash: size > MAX_SHA256_BYTES && expectedSha256
+          ? async () => {
+              const hasher = new IncrementalSha256();
+              let sinceYield = 0;
+              for (let i = 0; i < n; i++) {
+                const r = await cache.match(partKey(url, size, i));
+                if (!r) throw new Error(`Bagian ${i + 1}/${n} hilang saat streaming SHA-256`);
+                const partBlob = await r.blob();
+                for (let off = 0; off < partBlob.size; off += STREAM_SHA256_CHUNK_BYTES) {
+                  const len = Math.min(STREAM_SHA256_CHUNK_BYTES, partBlob.size - off);
+                  const ab = await partBlob.slice(off, off + len).arrayBuffer();
+                  hasher.update(new Uint8Array(ab));
+                  sinceYield += len;
+                  if (sinceYield >= 16 * 1024 * 1024) {
+                    sinceYield = 0;
+                    await new Promise((res) => setTimeout(res, 0));
+                  }
+                }
+              }
+              return hasher.digestHex();
+            }
+          : null,
       });
       return {
         ...info,

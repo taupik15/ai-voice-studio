@@ -191,64 +191,7 @@ function buildEocd(entryCount, cdSize, cdOffset) {
   return eocd;
 }
 
-/** Build a standard STORE (method 0) ZIP Blob from [{ name, bytes: Uint8Array }]. */
-function buildZipBlob(entries) {
-  const enc = new TextEncoder();
-  const parts = [];
-  const central = [];
-  let offset = 0;
-
-  for (const entry of entries) {
-    const nameBytes = enc.encode(entry.name);
-    const data = entry.bytes;
-    const crc = crc32(data);
-    const size = data.byteLength;
-
-    const lfh = new Uint8Array(30 + nameBytes.length);
-    const lv = new DataView(lfh.buffer);
-    lv.setUint32(0, 0x04034b50, true);
-    lv.setUint16(4, 20, true);
-    lv.setUint16(6, 0x0800, true); // UTF-8
-    lv.setUint16(8, 0, true);      // STORE
-    lv.setUint32(14, crc, true);
-    lv.setUint32(18, size, true);
-    lv.setUint32(22, size, true);
-    lv.setUint16(26, nameBytes.length, true);
-    lfh.set(nameBytes, 30);
-
-    parts.push(lfh, data);
-
-    const cdh = new Uint8Array(46 + nameBytes.length);
-    const cv = new DataView(cdh.buffer);
-    cv.setUint32(0, 0x02014b50, true);
-    cv.setUint16(4, 20, true);
-    cv.setUint16(6, 20, true);
-    cv.setUint16(8, 0x0800, true);
-    cv.setUint16(10, 0, true);
-    cv.setUint32(16, crc, true);
-    cv.setUint32(20, size, true);
-    cv.setUint32(24, size, true);
-    cv.setUint16(28, nameBytes.length, true);
-    cv.setUint32(42, offset, true);
-    cdh.set(nameBytes, 46);
-
-    central.push(cdh);
-    offset += lfh.byteLength + size;
-  }
-
-  let cdSize = 0;
-  for (const c of central) cdSize += c.byteLength;
-
-  const eocd = new Uint8Array(22);
-  const ev = new DataView(eocd.buffer);
-  ev.setUint32(0, 0x06054b50, true);
-  ev.setUint16(8, entries.length, true);
-  ev.setUint16(10, entries.length, true);
-  ev.setUint32(12, cdSize, true);
-  ev.setUint32(16, offset, true);
-
-  return new Blob([...parts, ...central, eocd], { type: 'application/zip' });
-}
+/* Note: Legacy in-memory buildZipBlob() removed in v3.5.6; all Split ZIP exports use OPFS streaming or zero-duplication Blob streaming. */
 
 // ─── Chunk Readers (OPFS + IndexedDB Fallback) ──────────────────────────────
 

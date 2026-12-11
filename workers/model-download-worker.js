@@ -446,9 +446,9 @@ async function runInspectOrVerify(modelId, packageKey, { deepVerify = false, sto
         integrityStatus = 'incomplete';
       } else if (savedInt?.integrityStatus) {
         integrityStatus = savedInt.integrityStatus;
-      } else if (exp > MAX_SHA256_BYTES) {
-        integrityStatus = 'size_structure_valid';
       } else {
+        // Honest status: if no official sha256 is pinned -> checksum_unavailable;
+        // if sha256 IS pinned but deepVerify hasn't run yet -> size_structure_valid (NOT sha256_verified!).
         integrityStatus = f.sha256 ? 'size_structure_valid' : 'checksum_unavailable';
       }
     }
