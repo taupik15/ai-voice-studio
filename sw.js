@@ -7,7 +7,7 @@
  *   without ever intercepting Hugging Face weights.
  */
 
-const SHELL_CACHE = 'ai-voice-studio-shell-v17';
+const SHELL_CACHE = 'ai-voice-studio-shell-v18';
 const RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
 
 const SHELL_ASSETS = [
@@ -33,6 +33,7 @@ const SHELL_ASSETS = [
   './js/arbo/g2p.js',
   './js/arbo/en_dict.js',
   './js/arbo/dsp.js',
+  './workers/sha256-stream.js',
   './workers/model-files.js',
   './workers/model-download-worker.js',
   './workers/arbo-worker.js',
