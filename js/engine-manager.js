@@ -1381,7 +1381,8 @@ export class EngineManager {
     const maxEstT = items.reduce((mx, c) => Math.max(mx, (c.estTokens || 100) + 20), 64);
     const planTmax = useIsolatedMobile ? Math.min(260, Math.ceil(maxEstT / 32) * 32) : 0;
     const estTextPromptTokens = Math.min(180, Math.ceil(((refText || '').length + 260) / 3) + 24);
-    const planLmax = useIsolatedMobile ? Math.ceil((refTokenFrames + estTextPromptTokens + planTmax) / 64) * 64 : 0;
+    const estRefFrames = refTokenFrames || (totalChunks > 1 ? planTmax : 0);
+    const planLmax = useIsolatedMobile ? Math.ceil((estRefFrames + estTextPromptTokens + planTmax) / 64) * 64 : 0;
 
     const saveCheckpoint = async (status = 'running') => {
       if (totalChunks < 2) return;
@@ -1399,6 +1400,7 @@ export class EngineManager {
         instruct,
         refTokens: refTokens ? new Int32Array(refTokens) : null,
         refText,
+        refRateTokens: refTokens ? refRateTokens : null,
         denoiseRef,
         speed,
         pauseMs,

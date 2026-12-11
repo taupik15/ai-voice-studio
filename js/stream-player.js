@@ -20,6 +20,7 @@ export class StreamAudioPlayer {
     this.ctx = null;
     this.items = []; // [{ jobId, chunkIndex, storage, duration, pauseAfterMs, crossfadeMs, pcm16? }]
     this.nextIndexToSchedule = 0;
+    this.lastCompletedIndex = -1;
     this.nextStartTime = 0;
     this._pendingIncomingXfSec = 0;
     this.activeSources = new Set();
@@ -35,6 +36,7 @@ export class StreamAudioPlayer {
     this.sampleRate = sampleRate;
     this.items = [];
     this.nextIndexToSchedule = 0;
+    this.lastCompletedIndex = -1;
     this.totalBufferedSec = 0;
     this.finishedStream = false;
     this._emit();
@@ -111,6 +113,7 @@ export class StreamAudioPlayer {
       try { src.onended = null; src.stop(); } catch { /* ignore */ }
     }
     this.activeSources.clear();
+    this.nextIndexToSchedule = Math.max(0, this.lastCompletedIndex + 1);
     if (this.ctx && this.ctx.state === 'running') {
       this.ctx.suspend().catch(() => {});
     }
@@ -129,6 +132,7 @@ export class StreamAudioPlayer {
       this.ctx = null;
     }
     this.nextIndexToSchedule = 0;
+    this.lastCompletedIndex = -1;
     this.nextStartTime = 0;
     this._pendingIncomingXfSec = 0;
     this._emit();
@@ -202,6 +206,7 @@ export class StreamAudioPlayer {
         this.activeSources.add(src);
         src.onended = () => {
           this.activeSources.delete(src);
+          if (idx > this.lastCompletedIndex) this.lastCompletedIndex = idx;
           if (this.playing && gen === this._sessionGen) {
             if (this.nextIndexToSchedule < this.items.length) {
               this._scheduleAvailable();

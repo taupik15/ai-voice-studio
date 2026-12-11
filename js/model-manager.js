@@ -1938,12 +1938,14 @@ export async function verifyModel(modelId, { capabilities = null } = {}) {
 
 export async function deleteModel(modelId) {
   cancelModelDownload(modelId);
+  updateNotices.delete(modelId);
 
   if (modelId === 'arbo-paradee-8m') {
     await Promise.all([
       idbDelete(IDB_FILE_STORE, 'arbo_paradee_8m.onnx'),
       idbDelete(IDB_FILE_STORE, 'arbo_vocab.json'),
       cleanupArboPartials('arbo_paradee_8m.onnx'),
+      cleanupArboStaging(),
       deleteModelMeta(modelId),
     ]);
     notifyStateChange(modelId, { status: MODEL_STATUS.NOT_DOWNLOADED });
@@ -1956,6 +1958,10 @@ export async function deleteModel(modelId) {
     modelId,
     storedMeta,
   });
+  await callDownloadWorker({
+    type: 'cleanup-staged-update',
+    modelId,
+  }).catch(() => {});
   lastReports.delete(modelId);
   await deleteModelMeta(modelId);
   notifyStateChange(modelId, { status: MODEL_STATUS.NOT_DOWNLOADED });

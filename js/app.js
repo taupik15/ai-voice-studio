@@ -810,7 +810,9 @@ function buildCurrentJobSpec(overrides = {}) {
     voiceLabel = p.name;
     speakerId = p.baseSpeaker || 'arbo';
     customDsp = p.dsp || null;
-    instruct = p.instruct || 'female, moderate pitch';
+    instruct = p.kind === 'neural-clone'
+      ? ''
+      : applyAutoAccent(p.instruct || 'female, moderate pitch', lang || '');
     refTokens = p.refTokens || null;
     refText = p.refText || null;
     refRateTokens = p.refRateTokens ?? null;
@@ -821,7 +823,9 @@ function buildCurrentJobSpec(overrides = {}) {
     voiceLabel = p.name;
     speakerId = p.baseSpeaker || 'arbo';
     customDsp = p.dsp || null;
-    instruct = p.instruct || 'female, moderate pitch';
+    instruct = p.kind === 'neural-clone'
+      ? ''
+      : ($('tts-instruct')?.value.trim() || applyAutoAccent(p.instruct || 'female, moderate pitch', lang || ''));
     refTokens = p.refTokens || null;
     refText = p.refText || null;
     refRateTokens = p.refRateTokens ?? null;
@@ -1092,14 +1096,19 @@ async function runProductionQueue() {
   isGenerating = true;
   acquireDownloadWakeLock();
   $('btn-generate').disabled = true;
+  $('btn-add-queue').disabled = true;
   $('btn-run-queue').disabled = true;
   $('btn-cancel-gen').classList.remove('hidden');
 
   let completed = 0;
+  let wasAborted = false;
   try {
     for (const job of productionQueue) {
       if (job.status === 'done') continue;
-      if (engineManager.activeSynthesisAbort) break;
+      if (engineManager.activeSynthesisAbort) {
+        wasAborted = true;
+        break;
+      }
 
       job.status = 'running';
       renderQueue();
@@ -1109,15 +1118,27 @@ async function runProductionQueue() {
         await deleteQueueJob(job.id).catch(() => {});
         completed++;
       } catch (err) {
+        const info = classifyModelError(err);
+        if (info.code === 'aborted' || engineManager.activeSynthesisAbort) {
+          wasAborted = true;
+          job.status = 'pending';
+          await saveQueueJob(job).catch(() => {});
+          streamPlayer?.stop();
+          $('stream-play-row')?.classList.add('hidden');
+          await refreshResumableJobBanner();
+          break;
+        }
         job.status = 'error';
         await saveQueueJob(job).catch(() => {});
-        const info = classifyModelError(err);
         showErrorBox('tts-error-box', `Antrean gagal pada "${job.text.slice(0, 32)}...": ${info.message}`, info.recovery);
-        if (engineManager.activeSynthesisAbort) break;
       }
       renderQueue();
     }
-    if (completed > 0) showToast(`${completed} pekerjaan antrean selesai diproduksi!`);
+    if (wasAborted) {
+      showToast('Antrean dibatalkan.');
+    } else if (completed > 0) {
+      showToast(`${completed} pekerjaan antrean selesai diproduksi!`);
+    }
     if (prefs.autoUnloadRam) {
       engineManager.unload('all');
       updateEngineStatusUI();
@@ -1126,9 +1147,10 @@ async function runProductionQueue() {
   } finally {
     isGenerating = false;
     $('btn-generate').disabled = false;
-    $('btn-run-queue').disabled = false;
+    $('btn-add-queue').disabled = false;
     $('btn-cancel-gen').classList.add('hidden');
     setProgress(false);
+    renderQueue();
     releaseDownloadWakeLockIfIdle();
   }
 }
@@ -1251,6 +1273,7 @@ async function handleResumeSavedJob() {
     instruct: rj.instruct || 'female, moderate pitch',
     refTokens: rj.refTokens || null,
     refText: rj.refText || null,
+    refRateTokens: rj.refRateTokens ?? null,
     refInfo: rj.knownRefInfo || null,
     denoiseRef: !!rj.denoiseRef,
     resumeJob: rj,
@@ -2061,9 +2084,11 @@ async function init() {
   setupMediaSession($('audio-el'), () => currentAudio?.title || 'AI Voice Studio');
 
   $('resume-job-banner')?.addEventListener('click', async (e) => {
-    if (e.target.id === 'btn-resume-saved-job') {
+    const btn = e.target instanceof Element ? e.target.closest('button') : null;
+    if (!btn) return;
+    if (btn.id === 'btn-resume-saved-job') {
       handleResumeSavedJob();
-    } else if (e.target.id === 'btn-discard-saved-job') {
+    } else if (btn.id === 'btn-discard-saved-job') {
       if (pendingResumableJob) {
         await deleteJobData(pendingResumableJob.id);
         await refreshResumableJobBanner();
@@ -2188,11 +2213,18 @@ async function init() {
 
   $('btn-preview-voice').addEventListener('click', () => {
     const lang = $('tts-lang').value;
-    const sample =
-      lang === 'en'
-        ? 'Hello, this is a voice preview from AI Voice Studio.'
-        : 'Halo, ini adalah contoh suara dari AI Voice Studio.';
-    handleGenerate({ text: sample, title: 'Preview Suara' });
+    const previewSamples = {
+      id: 'Halo, ini adalah contoh suara dari AI Voice Studio.',
+      en: 'Hello, this is a voice preview from AI Voice Studio.',
+      ms: 'Helo, ini ialah contoh suara daripada AI Voice Studio.',
+      ja: 'こんにちは、AIボイススタジオの音声サンプルです。',
+      zh: '你好，这是来自 AI Voice Studio 的语音试听。',
+      es: 'Hola, esta es una muestra de voz de AI Voice Studio.',
+      fr: 'Bonjour, ceci est un aperçu vocal de AI Voice Studio.',
+      hi: 'नमस्ते, यह एआई वॉयस स्टूडियो का आवाज नमूना है।',
+    };
+    const sample = previewSamples[lang] || previewSamples.id;
+    handleGenerate({ text: sample, title: 'Coba Suara' });
   });
   $('btn-generate').addEventListener('click', () => handleGenerate());
   const onCancelGen = () => {
@@ -2246,16 +2278,18 @@ async function init() {
   });
   audioEl.addEventListener('timeupdate', () => {
     if (!currentAudio) return;
-    const dur = audioEl.duration || currentAudio.duration || 1;
+    const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : (currentAudio.duration || 1);
     const prog = Math.min(1, audioEl.currentTime / dur);
     $('player-time').textContent = `${fmtTime(audioEl.currentTime)} / ${fmtTime(dur)}`;
     drawWaveform($('waveform-canvas'), currentAudio.peaks, prog);
   });
   $('waveform-canvas').addEventListener('click', (e) => {
-    if (!currentAudio || !audioEl.duration) return;
+    if (!currentAudio) return;
+    const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : (currentAudio.duration || 0);
+    if (!(dur > 0)) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    audioEl.currentTime = ratio * audioEl.duration;
+    audioEl.currentTime = ratio * dur;
   });
 
   $('btn-lock-voice')?.addEventListener('click', async () => {
@@ -2283,7 +2317,8 @@ async function init() {
         lockBtn.disabled = true;
         lockBtn.textContent = '✓ Suara Dikunci';
       }
-      await refreshSavedVoices();
+      savedVoices = await listSavedVoices();
+      renderVoiceStudioAndLibrary();
       selectEngine('omnivoice', profile.id);
       showToast(`Suara "${profile.name}" dikunci & langsung aktif! Coba ketik kalimat pendek sekarang.`);
     } catch (err) {
@@ -2300,6 +2335,7 @@ async function init() {
     if (!currentAudio || isExporting) return;
     isExporting = true;
     $('btn-dl-mp3').disabled = true;
+    $('btn-dl-zip').disabled = true;
     setExportProgress(true, 'Mengkodekan MP3 di background worker...', 5);
     try {
       let mp3Blob;
@@ -2332,6 +2368,7 @@ async function init() {
     } finally {
       isExporting = false;
       $('btn-dl-mp3').disabled = false;
+      $('btn-dl-zip').disabled = false;
       setExportProgress(false);
     }
   });
@@ -2656,11 +2693,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.2';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.3';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.2';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.3';
     }
 
     perfModal?.syncUI();

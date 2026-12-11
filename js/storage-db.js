@@ -143,6 +143,7 @@ export function serializeVoiceProfilesForBackup(profiles) {
       dsp: p.dsp && typeof p.dsp === 'object' ? p.dsp : undefined,
       instruct: typeof p.instruct === 'string' ? p.instruct.slice(0, 200) : undefined,
       refText: typeof p.refText === 'string' ? p.refText.slice(0, 600) : undefined,
+      refRateTokens: Number.isFinite(Number(p.refRateTokens)) && Number(p.refRateTokens) > 0 ? Math.floor(Number(p.refRateTokens)) : undefined,
       refInfo: p.refInfo && typeof p.refInfo === 'object' ? p.refInfo : undefined,
       createdAt: p.createdAt || Date.now(),
     };
@@ -195,6 +196,9 @@ export function parseImportedVoiceProfiles(jsonText) {
     }
     if (typeof item.instruct === 'string' && item.instruct.trim()) profile.instruct = item.instruct.trim().slice(0, 200);
     if (typeof item.refText === 'string' && item.refText.trim()) profile.refText = item.refText.trim().slice(0, 600);
+    if (Number.isFinite(Number(item.refRateTokens)) && Number(item.refRateTokens) > 0) {
+      profile.refRateTokens = Math.min(2000, Math.floor(Number(item.refRateTokens)));
+    }
     if (item.refInfo && typeof item.refInfo === 'object' && typeof item.refInfo.pitch === 'number') {
       profile.refInfo = { key: String(item.refInfo.key || ''), pitch: item.refInfo.pitch };
     }
