@@ -699,16 +699,57 @@ export function wordToIdIpa(w) {
   return res.join("");
 }
 
+function spellNumericTokenId(raw) {
+  // Strip Indonesian thousand dots (e.g. 1.500 -> 1500, 1.000.000 -> 1000000)
+  const clean = /^\d{1,3}(\.\d{3})+$/.test(raw) ? raw.replace(/\./g, "") : raw;
+  const decMatch = clean.match(/^(\d+)[,.](\d+)$/);
+  if (decMatch) {
+    const intPart = parseInt(decMatch[1], 10);
+    const intWords = Number.isSafeInteger(intPart) && intPart <= 999_999_999_999
+      ? spellNumber(intPart)
+      : decMatch[1].split("").map((d) => UNITS[parseInt(d, 10)]);
+    const fracWords = decMatch[2].split("").map((d) => UNITS[parseInt(d, 10)]);
+    return [...intWords, "koma", ...fracWords];
+  }
+  const numVal = parseInt(clean, 10);
+  if (Number.isSafeInteger(numVal) && numVal >= 0 && numVal <= 999_999_999_999) {
+    return spellNumber(numVal);
+  }
+  return clean.split("").map((d) => UNITS[parseInt(d, 10)] || d);
+}
+
+function spellNumericTokenEn(raw) {
+  const clean = /^\d{1,3}(,\d{3})+$/.test(raw) ? raw.replace(/,/g, "") : raw;
+  const decMatch = clean.match(/^(\d+)\.(\d+)$/);
+  if (decMatch) {
+    const intPart = parseInt(decMatch[1], 10);
+    const intWords = Number.isSafeInteger(intPart) && intPart <= 999_999
+      ? spellNumberEn(intPart)
+      : decMatch[1].split("").map((d) => EN_NUM_ONES[parseInt(d, 10)]);
+    const fracWords = decMatch[2].split("").map((d) => EN_NUM_ONES[parseInt(d, 10)]);
+    return [...intWords, "point", ...fracWords];
+  }
+  const numVal = parseInt(clean, 10);
+  if (Number.isSafeInteger(numVal) && numVal >= 0 && numVal <= 999_999) {
+    return spellNumberEn(numVal);
+  }
+  return clean.split("").map((d) => EN_NUM_ONES[parseInt(d, 10)] || d);
+}
+
 /**
- * Convert full Indonesian text to Kokoro/Paradee IPA string.
+ * Convert full Indonesian text to Kokoro/Paradee IPA string (BUG-05: spells numbers, decimals & %).
  */
 export function textToIdIpa(text) {
   text = text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
-  const tokens = text.match(/[\w']+|[.,!?;:\-—–]/g) || [];
+  const tokens = text.match(/\d{1,3}(?:\.\d{3})+|\d+[,.]\d+|\d+|%|[A-Za-zÀ-ÿ']+|[.,!?;:\-—–]/g) || [];
   const out = [];
   for (const t of tokens) {
     if (/^[.,!?;:\-—–]$/.test(t)) {
       out.push(t);
+    } else if (t === "%") {
+      out.push(wordToIdIpa("persen"));
+    } else if (/^\d/.test(t)) {
+      for (const w of spellNumericTokenId(t)) out.push(wordToIdIpa(w));
     } else {
       out.push(wordToIdIpa(t));
     }
@@ -719,15 +760,22 @@ export function textToIdIpa(text) {
 }
 
 /**
- * Convert full English text to Kokoro/Paradee IPA string.
+ * Convert full English text to Kokoro/Paradee IPA string (BUG-05: spells numbers, decimals & %).
  */
 export function textToEnIpa(text) {
   text = text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
-  const tokens = text.match(/[\w']+|[.,!?;:\-—–]/g) || [];
+  const tokens = text.match(/\d{1,3}(?:,\d{3})+|\d+\.\d+|\d+|%|[A-Za-z']+|[.,!?;:\-—–]/g) || [];
   const out = [];
   for (const t of tokens) {
     if (/^[.,!?;:\-—–]$/.test(t)) {
       out.push(t);
+    } else if (t === "%") {
+      out.push(EN_LEXICON["percent"] || englishWordToIpa("percent"));
+    } else if (/^\d/.test(t)) {
+      for (const w of spellNumericTokenEn(t)) {
+        const lw = w.toLowerCase();
+        out.push(EN_LEXICON[lw] || englishWordToIpa(lw));
+      }
     } else {
       const w = t.toLowerCase();
       out.push(EN_LEXICON[w] || englishWordToIpa(w));
