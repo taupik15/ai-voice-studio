@@ -506,6 +506,10 @@ function handleUnloadModel(modelId) {
 async function handleDeleteModel(modelId) {
   const spec = getModelSpec(modelId);
   if (!spec) return;
+  if (isGenerating || isCloningBusy) {
+    showToast('Batalkan proses audio atau cloning yang sedang berjalan sebelum menghapus model.');
+    return;
+  }
   const ok = window.confirm(
     `Hapus file "${spec.name}" dari penyimpanan browser?\n\nModel lain tidak akan ikut terhapus.`
   );
@@ -1009,6 +1013,8 @@ async function handleGenerate(overrides = {}) {
   acquireDownloadWakeLock();
   $('btn-generate').disabled = true;
   $('btn-add-queue').disabled = true;
+  if ($('btn-run-queue')) $('btn-run-queue').disabled = true;
+  if ($('btn-preview-voice')) $('btn-preview-voice').disabled = true;
   $('btn-cancel-gen').classList.remove('hidden');
   setProgress(true, 'Memeriksa kesiapan model...', 5);
 
@@ -1036,8 +1042,10 @@ async function handleGenerate(overrides = {}) {
     isGenerating = false;
     $('btn-generate').disabled = false;
     $('btn-add-queue').disabled = false;
+    if ($('btn-preview-voice')) $('btn-preview-voice').disabled = false;
     $('btn-cancel-gen').classList.add('hidden');
     setProgress(false);
+    renderQueue();
     releaseDownloadWakeLockIfIdle();
   }
 }
@@ -1098,6 +1106,7 @@ async function runProductionQueue() {
   $('btn-generate').disabled = true;
   $('btn-add-queue').disabled = true;
   $('btn-run-queue').disabled = true;
+  if ($('btn-preview-voice')) $('btn-preview-voice').disabled = true;
   $('btn-cancel-gen').classList.remove('hidden');
 
   let completed = 0;
@@ -1148,6 +1157,7 @@ async function runProductionQueue() {
     isGenerating = false;
     $('btn-generate').disabled = false;
     $('btn-add-queue').disabled = false;
+    if ($('btn-preview-voice')) $('btn-preview-voice').disabled = false;
     $('btn-cancel-gen').classList.add('hidden');
     setProgress(false);
     renderQueue();
@@ -2276,6 +2286,14 @@ async function init() {
     $('icon-play').classList.remove('hidden');
     $('icon-pause').classList.add('hidden');
   });
+  audioEl.addEventListener('ended', () => {
+    $('icon-play').classList.remove('hidden');
+    $('icon-pause').classList.add('hidden');
+    if (!currentAudio) return;
+    const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : (currentAudio.duration || 0);
+    $('player-time').textContent = `${fmtTime(dur)} / ${fmtTime(dur)}`;
+    drawWaveform($('waveform-canvas'), currentAudio.peaks, 1);
+  });
   audioEl.addEventListener('timeupdate', () => {
     if (!currentAudio) return;
     const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : (currentAudio.duration || 1);
@@ -2574,41 +2592,57 @@ async function init() {
   };
 
   $('btn-rec-start').addEventListener('click', async () => {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') return;
     let stream = null;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       recordedChunks = [];
-      mediaRecorder = new MediaRecorder(stream);
+
+      // v3.6.4: Pick browser-supported MIME cleanly (avoids mislabeling Safari iOS audio/mp4 as audio/webm)
+      let chosenMime = '';
+      if (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function') {
+        const candidates = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+        chosenMime = candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+      }
+      const rec = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+      mediaRecorder = rec;
+
       const stopTracks = () => {
         try { stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
       };
-      mediaRecorder.ondataavailable = (ev) => { if (ev.data.size > 0) recordedChunks.push(ev.data); };
-      mediaRecorder.onerror = (ev) => {
+      rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) recordedChunks.push(ev.data); };
+      rec.onerror = (ev) => {
+        if (mediaRecorder === rec) mediaRecorder = null;
         stopTracks();
         resetRecUI();
         showErrorBox('clone-error-box', `Perekaman mikrofon terhenti: ${ev?.error?.message || 'Error perekam'}`);
       };
-      mediaRecorder.onstop = () => {
+      rec.onstop = () => {
+        if (mediaRecorder === rec) mediaRecorder = null;
         stopTracks();
         resetRecUI();
         if (recordedChunks.length > 0) {
-          const blob = new Blob(recordedChunks, { type: mediaRecorder?.mimeType || 'audio/webm' });
+          const blobMime = rec.mimeType || recordedChunks[0]?.type || chosenMime || '';
+          const blob = blobMime ? new Blob(recordedChunks, { type: blobMime }) : new Blob(recordedChunks);
           handleCloneAudioLoaded(blob, 'Rekaman Mikrofon');
+        } else {
+          showToast('Rekaman terlalu singkat. Coba rekam minimal 2 detik.');
         }
       };
-      mediaRecorder.start();
+      rec.start();
       $('btn-rec-start').classList.add('hidden');
       $('btn-rec-stop').classList.remove('hidden');
       $('rec-status').classList.remove('hidden');
       // BUG-07: Auto-stop after 60 s so recordings never grow unbounded in RAM
       recMaxTimer = setTimeout(() => {
-        if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-          mediaRecorder.stop();
+        if (rec.state !== 'inactive') {
+          rec.stop();
           showToast('Perekaman otomatis berhenti di batas maksimal 60 detik.');
         }
       }, MAX_MIC_REC_MS);
     } catch (err) {
       // BUG-07: Always release microphone tracks if MediaRecorder setup/start throws!
+      mediaRecorder = null;
       try { stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
       resetRecUI();
       showErrorBox('clone-error-box', `Mikrofon tidak dapat diakses: ${err.message}`);
@@ -2693,11 +2727,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.3';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.4';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.3';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.4';
     }
 
     perfModal?.syncUI();

@@ -88,6 +88,11 @@ export class EngineManager {
     this.exportWorker = null;
     this.exportSeq = 0;
     this.exportPending = new Map();
+    this._exportCancelling = false;
+    this._exportCancelTimer = null;
+    this._exportUnloadTimer = null;
+    this._encoderOnOmni = false;
+    this._cloningAborted = false;
 
     this.runtimeStates = {
       'arbo-paradee-8m': null,
@@ -195,6 +200,11 @@ export class EngineManager {
       if (rej) rej(this._abortError('Decode audio dibatalkan oleh pengguna.'));
     }
     if ((engineId === 'all' || engineId === 'export') && this.exportWorker && this.exportPending.size === 0) {
+      clearTimeout(this._exportCancelTimer);
+      clearTimeout(this._exportUnloadTimer);
+      this._exportCancelTimer = null;
+      this._exportUnloadTimer = null;
+      this._exportCancelling = false;
       try { this.exportWorker.terminate(); } catch { /* ignore */ }
       this.exportWorker = null;
     }
@@ -237,9 +247,24 @@ export class EngineManager {
     if (this._arboPending.size > 0 || this._arboSpawning.size > 0) {
       this.unload('arbo');
     }
+    // v3.6.4: Also abort WAV assembly if cancel arrives during the 99% assembleWavFromJob phase
+    if (this.exportWorker && this.exportPending.size > 0) {
+      const abortErr = this._abortError('Penyusunan audio dibatalkan oleh pengguna.');
+      for (const [reqId, req] of this.exportPending.entries()) {
+        if (req.kind !== 'assemble-wav') continue;
+        try { this.exportWorker.postMessage({ type: 'cancel-export', targetRequestId: reqId }); } catch { /* ignore */ }
+        this.exportPending.delete(reqId);
+        req.reject(abortErr);
+      }
+    }
   }
 
   cancelCloning() {
+    this._cloningAborted = true;
+    if (this._encoderOnOmni) {
+      this._encoderOnOmni = false;
+      this.unload('omnivoice');
+    }
     if (this.encoderWorker || this._encoderReject) {
       this.unload('encoder');
     }
@@ -286,16 +311,23 @@ export class EngineManager {
   }
 
   async _callExportWorker(payload, { transfers = [], onProgress = null } = {}) {
+    clearTimeout(this._exportCancelTimer);
+    clearTimeout(this._exportUnloadTimer);
+    this._exportCancelTimer = null;
+    this._exportUnloadTimer = null;
+    this._exportCancelling = false;
+
     const w = this._ensureExportWorker();
     const requestId = ++this.exportSeq;
     try {
       return await new Promise((resolve, reject) => {
-        this.exportPending.set(requestId, { resolve, reject, onProgress });
+        this.exportPending.set(requestId, { resolve, reject, onProgress, kind: payload.type || 'export' });
         w.postMessage({ ...payload, requestId }, transfers);
       });
     } finally {
-      // On low-memory phones, release export-worker immediately after completion to keep active worker count at 0
-      if (this.capabilities.lowMemory && this.exportPending.size === 0) {
+      // On low-memory phones, release export-worker after completion, EXCEPT while cancelExport() is waiting
+      // for the worker to close OPFS SyncAccessHandle & delete temp ZIP files (v3.6.4 race fix).
+      if (this.capabilities.lowMemory && this.exportPending.size === 0 && !this._exportCancelling) {
         this.unload('export');
       }
     }
@@ -359,6 +391,10 @@ export class EngineManager {
 
   cancelExport() {
     if (!this.exportWorker || this.exportPending.size === 0) return false;
+    this._exportCancelling = true;
+    clearTimeout(this._exportCancelTimer);
+    clearTimeout(this._exportUnloadTimer);
+
     const abortErr = this._abortError('Ekspor dibatalkan oleh pengguna.');
     for (const [reqId, req] of this.exportPending.entries()) {
       try {
@@ -367,16 +403,23 @@ export class EngineManager {
       this.exportPending.delete(reqId);
       req.reject(abortErr);
     }
-    // Give worker a short window to close SyncAccessHandle & delete OPFS temp file, then clean up on lowMemory
+    // Give worker a clean window to abort stream loop, close SyncAccessHandle, and delete OPFS temp ZIP
     const w = this.exportWorker;
-    setTimeout(() => {
+    this._exportCancelTimer = setTimeout(() => {
+      this._exportCancelTimer = null;
       if (this.exportWorker === w && this.exportPending.size === 0) {
         try { w.postMessage({ type: 'cleanup-export-temp', tempExportFile: null }); } catch { /* ignore */ }
-        if (this.capabilities.lowMemory) {
-          setTimeout(() => {
-            if (this.exportWorker === w && this.exportPending.size === 0) this.unload('export');
-          }, 300);
-        }
+        this._exportUnloadTimer = setTimeout(() => {
+          this._exportUnloadTimer = null;
+          this._exportCancelling = false;
+          if (this.capabilities.lowMemory && this.exportWorker === w && this.exportPending.size === 0) {
+            this.unload('export');
+          }
+          // Fallback direct OPFS cleanup in case worker terminated before processing cleanup message
+          this.cleanupExportTemp(null).catch(() => {});
+        }, 350);
+      } else {
+        this._exportCancelling = false;
       }
     }, 250);
     return true;
@@ -777,6 +820,9 @@ export class EngineManager {
         throw poolError;
       }
 
+      if (this.activeSynthesisAbort) {
+        throw this._abortError('Dibatalkan oleh pengguna.');
+      }
       // Assemble streaming WAV in export-worker (keeps main-thread RAM flat!)
       onProgress?.({ stage: 'assembling', percent: 99, detail: 'Menyusun file audio akhir (background worker)...' });
       const { wavBlob, totalSamples } = await this.assembleWavFromJob({
@@ -784,6 +830,9 @@ export class EngineManager {
         chunksMeta: completedChunks,
         sampleRate: 24000,
       });
+      if (this.activeSynthesisAbort) {
+        throw this._abortError('Dibatalkan oleh pengguna.');
+      }
       const duration = totalSamples / 24000;
       const peaks = mergeSummaryPeaks(completedChunks, 72);
       const wallMs = Math.round(performance.now() - tStart);
@@ -1648,12 +1697,18 @@ export class EngineManager {
       }
       completedChunks.sort((a, b) => a.index - b.index);
 
+      if (this.activeSynthesisAbort) {
+        throw this._abortError('Dibatalkan oleh pengguna.');
+      }
       onProgress?.({ stage: 'assembling', percent: 99, detail: 'Menyusun audio WAV akhir (background worker)...' });
       const { wavBlob, totalSamples } = await this.assembleWavFromJob({
         jobId,
         chunksMeta: completedChunks,
         sampleRate: 24000,
       });
+      if (this.activeSynthesisAbort) {
+        throw this._abortError('Dibatalkan oleh pengguna.');
+      }
       const duration = totalSamples / 24000;
       const peaks = mergeSummaryPeaks(completedChunks, 72);
       const wallMs = Math.round(performance.now() - t0);
@@ -1705,6 +1760,7 @@ export class EngineManager {
   // ─── Phase 5: Isolated Neural Voice Encoder (HiggsAudioV2, ~622 MB) ────────
 
   async encodeVoiceReference(pcm24k, onProgress, { localOnly = true } = {}) {
+    this._cloningAborted = false;
     if (!this.capabilities.canRunOmniVoiceWebGPU) {
       if (this.capabilities.lowMemory) {
         throw Object.assign(
@@ -1712,30 +1768,64 @@ export class EngineManager {
           { code: 'encoder-unavailable' }
         );
       }
-      await this.ensureOmniVoiceReady({ localOnly, onStatus: onProgress });
-      const requestId = ++this.jobSeq;
-      this._setRuntime('higgs-audio-encoder', 'active');
+      this._encoderOnOmni = true;
       try {
+        await this.ensureOmniVoiceReady({ localOnly, onStatus: onProgress });
+        if (this._cloningAborted || !this.omniWorker) {
+          throw this._abortError('Ekstraksi Voice Cloning dibatalkan oleh pengguna.');
+        }
+        const worker = this.omniWorker;
+        const requestId = ++this.jobSeq;
+        this._setRuntime('higgs-audio-encoder', 'active');
         return await new Promise((resolve, reject) => {
+          let settled = false;
+          let stallTimer = null;
+          const cleanupListeners = () => {
+            clearTimeout(stallTimer);
+            worker.removeEventListener('message', handler);
+            worker.removeEventListener('error', onErr);
+          };
+          const finish = (fn, val) => {
+            if (settled) return;
+            settled = true;
+            cleanupListeners();
+            if (this._encoderReject === cancelRej) this._encoderReject = null;
+            fn(val);
+          };
+          const cancelRej = (err) => finish(reject, err);
+          this._encoderReject = cancelRej;
+          const resetWatchdog = () => {
+            clearTimeout(stallTimer);
+            stallTimer = setTimeout(() => {
+              finish(reject, Object.assign(new Error('Voice Encoder (ONNX) tidak merespons (timeout 240 dtk).'), { code: 'timeout' }));
+            }, 240000);
+          };
+          resetWatchdog();
+          const onErr = (err) =>
+            finish(reject, Object.assign(new Error(err?.message || 'Worker ONNX Encoder terhenti'), { code: 'worker-crashed' }));
           const handler = (e) => {
             const msg = e.data;
+            if (!msg) return;
+            resetWatchdog();
             if (msg.type === 'progress') {
               onProgress?.({ stage: msg.stage || 'encoding', percent: null, detail: msg.detail || 'Mengekstrak embedding (ONNX)...' });
               return;
             }
             if (msg.requestId !== requestId) return;
-            this.omniWorker.removeEventListener('message', handler);
             if (msg.type === 'encoded') {
-              resolve({ tokens: msg.tokens, tokenCount: msg.tokenCount, numCodebooks: msg.numCodebooks, duration: msg.duration });
+              finish(resolve, { tokens: msg.tokens, tokenCount: msg.tokenCount, numCodebooks: msg.numCodebooks, duration: msg.duration });
             } else if (msg.type === 'encode-error') {
-              reject(Object.assign(new Error(msg.message), { code: msg.code }));
+              finish(reject, Object.assign(new Error(msg.message), { code: msg.code }));
             }
           };
-          this.omniWorker.addEventListener('message', handler);
+          worker.addEventListener('message', handler);
+          worker.addEventListener('error', onErr);
           const copy = new Float32Array(pcm24k);
-          this.omniWorker.postMessage({ type: 'encode-reference', requestId, refAudio: copy }, [copy.buffer]);
+          worker.postMessage({ type: 'encode-reference', requestId, refAudio: copy }, [copy.buffer]);
         });
       } finally {
+        this._encoderOnOmni = false;
+        this._encoderReject = null;
         this._setRuntime('higgs-audio-encoder', null);
       }
     }
