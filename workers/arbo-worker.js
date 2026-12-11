@@ -8,37 +8,118 @@
 import { textToParadeeTokens } from '../js/arbo/g2p.js';
 import { applyAcousticDsp, peakNormalize } from '../js/arbo/dsp.js';
 
+const ORT_VERSION = '1.20.1';
+const ORT_RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
+const ORT_ENTRY_FILE = 'ort.wasm.min.mjs';
+const ORT_REQUIRED_FILES = [
+  'ort.wasm.min.mjs',
+  'ort-wasm-simd-threaded.mjs',
+  'ort-wasm-simd-threaded.wasm',
+];
 const ORT_CDNS = [
-  'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/',
-  'https://unpkg.com/onnxruntime-web@1.20.1/dist/',
+  `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`,
+  `https://unpkg.com/onnxruntime-web@${ORT_VERSION}/dist/`,
 ];
 
 let ort = null;
+let ortBase = null;
 let session = null;
 let vocabConfig = null;
 
-async function ensureOrt(lowMemory = false) {
-  if (ort) return ort;
+async function inspectArboRuntimeCache() {
+  const ordered = [];
+  const partial = [];
+  let bestMissing = [...ORT_REQUIRED_FILES];
+
+  if (typeof caches === 'undefined') {
+    return { orderedCdns: [...ORT_CDNS], completeCdn: null, missingFiles: bestMissing };
+  }
+
+  try {
+    const cache = await caches.open(ORT_RUNTIME_CACHE);
+    for (const base of ORT_CDNS) {
+      const missing = [];
+      for (const fname of ORT_REQUIRED_FILES) {
+        const url = `${base}${fname}`;
+        const hit = (await cache.match(url, { ignoreVary: true })) || (await cache.match(url));
+        if (!hit || !hit.ok || hit.status !== 200 || hit.type === 'opaque') {
+          missing.push(fname);
+        }
+      }
+      if (missing.length === 0) {
+        ordered.push(base);
+      } else {
+        partial.push(base);
+        if (missing.length < bestMissing.length) bestMissing = missing;
+      }
+    }
+  } catch {
+    return { orderedCdns: [...ORT_CDNS], completeCdn: null, missingFiles: bestMissing };
+  }
+
+  return {
+    orderedCdns: [...ordered, ...partial],
+    completeCdn: ordered[0] || null,
+    missingFiles: ordered.length > 0 ? [] : bestMissing,
+  };
+}
+
+async function loadOrtFromBase(base, lowMemory = false) {
+  if (ort && ortBase === base) return ort;
+  const mod = await import(`${base}${ORT_ENTRY_FILE}`);
+  mod.env.wasm.wasmPaths = base;
+  mod.env.wasm.simd = true;
+  mod.env.wasm.proxy = false;
+  const maxT = lowMemory ? 2 : 4;
+  mod.env.wasm.numThreads = self.crossOriginIsolated
+    ? Math.min(navigator.hardwareConcurrency || 2, maxT)
+    : 1;
+  ort = mod;
+  ortBase = base;
+  return ort;
+}
+
+async function createArboSessionWithFallback(modelBytes, lowMem) {
+  const cacheStatus = await inspectArboRuntimeCache();
+  const candidates = ort && ortBase
+    ? [ortBase, ...cacheStatus.orderedCdns.filter((b) => b !== ortBase)]
+    : cacheStatus.orderedCdns;
+
+  const sessOpts = lowMem
+    ? { executionProviders: ['wasm'], graphOptimizationLevel: 'extended', enableCpuMemArena: false, enableMemPattern: false }
+    : { executionProviders: ['wasm'], graphOptimizationLevel: 'all', enableCpuMemArena: true };
+
   let lastErr = null;
-  for (const base of ORT_CDNS) {
+  for (const base of candidates) {
     try {
-      const mod = await import(`${base}ort.wasm.min.mjs`);
-      mod.env.wasm.wasmPaths = base;
-      mod.env.wasm.simd = true;
-      mod.env.wasm.proxy = false;
-      const maxT = lowMemory ? 2 : 4;
-      mod.env.wasm.numThreads = self.crossOriginIsolated
-        ? Math.min(navigator.hardwareConcurrency || 2, maxT)
-        : 1;
-      ort = mod;
-      return ort;
+      await loadOrtFromBase(base, lowMem);
+      try {
+        return await ort.InferenceSession.create(modelBytes, sessOpts);
+      } catch {
+        return await ort.InferenceSession.create(modelBytes, {
+          executionProviders: ['wasm'],
+          graphOptimizationLevel: 'basic',
+        });
+      }
     } catch (err) {
       lastErr = err;
+      // Reset cached module reference so fallback CDN can be attempted cleanly
+      ort = null;
+      ortBase = null;
     }
   }
-  throw new Error(
-    `Runtime ONNX WebAssembly gagal dimuat (pastikan pernah membuka aplikasi saat online agar runtime tersimpan di cache PWA): ${lastErr?.message || ''}`
-  );
+
+  const afterCache = await inspectArboRuntimeCache();
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (isOffline || afterCache.missingFiles.length > 0) {
+    const missingList = afterCache.missingFiles.length > 0
+      ? afterCache.missingFiles.join(', ')
+      : ORT_REQUIRED_FILES.join(', ');
+    throw new Error(
+      `Runtime ONNX WebAssembly v${ORT_VERSION} belum lengkap untuk mode offline. Aset yang hilang di cache: ${missingList}. Sambungkan ke internet lalu klik "Verifikasi" pada ArboTTS Fast di Model Manager. (${lastErr?.message || ''})`
+    );
+  }
+  throw new Error(`Runtime ONNX WebAssembly v${ORT_VERSION} gagal dimuat dari semua CDN: ${lastErr?.message || ''}`);
 }
 
 function f32ToI16(f32) {
@@ -57,26 +138,16 @@ self.onmessage = async (e) => {
   if (msg.type === 'init') {
     try {
       const lowMem = !!msg.lowMemory;
-      postMessage({ type: 'progress', stage: 'loading', detail: 'Memuat runtime WebAssembly SIMD...' });
-      await ensureOrt(lowMem);
+      postMessage({ type: 'progress', stage: 'loading', detail: 'Memuat runtime WebAssembly SIMD & Paradee-8M (INT8)...' });
 
       vocabConfig = msg.vocab;
-      postMessage({ type: 'progress', stage: 'loading', detail: 'Menginisialisasi model Paradee-8M (INT8)...' });
-
       if (session) {
         try { await session.release(); } catch { /* ignore */ }
         session = null;
       }
 
       const modelBytes = new Uint8Array(msg.modelBuffer);
-      const sessOpts = lowMem
-        ? { executionProviders: ['wasm'], graphOptimizationLevel: 'extended', enableCpuMemArena: false, enableMemPattern: false }
-        : { executionProviders: ['wasm'], graphOptimizationLevel: 'all', enableCpuMemArena: true };
-      try {
-        session = await ort.InferenceSession.create(modelBytes, sessOpts);
-      } catch {
-        session = await ort.InferenceSession.create(modelBytes, { executionProviders: ['wasm'], graphOptimizationLevel: 'basic' });
-      }
+      session = await createArboSessionWithFallback(modelBytes, lowMem);
 
       postMessage({ type: 'ready', backend: 'wasm-simd' });
     } catch (err) {

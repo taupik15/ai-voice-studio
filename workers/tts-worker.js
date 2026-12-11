@@ -37,22 +37,57 @@ let initSkipDecoder = false;
 // onnxruntime-web/webgpu: the native WebGPU EP (the default/`all` bundles use
 // the deprecated JSEP backend); its WASM EP serves the CPU fallback too.
 // Only loaded where the engine can't run.
+const ORT_VERSION = '1.30.0';
+const ORT_RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
+const ORT_ENTRY_FILE = 'ort.webgpu.min.mjs';
 const ORT_CDNS = [
-  'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/',
-  'https://unpkg.com/onnxruntime-web@1.30.0/dist/',
+  `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`,
+  `https://unpkg.com/onnxruntime-web@${ORT_VERSION}/dist/`,
 ];
 let ort = null;
+
+async function orderOmniOrtCdnsByCache() {
+  const cachedFirst = [];
+  const rest = [];
+  const missingEntries = [];
+  if (typeof caches === 'undefined') return { ordered: [...ORT_CDNS], missing: [ORT_ENTRY_FILE] };
+  try {
+    const cache = await caches.open(ORT_RUNTIME_CACHE);
+    for (const base of ORT_CDNS) {
+      const url = `${base}${ORT_ENTRY_FILE}`;
+      const hit = (await cache.match(url, { ignoreVary: true })) || (await cache.match(url));
+      if (hit && hit.ok && hit.status === 200 && hit.type !== 'opaque') {
+        cachedFirst.push(base);
+      } else {
+        rest.push(base);
+      }
+    }
+    if (cachedFirst.length === 0) missingEntries.push(ORT_ENTRY_FILE);
+  } catch {
+    return { ordered: [...ORT_CDNS], missing: [ORT_ENTRY_FILE] };
+  }
+  return { ordered: [...cachedFirst, ...rest], missing: missingEntries };
+}
+
 async function loadOrt() {
   if (!ort) {
+    const { ordered, missing } = await orderOmniOrtCdnsByCache();
     let lastErr = null;
-    for (const base of ORT_CDNS) {
+    for (const base of ordered) {
       try {
-        ort = await import(`${base}ort.webgpu.min.mjs`);
-        ort.env.wasm.wasmPaths = base;
+        const mod = await import(`${base}${ORT_ENTRY_FILE}`);
+        mod.env.wasm.wasmPaths = base;
+        ort = mod;
         break;
       } catch (e) { lastErr = e; }
     }
-    if (!ort) throw new Error(`Gagal memuat ONNX Runtime Web: ${lastErr?.message || ''}`);
+    if (!ort) {
+      const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      const hint = isOffline || missing.length > 0
+        ? ` Aset runtime fallback OmniVoice v${ORT_VERSION} belum tersedia di cache (${missing.join(', ') || ORT_ENTRY_FILE}). Sambungkan ke internet lalu verifikasi OmniVoice Pro di Model Manager.`
+        : '';
+      throw new Error(`Gagal memuat ONNX Runtime Web v${ORT_VERSION}:${hint} ${lastErr?.message || ''}`.trim());
+    }
   }
   // Maximize performance — multi-threading requires cross-origin isolation (COOP/COEP headers)
   ort.env.wasm.numThreads = self.crossOriginIsolated ? (navigator.hardwareConcurrency || 4) : 1;
