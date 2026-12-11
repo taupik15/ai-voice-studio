@@ -315,21 +315,24 @@ function renderDownloadQueueBanner() {
 
 // ─── Core Independent Model Actions ─────────────────────────────────────────
 
-async function checkStorageBeforeBigDownload(modelId) {
+async function checkStorageBeforeBigDownload(modelId, { isUpdate = false } = {}) {
   const spec = getModelSpec(modelId);
   if (!spec || spec.estimatedBytes < 100 * 1024 * 1024) return true;
 
   const est = await getStorageEstimate();
   const st = modelStates[modelId];
-  const remainingNeed = Math.max(0, (st?.totalBytes || spec.estimatedBytes) - (st?.cachedBytes || 0));
+  // QA-06: Staged update keeps old model intact during download, so it needs full model size in temporary free space!
+  const remainingNeed = isUpdate
+    ? (st?.totalBytes || spec.estimatedBytes)
+    : Math.max(0, (st?.totalBytes || spec.estimatedBytes) - (st?.cachedBytes || 0));
 
   if (est.quota > 0 && est.remaining > 0 && est.remaining < remainingNeed * 1.12) {
     const msg =
       `Peringatan Ruang Penyimpanan:\n` +
-      `${spec.shortName} membutuhkan sisa sekitar ${formatBytes(remainingNeed)}, ` +
+      `${isUpdate ? 'Pembaruan aman (staging)' : 'Unduhan'} ${spec.shortName} membutuhkan ruang kosong sementara sekitar ${formatBytes(remainingNeed)}, ` +
       `sedangkan estimasi ruang kosong browser saat ini sekitar ${formatBytes(est.remaining)} ` +
       `(estimasi browser tidak selalu sama persis dengan kapasitas fisik perangkat).\n\n` +
-      `Tetap lanjutkan unduhan?`;
+      `Tetap lanjutkan ${isUpdate ? 'pembaruan' : 'unduhan'}?`;
     return window.confirm(msg);
   }
   return true;
@@ -398,7 +401,7 @@ async function handleUpdateModel(modelId) {
     return false;
   }
 
-  const okSpace = await checkStorageBeforeBigDownload(modelId);
+  const okSpace = await checkStorageBeforeBigDownload(modelId, { isUpdate: true });
   if (!okSpace) return false;
 
   requestPersistentStorage().catch(() => {});
@@ -1229,7 +1232,7 @@ function renderHistory() {
   }
 }
 
-function triggerDownload(blob, filename) {
+function triggerDownload(blob, filename, { revokeAfterMs = 15000 } = {}) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -1237,7 +1240,7 @@ function triggerDownload(blob, filename) {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  setTimeout(() => URL.revokeObjectURL(url), revokeAfterMs);
 }
 
 // ─── Voice Studio & Voice Library (Delegated to js/ui-voices.js) ────────────
@@ -2254,12 +2257,13 @@ async function init() {
         onProgress: (pct, det) => setExportProgress(true, det, pct),
       });
       tempExportFile = zipRes.tempExportFile || null;
-      triggerDownload(zipRes.blob, `${safeName}-parts-${Date.now()}.zip`);
+      triggerDownload(zipRes.blob, `${safeName}-parts-${Date.now()}.zip`, { revokeAfterMs: 30000 });
       if (tempExportFile) {
         const toClean = tempExportFile;
+        // 60 s window ensures iPhone Safari users confirming the native download sheet never lose the temp OPFS file
         setTimeout(() => {
           engineManager.cleanupExportTemp(toClean).catch(() => {});
-        }, 15000);
+        }, 60000);
       }
       showToast(`Arsip ZIP (${zipRes.partCount || 1} bagian ${fmt.toUpperCase()}) selesai diunduh!`);
     } catch (err) {
@@ -2505,11 +2509,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.5.5';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.5.6';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.5.5';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.5.6';
     }
 
     perfModal?.syncUI();

@@ -802,7 +802,8 @@ async function inspectOrtSpecCache(spec) {
         return { complete: true, cdn: base, version: spec.version, files: present, missing: [], totalBytes };
       }
       if (!bestPartial || present.length > bestPartial.present.length) {
-        bestPartial = { base, present, missing: hasWasm ? missing : [...missing, 'ort-wasm-*.wasm'], totalBytes };
+        const hasWasmListed = hasWasm || missing.some((m) => m.endsWith('.wasm'));
+        bestPartial = { base, present, missing: hasWasmListed ? missing : [...missing, 'ort-wasm-*.wasm'], totalBytes };
       }
     }
 

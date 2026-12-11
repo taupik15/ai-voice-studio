@@ -8,6 +8,49 @@
 
 export const HF_OMNIVOICE_BASE = 'https://huggingface.co/Gigsu/vocoloco-onnx/resolve/main';
 
+// Verified upstream revision references (QA-02):
+// - Commit `0cf41e88c9b3c594babf64a6dd613196c98b4900` (2026-04-09) contains the 13 root ONNX + tokenizer files ONLY
+//   (no `engine/` directory exists at that commit).
+// - WebGPU `engine/` files were added in commits `8d4a598` & `e433c9e`; latest verified `main` is `2c301ff`.
+export const UPSTREAM_REVISIONS = {
+  HF_VOCOLOCO_ROOT_ONNX: '0cf41e88c9b3c594babf64a6dd613196c98b4900',
+  HF_VOCOLOCO_MAIN: '2c301ff',
+  ARBO_MAIN: 'main',
+};
+
+/**
+ * Official Hugging Face Xet/LFS SHA-256 pointers verified verbatim from
+ * https://huggingface.co/Gigsu/vocoloco-onnx/blob/main/<shard> (commit 0cf41e8 / main 2c301ff).
+ * Unknown/new dynamic shards NOT in this map default to `sha256: null` (`checksum_unavailable`).
+ */
+export const OMNIVOICE_DYNAMIC_SHARDS = {
+  'omnivoice-main.onnx_data_00': {
+    sha256: 'd91f303a39a137f3fcf8bfe5001e2c0bff6a94f6a64caa7184841423b76787f9',
+    expectedMinBytes: 600000000,
+    revision: UPSTREAM_REVISIONS.HF_VOCOLOCO_ROOT_ONNX,
+  },
+  'omnivoice-main.onnx_data_01': {
+    sha256: '07aae92a349055ca40388e07b383fcbfc3020762ba983abe884299ad539a948f',
+    expectedMinBytes: 500000000,
+    revision: UPSTREAM_REVISIONS.HF_VOCOLOCO_ROOT_ONNX,
+  },
+  'omnivoice-main.onnx_data_02': {
+    sha256: 'a2858726c56749de3e1a1f5180267641275668e55ff685f30b790a995649f426',
+    expectedMinBytes: 500000000,
+    revision: UPSTREAM_REVISIONS.HF_VOCOLOCO_ROOT_ONNX,
+  },
+  'omnivoice-main.onnx_data_03': {
+    sha256: 'd0c4a8772b6c76914d05929fe28d0d59b562baafaef32b953845a1402042ddf9',
+    expectedMinBytes: 500000000,
+    revision: UPSTREAM_REVISIONS.HF_VOCOLOCO_ROOT_ONNX,
+  },
+  'omnivoice-main.onnx_data_04': {
+    sha256: '77ab213e97b72b08388f6c06bb12c0eb9a00a49df0850d3e6cf665fb58b37fda',
+    expectedMinBytes: 250000000,
+    revision: UPSTREAM_REVISIONS.HF_VOCOLOCO_ROOT_ONNX,
+  },
+};
+
 export const CACHE_NAMES = {
   OMNIVOICE: 'omnivoice-models-v1',
   TOKENIZER: 'vocoloco-tokenizer-v1',
@@ -80,6 +123,8 @@ export const MODEL_CATALOG = [
     usedBy: ['TTS (ArboTTS Fast)', 'Voice Cloning (Acoustic Fast + DSP)'],
     license: 'Open Source (ArboTTS / Paradee-8M)',
     sourceLabel: 'jsDelivr / GitHub (ARBO-TEAM/arbotts-demo)',
+    upstreamRepo: 'ARBO-TEAM/arbotts-demo',
+    upstreamRevision: UPSTREAM_REVISIONS.ARBO_MAIN,
     description:
       'Model TTS INT8 super ringan untuk Bahasa Indonesia & Inggris. Dipakai bersama oleh TTS ArboTTS dan Voice Cloning Acoustic Fast (DSP) tanpa duplikasi model.',
     files: [
@@ -130,6 +175,8 @@ export const MODEL_CATALOG = [
     usedBy: ['TTS (OmniVoice Pro)', 'Sintesis Profil Neural Zero-Shot'],
     license: 'CC BY-NC (Non-Komersial) + Boson Higgs Audio 2 + Apache 2.0 Tokenizer',
     sourceLabel: 'Hugging Face (Gigsu/vocoloco-onnx)',
+    upstreamRepo: 'Gigsu/vocoloco-onnx',
+    upstreamRevision: UPSTREAM_REVISIONS.HF_VOCOLOCO_MAIN,
     hfBase: HF_OMNIVOICE_BASE,
     description:
       'Model TTS neural diffusion multilingual & decoder audio. Paket file dipilih otomatis sesuai backend perangkat (WebGPU f16 atau ONNX desktop).',
@@ -155,7 +202,8 @@ export const MODEL_CATALOG = [
           storage: 'cache',
           cacheName: CACHE_NAMES.TOKENIZER,
           expectedMinBytes: 1000000,
-          sha256: null,
+          revision: UPSTREAM_REVISIONS.HF_VOCOLOCO_ROOT_ONNX,
+          sha256: '408f669b7e2b045fdf54201d815bd364e6667dbd845115da81239c40bc6dcfd1',
         },
         {
           id: 'engine/omnivoice-f16.json',
@@ -223,7 +271,8 @@ export const MODEL_CATALOG = [
           storage: 'cache',
           cacheName: CACHE_NAMES.TOKENIZER,
           expectedMinBytes: 1000000,
-          sha256: null,
+          revision: UPSTREAM_REVISIONS.HF_VOCOLOCO_ROOT_ONNX,
+          sha256: '408f669b7e2b045fdf54201d815bd364e6667dbd845115da81239c40bc6dcfd1',
         },
         {
           id: 'omnivoice-main-manifest.json',
@@ -235,6 +284,7 @@ export const MODEL_CATALOG = [
           cacheName: CACHE_NAMES.MANIFESTS,
           expectedMinBytes: 10,
           expandsShards: true,
+          revision: UPSTREAM_REVISIONS.HF_VOCOLOCO_ROOT_ONNX,
           sha256: null,
         },
         {
@@ -245,7 +295,8 @@ export const MODEL_CATALOG = [
           storage: 'cache',
           cacheName: CACHE_NAMES.OMNIVOICE,
           expectedMinBytes: 10000,
-          sha256: null,
+          revision: UPSTREAM_REVISIONS.HF_VOCOLOCO_ROOT_ONNX,
+          sha256: '659d29a18d911b4f6c16ca38cc85f1f4d8916bd4c570f4c4962d99c4a4703365',
         },
         {
           id: 'omnivoice-decoder.onnx',
@@ -255,7 +306,8 @@ export const MODEL_CATALOG = [
           storage: 'cache',
           cacheName: CACHE_NAMES.OMNIVOICE,
           expectedMinBytes: 10000000,
-          sha256: null,
+          revision: UPSTREAM_REVISIONS.HF_VOCOLOCO_ROOT_ONNX,
+          sha256: '8dd3ee3803ef7008a889cabdb7918c5490effc60f9d6816fa15a1266c637c03b',
         },
       ],
     },
@@ -279,6 +331,8 @@ export const MODEL_CATALOG = [
     usedBy: ['Voice Cloning (Neural Zero-Shot — Ekstraksi Embedding)'],
     license: 'Boson Higgs Audio 2 Community License',
     sourceLabel: 'Hugging Face (Gigsu/vocoloco-onnx)',
+    upstreamRepo: 'Gigsu/vocoloco-onnx',
+    upstreamRevision: UPSTREAM_REVISIONS.HF_VOCOLOCO_MAIN,
     hfBase: HF_OMNIVOICE_BASE,
     description:
       'Mengekstrak audio referensi 5–15 detik menjadi voice tokens secara mandiri di worker terpisah. Dapat diunduh & dihapus tanpa memengaruhi OmniVoice Core.',
@@ -316,7 +370,8 @@ export const MODEL_CATALOG = [
           storage: 'cache',
           cacheName: CACHE_NAMES.OMNIVOICE,
           expectedMinBytes: 300000000,
-          sha256: null,
+          revision: UPSTREAM_REVISIONS.HF_VOCOLOCO_ROOT_ONNX,
+          sha256: 'e6b492911cdec14af947bddc6723a866595641e5c240c7df76619ac22ee39ad0',
         },
       ],
     },
@@ -339,6 +394,8 @@ export const MODEL_CATALOG = [
     usedBy: ['Voice Cloning (Auto-Transkrip Opsional)'],
     license: 'MIT License (OpenAI Whisper)',
     sourceLabel: 'Hugging Face (Gigsu/vocoloco-onnx)',
+    upstreamRepo: 'Gigsu/vocoloco-onnx',
+    upstreamRevision: UPSTREAM_REVISIONS.HF_VOCOLOCO_MAIN,
     hfBase: HF_OMNIVOICE_BASE,
     description:
       'Transkripsi otomatis untuk audio referensi Voice Cloning. Sepenuhnya opsional — pengguna transkrip manual tidak perlu mengunduh komponen ini.',
@@ -484,6 +541,7 @@ export function getComponentFiles(modelId, packageKey, dynamicShardNames = []) {
   if (packageKey === 'onnx' && modelId === 'omnivoice-core' && Array.isArray(dynamicShardNames) && dynamicShardNames.length > 0) {
     for (const shard of dynamicShardNames) {
       if (!out.some((x) => x.id === shard)) {
+        const known = OMNIVOICE_DYNAMIC_SHARDS[shard] || null;
         out.push({
           id: shard,
           name: shard,
@@ -491,8 +549,9 @@ export function getComponentFiles(modelId, packageKey, dynamicShardNames = []) {
           kind: 'onnx-data',
           storage: 'cache',
           cacheName: CACHE_NAMES.OMNIVOICE,
-          expectedMinBytes: 1024,
-          sha256: null,
+          expectedMinBytes: known?.expectedMinBytes || 1024,
+          revision: known?.revision || null,
+          sha256: known?.sha256 || null,
         });
       }
     }
