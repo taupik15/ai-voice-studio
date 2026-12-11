@@ -7,7 +7,7 @@
  *   without ever intercepting Hugging Face weights.
  */
 
-const SHELL_CACHE = 'ai-voice-studio-shell-v12';
+const SHELL_CACHE = 'ai-voice-studio-shell-v13';
 const RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
 
 const SHELL_ASSETS = [
@@ -115,10 +115,11 @@ self.addEventListener('fetch', (event) => {
         return resp;
       })
       .catch(async () => {
-        const cached = await caches.match(req);
+        const shellCache = await caches.open(SHELL_CACHE);
+        const cached = (await shellCache.match(req)) || (await caches.match(req));
         if (cached) return cached;
         if (req.mode === 'navigate') {
-          return caches.match('./index.html');
+          return (await shellCache.match('./index.html')) || caches.match('./index.html');
         }
         throw new Error('Offline dan aset belum tersedia di cache');
       })
