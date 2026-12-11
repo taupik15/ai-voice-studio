@@ -970,6 +970,7 @@ async function runProductionQueue() {
   if (isGenerating || productionQueue.length === 0) return;
   showErrorBox('tts-error-box', null);
 
+  engineManager.activeSynthesisAbort = false;
   isGenerating = true;
   acquireDownloadWakeLock();
   $('btn-generate').disabled = true;
