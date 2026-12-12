@@ -11,7 +11,7 @@ export async function detectDeviceCapabilities() {
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const isAndroid = /Android/i.test(ua);
   const isMobile = isIOS || isAndroid || /Mobile/i.test(ua);
-  const isSafari = /^((?!chrome|android).)*safari/i.test(ua);
+  const isSafari = /^((?!chrome|android|crios|fxios|edgios|opios).)*safari/i.test(ua);
   const isStandalonePWA =
     (typeof window !== 'undefined' && window.matchMedia?.('(display-mode: standalone)')?.matches) ||
     navigator.standalone === true;

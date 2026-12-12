@@ -9,7 +9,7 @@
  */
 
 const DB_NAME = 'AIVoiceStudio_Data_v1';
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 export const STORE_VOICES = 'voices';
 export const STORE_HISTORY = 'history';
 export const STORE_HISTORY_AUDIO = 'history_audio';
@@ -40,11 +40,17 @@ export function openDataDb() {
       if (!db.objectStoreNames.contains(STORE_JOB_RUNS)) {
         db.createObjectStore(STORE_JOB_RUNS, { keyPath: 'id' });
       }
-      if (!db.objectStoreNames.contains(STORE_JOB_CHUNKS)) {
-        db.createObjectStore(STORE_JOB_CHUNKS, { keyPath: 'key' });
+      const chunkStore = db.objectStoreNames.contains(STORE_JOB_CHUNKS)
+        ? e.target.transaction.objectStore(STORE_JOB_CHUNKS)
+        : db.createObjectStore(STORE_JOB_CHUNKS, { keyPath: 'key' });
+      if (!chunkStore.indexNames.contains('by_jobId')) {
+        chunkStore.createIndex('by_jobId', 'jobId', { unique: false });
       }
-      if (!db.objectStoreNames.contains(STORE_JOB_TOKENS)) {
-        db.createObjectStore(STORE_JOB_TOKENS, { keyPath: 'key' });
+      const tokenStore = db.objectStoreNames.contains(STORE_JOB_TOKENS)
+        ? e.target.transaction.objectStore(STORE_JOB_TOKENS)
+        : db.createObjectStore(STORE_JOB_TOKENS, { keyPath: 'key' });
+      if (!tokenStore.indexNames.contains('by_jobId')) {
+        tokenStore.createIndex('by_jobId', 'jobId', { unique: false });
       }
       if (!db.objectStoreNames.contains(STORE_QUEUE)) {
         db.createObjectStore(STORE_QUEUE, { keyPath: 'id' });

@@ -449,6 +449,9 @@ async function downloadArboFileToBufferFresh(file, { signal, onProgress }) {
         }
         const contentLen = parseInt(resp.headers.get('Content-Length') || '0', 10);
         const buf = await streamFullResponse(resp, contentLen, signal, (got, tot) => onProgress?.(got, tot));
+        if (contentLen > 0 && buf.byteLength !== contentLen) {
+          throw new Error(`File pembaruan terpotong (${buf.byteLength}/${contentLen} bytes)`);
+        }
         if (buf.byteLength < (file.expectedMinBytes || 100)) {
           throw new Error(`Integritas file pembaruan gagal: ukuran hanya ${buf.byteLength} bytes`);
         }
@@ -524,9 +527,10 @@ async function downloadArboFileResumable(file, { signal, onProgress }) {
           if (totalSize >= file.expectedMinBytes) {
             const numParts = Math.ceil(totalSize / ARBO_PART_BYTES);
             const pmeta = await idbGet(IDB_FILE_STORE, arboPartialMetaKey(file.id));
-            if (!pmeta || pmeta.totalBytes !== totalSize || pmeta.partCount !== numParts) {
+            // F-22: Never mix resumed chunks across different CDN mirrors (jsDelivr vs raw.githubusercontent)
+            if (!pmeta || pmeta.totalBytes !== totalSize || pmeta.partCount !== numParts || (pmeta.sourceUrl && pmeta.sourceUrl !== url)) {
               await cleanupArboPartials(file.id);
-              await idbPut(IDB_FILE_STORE, arboPartialMetaKey(file.id), { totalBytes: totalSize, partCount: numParts });
+              await idbPut(IDB_FILE_STORE, arboPartialMetaKey(file.id), { totalBytes: totalSize, partCount: numParts, sourceUrl: url });
             }
 
             let loadedBase = 0;
@@ -555,8 +559,8 @@ async function downloadArboFileResumable(file, { signal, onProgress }) {
               if (resp.status === 200) {
                 rangeSupported = false;
                 const fullBuf = await streamFullResponse(resp, totalSize, signal, (got, tot) => onProgress?.(got, tot));
-                if (fullBuf.byteLength < file.expectedMinBytes) {
-                  throw new Error(`File terpotong (${fullBuf.byteLength} bytes)`);
+                if ((totalSize > 0 && fullBuf.byteLength !== totalSize) || fullBuf.byteLength < file.expectedMinBytes) {
+                  throw new Error(`File terpotong (${fullBuf.byteLength}/${totalSize || file.expectedMinBytes} bytes)`);
                 }
                 await idbPut(IDB_FILE_STORE, file.id, fullBuf);
                 await cleanupArboPartials(file.id);
@@ -602,6 +606,9 @@ async function downloadArboFileResumable(file, { signal, onProgress }) {
         }
         const contentLen = parseInt(resp.headers.get('Content-Length') || '0', 10);
         const buf = await streamFullResponse(resp, contentLen, signal, (got, tot) => onProgress?.(got, tot));
+        if (contentLen > 0 && buf.byteLength !== contentLen) {
+          throw new Error(`File terpotong (${buf.byteLength}/${contentLen} bytes)`);
+        }
         if (buf.byteLength < (file.expectedMinBytes || 100)) {
           throw new Error(`Integritas file gagal: ukuran hanya ${buf.byteLength} bytes`);
         }
@@ -1105,7 +1112,9 @@ async function inspectArboLocal({ deepVerify = false } = {}) {
     const exp = meta?.serverSizes?.[f.id] || meta?.fileSizes?.[f.id] || f.expectedBytes || f.expectedMinBytes;
     totalExpected += exp;
 
-    if (buf && buf.byteLength >= (f.expectedMinBytes || 100)) {
+    const knownServerSize = meta?.serverSizes?.[f.id] || 0;
+    const sizeMatchesServer = !knownServerSize || buf?.byteLength === knownServerSize;
+    if (buf && buf.byteLength >= (f.expectedMinBytes || 100) && sizeMatchesServer) {
       let ok = true;
       let reason = null;
       let sha256 = null;

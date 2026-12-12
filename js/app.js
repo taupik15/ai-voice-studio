@@ -2052,7 +2052,30 @@ async function handleRunStorageDiagnostics() {
 
 async function init() {
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker
+      .register('./sw.js')
+      .then((reg) => {
+        const promoteWaitingIfIdle = () => {
+          if (reg.waiting && !isGenerating && !isCloningBusy && !isExporting) {
+            reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          }
+        };
+        promoteWaitingIfIdle();
+        reg.addEventListener('updatefound', () => {
+          const nw = reg.installing;
+          if (!nw) return;
+          nw.addEventListener('statechange', () => {
+            if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+              if (!isGenerating && !isCloningBusy && !isExporting) {
+                nw.postMessage({ type: 'SKIP_WAITING' });
+              } else {
+                showToast('Pembaruan aplikasi siap — akan aktif otomatis setelah proses selesai.');
+              }
+            }
+          });
+        });
+      })
+      .catch(() => {});
   }
 
   capabilities = {
@@ -2779,11 +2802,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.6';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.7';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.6';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.7';
     }
 
     perfModal?.syncUI();

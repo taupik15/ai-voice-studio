@@ -266,6 +266,7 @@ export class TrimEditor {
     this.stopPreview();
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     this.previewCtx = new AudioCtx();
+    this.previewCtx.resume().catch(() => {});
     const src = this.previewCtx.createBufferSource();
     src.buffer = this.audioBuffer;
     src.connect(this.previewCtx.destination);

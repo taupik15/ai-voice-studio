@@ -67,6 +67,7 @@ export class EngineManager {
     this.arboWorker = null;
     this.arboPool = []; // Additional ArboTTS workers for multi-chunk parallel rendering
     this._arboPoolIdleTimer = null;
+    this._arboInitPromise = null; // F-21: mutex preventing duplicate concurrent ArboTTS spawns
     this.arboReady = false;
     this.omniWorker = null;
     this.omniReady = false;
@@ -535,23 +536,31 @@ export class EngineManager {
     if (abortOnCancel && this.activeSynthesisAbort) {
       throw this._abortError('Pemuatan ArboTTS dibatalkan oleh pengguna.');
     }
-
-    // QA-05 Target 3: Safe OmniVoice -> ArboTTS GPU teardown before activating ArboTTS worker.
-    // Zero delay if OmniVoice is already unloaded; 250ms Metal VRAM reclamation cooldown on lowMemory phones only when active.
-    if (this.omniWorker || this.runtimeStates['omnivoice-core']) {
-      const gpuCooldown = this.capabilities.lowMemory && this.omniWorker ? 250 : 0;
-      await this.releaseOmniWorkerCleanly(gpuCooldown, { timeoutMs: 1200 });
-    }
-    if (this.decoderWorker || this._decoderReject) {
-      this.unload('decoder');
+    if (this._arboInitPromise) {
+      await this._arboInitPromise;
+      if (abortOnCancel && this.activeSynthesisAbort) {
+        throw this._abortError('Pemuatan ArboTTS dibatalkan oleh pengguna.');
+      }
+      if (this.arboReady && this.arboWorker) return { backend: 'wasm-simd' };
     }
 
-    if (abortOnCancel && this.activeSynthesisAbort) {
-      throw this._abortError('Pemuatan ArboTTS dibatalkan oleh pengguna.');
-    }
-    if (this.arboReady && this.arboWorker) return { backend: 'wasm-simd' };
+    const initTask = (async () => {
+      // QA-05 Target 3: Safe OmniVoice -> ArboTTS GPU teardown before activating ArboTTS worker.
+      // Zero delay if OmniVoice is already unloaded; 250ms Metal VRAM reclamation cooldown on lowMemory phones only when active.
+      if (this.omniWorker || this.runtimeStates['omnivoice-core']) {
+        const gpuCooldown = this.capabilities.lowMemory && this.omniWorker ? 250 : 0;
+        await this.releaseOmniWorkerCleanly(gpuCooldown, { timeoutMs: 1200 });
+      }
+      if (this.decoderWorker || this._decoderReject) {
+        this.unload('decoder');
+      }
 
-    const data = await getArboModelData();
+      if (abortOnCancel && this.activeSynthesisAbort) {
+        throw this._abortError('Pemuatan ArboTTS dibatalkan oleh pengguna.');
+      }
+      if (this.arboReady && this.arboWorker) return { backend: 'wasm-simd' };
+
+      const data = await getArboModelData();
     if (abortOnCancel && this.activeSynthesisAbort) {
       throw this._abortError('Pemuatan ArboTTS dibatalkan oleh pengguna.');
     }
@@ -587,6 +596,14 @@ export class EngineManager {
       }
       this.unload('arbo');
       throw err;
+    }
+    })();
+
+    this._arboInitPromise = initTask;
+    try {
+      return await initTask;
+    } finally {
+      if (this._arboInitPromise === initTask) this._arboInitPromise = null;
     }
   }
 
@@ -1375,8 +1392,10 @@ export class EngineManager {
     } else {
       targetBudget = this.capabilities.lowMemory ? (numStep >= 28 ? 190 : 235) : 450;
     }
+    // F-10: Align chunk budget floor (120) with tts-worker maxTokens = Math.max(120, Math.min(260, 620 - refLen))
+    // so long reference clips (> 470 frames) are split instead of silently clipped inside tts-worker.
     const vramSafeBudget = this.capabilities.lowMemory && refTokenFrames > 260
-      ? Math.max(150, 590 - refTokenFrames)
+      ? Math.max(120, Math.min(targetBudget, 600 - refTokenFrames))
       : targetBudget;
     const resolvedBudget = Math.min(targetBudget, vramSafeBudget);
 

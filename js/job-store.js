@@ -225,7 +225,10 @@ export async function readAllJobTokens(jobId) {
     const db = await openDataDb();
     await new Promise((resolve) => {
       const tx = db.transaction(STORE_JOB_TOKENS, 'readonly');
-      const req = tx.objectStore(STORE_JOB_TOKENS).openCursor();
+      const st = tx.objectStore(STORE_JOB_TOKENS);
+      const req = st.indexNames.contains('by_jobId') && typeof IDBKeyRange !== 'undefined'
+        ? st.index('by_jobId').openCursor(IDBKeyRange.only(jobId))
+        : st.openCursor();
       req.onsuccess = (e) => {
         const c = e.target.result;
         if (!c) { resolve(); return; }
@@ -325,11 +328,14 @@ export async function deleteJobData(jobId) {
       tx.objectStore(STORE_JOB_RUNS).delete(jobId);
       for (const sName of [STORE_JOB_CHUNKS, STORE_JOB_TOKENS]) {
         const st = tx.objectStore(sName);
-        const cursorReq = st.openCursor();
+        const useIndex = st.indexNames.contains('by_jobId') && typeof IDBKeyRange !== 'undefined';
+        const cursorReq = useIndex
+          ? st.index('by_jobId').openCursor(IDBKeyRange.only(jobId))
+          : st.openCursor();
         cursorReq.onsuccess = (e) => {
           const c = e.target.result;
           if (!c) return;
-          if (c.value?.jobId === jobId) c.delete();
+          if (useIndex || c.value?.jobId === jobId) c.delete();
           c.continue();
         };
       }
