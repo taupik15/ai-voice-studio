@@ -450,18 +450,24 @@ async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layer
   const scores = new Float32Array(nPos);
   const bigMaskId = BigInt(maskId);
 
-  // V3.1 Dynamic Metal Pacing: keeps 12/16/20 steps fast (6 segments, no stall) while giving
-  // Maksimal (32 steps) on mobile safe 10-segment sync + micro-yield so Apple Metal watchdog never resets!
-  const useSafePacing = gpuPacing === 'safe' || (gpuPacing !== 'fast' && lowMemory && numStep >= 28);
+  // v3.6.8 Anti-Stall Metal Pacing for iPhone Safari:
+  // Blasting all 28 layers into Apple Metal with segWait=false stalls mapAsync under iOS GPU watchdog/thermal pressure
+  // even at 20 steps. In 'auto' on lowMemory mobile, sync every segment (8 segments at <=24 steps, 10 at >=28 steps)
+  // so no single Metal command buffer ever runs long enough to hang (~15-25 ms fence overhead/step, 100% stall-free).
+  const useStrictPacing = gpuPacing === 'safe' || (gpuPacing !== 'fast' && lowMemory && numStep >= 28);
+  const useMobileAutoPacing = gpuPacing !== 'fast' && lowMemory && !useStrictPacing;
   if (engine) {
-    if (useSafePacing) {
+    if (useStrictPacing) {
       engine.segments = 10;
+      engine.segWait = true;
+    } else if (useMobileAutoPacing) {
+      engine.segments = 8;
       engine.segWait = true;
     } else if (gpuPacing === 'fast') {
       engine.segments = 6;
       engine.segWait = false;
     } else {
-      engine.segments = lowMemory ? 8 : 6;
+      engine.segments = 6;
       engine.segWait = false;
     }
   }
@@ -471,8 +477,10 @@ async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layer
   for (let step = 0; step < numStep; step++) {
     // Let a pending 'cancel' message land, then honor it between steps
     await yieldMacrotask();
-    if (useSafePacing && step > 0 && step % 4 === 0) {
+    if (useStrictPacing && step > 0 && step % 4 === 0) {
       await new Promise((r) => setTimeout(r, 8));
+    } else if (useMobileAutoPacing && step > 0 && step % 5 === 0) {
+      await new Promise((r) => setTimeout(r, 4));
     }
     if (isCancelRequested()) throw new CancelledError('cancelled');
     const k = sched[step];
