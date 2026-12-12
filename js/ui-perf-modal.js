@@ -46,21 +46,19 @@ export function createPerfModalController({
     const gpuChk = $('pref-use-webgpu');
     const gpuNote = $('perf-webgpu-note');
     if (gpuChk) {
-      if (isLowMem) {
-        gpuChk.checked = hasWebGpu;
-        gpuChk.disabled = true;
-        if (gpuNote) {
-          gpuNote.textContent = hasWebGpu
-            ? 'WebGPU f16 aktif wajib di iPhone/HP (mode CPU ONNX ~2,4 GB tidak muat di RAM HP). Gunakan Mode Pacing GPU di bawah untuk mengatur stabilitas vs kecepatan.'
-            : 'Browser perangkat ini belum mendukung WebGPU shader-f16. OmniVoice tidak tersedia; gunakan ArboTTS Fast (CPU WASM).';
-        }
-      } else {
-        gpuChk.disabled = !hasWebGpu;
-        gpuChk.checked = hasWebGpu && prefs.useWebGpu !== false;
-        if (gpuNote) {
-          gpuNote.textContent = hasWebGpu
-            ? 'WebGPU nyala. OmniVoice berjalan di GPU; matikan saklar ini bila ingin memaksa fallback ONNX CPU di Desktop. Mengubah saklar melepas model dan memuat ulang saat proses berikutnya.'
-            : 'WebGPU f16 tidak terdeteksi di Desktop ini; OmniVoice otomatis memakai backend ONNX CPU/WebGPU.';
+      // F-02 (Opsi A): WebGPU f16 devices use the dedicated webgpu-f16 package (~1.2 GB) exclusively;
+      // non-f16 Desktop uses ONNX Runtime (~2.4 GB), and lightweight CPU fallback is ArboTTS Fast.
+      gpuChk.checked = hasWebGpu;
+      gpuChk.disabled = true;
+      if (gpuNote) {
+        if (hasWebGpu) {
+          gpuNote.textContent = isLowMem
+            ? 'WebGPU f16 aktif otomatis di iPhone/HP (~1,2 GB). Atur Mode Pacing GPU di bawah untuk stabilitas, atau gunakan ArboTTS Fast untuk mode CPU ringan.'
+            : 'WebGPU f16 aktif otomatis sesuai paket model yang terpasang (~1,2 GB). Untuk inferensi CPU ringan tanpa GPU, gunakan ArboTTS Fast.';
+        } else {
+          gpuNote.textContent = isLowMem
+            ? 'Browser perangkat ini belum mendukung WebGPU shader-f16. OmniVoice tidak tersedia di HP ini; gunakan ArboTTS Fast (CPU WASM).'
+            : 'WebGPU f16 tidak terdeteksi di Desktop ini; OmniVoice otomatis memakai paket ONNX Runtime (WASM/WebGPU).';
         }
       }
     }

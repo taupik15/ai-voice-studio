@@ -373,7 +373,7 @@ async function triggerIndependentDownload(modelId) {
     });
     await refreshAllModelUI();
     await dlPromise;
-    showToast(`${spec.shortName} berhasil diunduh, diverifikasi, dan siap digunakan!`);
+    showToast(`${spec.shortName} berhasil diunduh & siap digunakan!`);
     await refreshAllModelUI();
     return true;
   } catch (err) {
@@ -452,7 +452,13 @@ async function handleVerifyModel(modelId) {
   try {
     const { report, state } = await verifyModel(modelId, { capabilities });
     if (report.verified) {
-      showToast(`${spec.shortName} lolos verifikasi & siap digunakan.`);
+      const files = report.files || [];
+      const allSha = files.length > 0 && files.every((f) => f.integrityStatus === 'sha256_verified');
+      showToast(
+        allSha
+          ? `${spec.shortName} lolos verifikasi SHA-256 & siap digunakan.`
+          : `${spec.shortName} ukuran & struktur valid & siap digunakan.`
+      );
     } else {
       showToast(`${spec.shortName} belum lengkap: ${report.reason || 'Silakan lanjutkan unduhan.'}`);
     }
@@ -2727,11 +2733,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.4';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.5';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.4';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.5';
     }
 
     perfModal?.syncUI();

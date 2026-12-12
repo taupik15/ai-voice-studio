@@ -700,12 +700,12 @@ function validateOrtAssetBytes(fname, buf) {
   }
   const u8 = new Uint8Array(buf);
   if (fname.endsWith('.wasm')) {
-    // Real ORT WASM binaries are >= 512 KB and always begin with the WebAssembly magic header ( asm)
+    // Real ORT WASM binaries are >= 512 KB and always begin with the WebAssembly magic header (0x00 0x61 0x73 0x6d)
     if (u8.byteLength < 512 * 1024) {
       return { ok: false, reason: `ukuran WASM terlalu kecil (${u8.byteLength} bytes)` };
     }
     if (u8[0] !== 0x00 || u8[1] !== 0x61 || u8[2] !== 0x73 || u8[3] !== 0x6d) {
-      return { ok: false, reason: 'header biner WASM tidak valid (bukan \0asm)' };
+      return { ok: false, reason: 'header biner WASM tidak valid (bukan \\0asm)' };
     }
     return { ok: true, bytes: u8.byteLength };
   }
@@ -723,8 +723,8 @@ function validateOrtAssetBytes(fname, buf) {
 function discoverOrtReferences(jsText, ext) {
   if (!jsText) return [];
   const re = ext === 'wasm'
-    ? /ort-wasm[a-zA-Z0-9._-]*\.wasm/g
-    : /ort-wasm[a-zA-Z0-9._-]*\.mjs/g;
+    ? /ort-wasm[a-zA-Z0-9._-]*\.wasm\b/g
+    : /ort-wasm[a-zA-Z0-9._-]*\.mjs\b/g;
   const found = new Set();
   for (const m of jsText.matchAll(re)) {
     const name = m[0];
@@ -898,7 +898,7 @@ async function warmOrtRuntimeSpec(spec, signal = null) {
         for (const wName of discoverOrtReferences(mText, 'wasm')) discoveredWasm.add(wName);
       }
 
-      // C. Fetch & validate all required .wasm binaries (with  asm magic header check)
+      // C. Fetch & validate all required .wasm binaries (with WebAssembly magic header check)
       const reqWasm = [...discoveredWasm];
       if (reqWasm.length === 0) {
         throw new Error(`Tidak ada binary WASM terdeteksi untuk ${spec.entryFile} (v${spec.version})`);
@@ -1056,13 +1056,17 @@ async function runArboDownloadOnly(onProgress) {
       lastError: null,
     });
 
+    const allShaVerified = Object.values(fileIntegrity).length > 0 &&
+      Object.values(fileIntegrity).every((fi) => fi.integrityStatus === 'sha256_verified');
     onProgress?.({
       modelId: spec.id,
       stage: 'done',
       loadedBytes: completedBase,
       totalBytes: completedBase,
       percent: 100,
-      detail: 'ArboTTS terverifikasi & siap digunakan',
+      detail: allShaVerified
+        ? 'ArboTTS terverifikasi SHA-256 & siap digunakan'
+        : 'ArboTTS siap digunakan (ukuran & struktur valid)',
     });
 
     return verified;
@@ -1305,6 +1309,7 @@ export async function updateModel(
     detail: `Mengunduh pembaruan ${spec.shortName} v${spec.version} (v${installedVersion} tetap aktif)...`,
   });
 
+  let inCommitPhase = false;
   try {
     if (modelId === 'arbo-paradee-8m') {
       const controller = new AbortController();
@@ -1407,6 +1412,7 @@ export async function updateModel(
           detail: `Menginstal ArboTTS v${spec.version}...`,
         });
         await beforeActivate?.();
+        inCommitPhase = true;
 
         for (const f of spec.files) {
           const buf = stagedBuffers.get(f.id) || (await idbGet(IDB_FILE_STORE, arboStagingKey(f.id)));
@@ -1436,7 +1442,9 @@ export async function updateModel(
         notifyStateChange(modelId, { status: MODEL_STATUS.READY, updated: true });
         return { ok: true, modelId, oldVersion: installedVersion, newVersion: spec.version };
       } catch (err) {
-        await cleanupArboStaging().catch(() => {});
+        if (!inCommitPhase) {
+          await cleanupArboStaging().catch(() => {});
+        }
         throw err;
       } finally {
         activeArboControllers.delete(modelId);
@@ -1473,6 +1481,7 @@ export async function updateModel(
       detail: `Menginstal ${spec.shortName} v${spec.version}...`,
     });
     await beforeActivate?.();
+    inCommitPhase = true;
 
     await callDownloadWorker(
       {
@@ -1538,6 +1547,15 @@ export async function updateModel(
       updateNotices.set(modelId, {
         state: 'cancelled',
         message: `Update dibatalkan. Model v${installedVersion} tetap tersimpan dan siap digunakan.`,
+        ts: Date.now(),
+      });
+    } else if (inCommitPhase) {
+      // F-06: Commit interrupted mid-replace — do NOT falsely claim old model is guaranteed intact; invalidate verifiedAt
+      await saveModelMeta(modelId, { verifiedAt: null, lastError: classified }).catch(() => {});
+      updateNotices.set(modelId, {
+        state: 'failed',
+        message: `Gagal saat tahap instalasi (${classified.title}): ${classified.message} File sementara dipertahankan; klik "Verifikasi" atau "Unduh Ulang" untuk memulihkan.`,
+        recovery: classified.recovery || 'Klik "Verifikasi" untuk memeriksa kondisi file lokal sebelum digunakan.',
         ts: Date.now(),
       });
     } else {

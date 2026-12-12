@@ -333,13 +333,33 @@ export class EngineManager {
     }
   }
 
-  async assembleWavFromJob({ jobId, chunksMeta, sampleRate = 24000, onProgress = null }) {
+  async assembleWavFromJob({ jobId, chunksMeta, expectedTotalChunks = null, sampleRate = 24000, onProgress = null }) {
     const gains = computeLevelingGains(chunksMeta);
     const res = await this._callExportWorker(
-      { type: 'assemble-wav', jobId, chunksMeta, gains, sampleRate },
+      { type: 'assemble-wav', jobId, chunksMeta, expectedTotalChunks, gains, sampleRate },
       { onProgress }
     );
     return { wavBlob: res.blob, totalSamples: res.totalSamples };
+  }
+
+  _assertContiguousChunks(chunksMeta, totalChunks) {
+    const sorted = [...(chunksMeta || [])].sort((a, b) => (a?.index ?? -1) - (b?.index ?? -1));
+    const unique = [];
+    for (const c of sorted) {
+      if (!c || typeof c.index !== 'number') continue;
+      if (unique.length === 0 || unique[unique.length - 1].index !== c.index) {
+        unique.push(c);
+      }
+    }
+    if (unique.length !== totalChunks) {
+      return { ok: false, unique, missingIndex: unique.findIndex((c, i) => c.index !== i) };
+    }
+    for (let i = 0; i < totalChunks; i++) {
+      if (unique[i].index !== i) {
+        return { ok: false, unique, missingIndex: i };
+      }
+    }
+    return { ok: true, unique, missingIndex: -1 };
   }
 
   async exportMp3FromJob({ jobId, chunksMeta, sampleRate = 24000, meta = {}, onProgress = null }) {
@@ -823,11 +843,26 @@ export class EngineManager {
       if (this.activeSynthesisAbort) {
         throw this._abortError('Dibatalkan oleh pengguna.');
       }
+      // F-01: Verify contiguous chunk completeness 0..totalChunks-1 before assembling final WAV
+      const arboCheck = this._assertContiguousChunks(completedChunks, totalChunks);
+      if (!arboCheck.ok) {
+        if (arboCheck.unique.length > 0) {
+          await saveJobCheckpoint({ ...checkpointBase, completedChunks: arboCheck.unique, status: 'paused' }).catch(() => {});
+        }
+        throw Object.assign(
+          new Error(`Bagian audio belum lengkap (${arboCheck.unique.length}/${totalChunks}). Klik "Lanjutkan Render" untuk melengkapi bagian yang terlewat.`),
+          { code: 'incomplete-chunks', resumable: arboCheck.unique.length > 0 }
+        );
+      }
+      completedChunks.length = 0;
+      completedChunks.push(...arboCheck.unique);
+
       // Assemble streaming WAV in export-worker (keeps main-thread RAM flat!)
       onProgress?.({ stage: 'assembling', percent: 99, detail: 'Menyusun file audio akhir (background worker)...' });
       const { wavBlob, totalSamples } = await this.assembleWavFromJob({
         jobId,
         chunksMeta: completedChunks,
+        expectedTotalChunks: totalChunks,
         sampleRate: 24000,
       });
       if (this.activeSynthesisAbort) {
@@ -1331,8 +1366,9 @@ export class EngineManager {
     this.activeSynthesisAbort = false;
     const resolvedLang = typeof lang === 'string' && lang.trim() ? lang.trim() : null;
 
-    // V3.3: Resolve user performance preferences safely
-    const forceCPU = !this.capabilities.lowMemory && perfPrefs?.useWebGpu === false;
+    // F-02 (Opsi A): Devices with WebGPU shader-f16 download ONLY the webgpu-f16 package (~1.2 GB),
+    // never the Desktop ONNX package (~2.4 GB). Never force CPU ONNX on WebGPU f16 devices (avoids models-gone).
+    const forceCPU = !this.capabilities.canRunOmniVoiceWebGPU && !this.capabilities.lowMemory;
     const gpuPacing = perfPrefs?.gpuPacing || 'auto';
     const isoPref = perfPrefs?.isolatedDecoder || 'auto';
     const canIsolate = !forceCPU && !!this.capabilities.canRunOmniVoiceWebGPU;
@@ -1557,8 +1593,8 @@ export class EngineManager {
         if (this.activeSynthesisAbort) {
           throw Object.assign(new Error('Dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' });
         }
-        // Skip chunks already decoded OR already diffused on a previous interrupted run!
-        if (completedChunkSet.has(i) || completedTokens[i]) continue;
+        // F-01: Skip chunks already decoded, OR already diffused ONLY when pending tokens can be decoded cleanly
+        if (completedChunkSet.has(i) || (canIsolate && completedTokens[i])) continue;
 
         const chunk = items[i];
         const prevChunk = i > 0 ? items[i - 1] : null;
@@ -1689,21 +1725,39 @@ export class EngineManager {
         }
       }
 
-      // Decode all remaining pending tokens in ONE single isolated decoder-worker pass
-      if (useIsolatedMobile) {
+      // F-01: Always decode ANY pending saved tokens regardless of whether isolatedDecoder pref changed between runs!
+      const hasPendingTokens = Object.keys(completedTokens).some((k) => !completedChunkSet.has(Number(k)));
+      if (useIsolatedMobile || (canIsolate && hasPendingTokens)) {
         await decodePendingTokensIsolated();
-        await this.releaseOmniWorkerCleanly(0);
+        if (useIsolatedMobile) {
+          await this.releaseOmniWorkerCleanly(0);
+        }
         this.unload('decoder');
       }
-      completedChunks.sort((a, b) => a.index - b.index);
 
       if (this.activeSynthesisAbort) {
         throw this._abortError('Dibatalkan oleh pengguna.');
       }
+
+      // F-01: Strictly enforce contiguous chunk completeness 0..totalChunks-1 before assembling final WAV
+      const omniCheck = this._assertContiguousChunks(completedChunks, totalChunks);
+      if (!omniCheck.ok) {
+        completedChunks.length = 0;
+        completedChunks.push(...omniCheck.unique);
+        await saveCheckpoint('paused').catch(() => {});
+        throw Object.assign(
+          new Error(`Bagian audio OmniVoice belum lengkap (${omniCheck.unique.length}/${totalChunks}). Klik "Lanjutkan Render" untuk melengkapi bagian yang terlewat.`),
+          { code: 'incomplete-chunks', resumable: true }
+        );
+      }
+      completedChunks.length = 0;
+      completedChunks.push(...omniCheck.unique);
+
       onProgress?.({ stage: 'assembling', percent: 99, detail: 'Menyusun audio WAV akhir (background worker)...' });
       const { wavBlob, totalSamples } = await this.assembleWavFromJob({
         jobId,
         chunksMeta: completedChunks,
+        expectedTotalChunks: totalChunks,
         sampleRate: 24000,
       });
       if (this.activeSynthesisAbort) {
