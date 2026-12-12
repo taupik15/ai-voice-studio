@@ -49,10 +49,12 @@ function load(base, resident, localOnly = false) {
       requiredFeatures: ['shader-f16'],
       requiredLimits: { maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize, maxBufferSize: lim.maxBufferSize },
     });
-    gpuDevice.lost.then((info) => {
-      if (info.reason !== 'destroyed') {
+    const dev = gpuDevice;
+    dev.lost.then((info) => {
+      if (info.reason !== 'destroyed' && dev === gpuDevice) {
         console.warn('[asr] GPU device lost:', info.message);
         engine = null;
+        gpuDevice = null;
         loading = null;
         postMessage({ type: 'error', code: 'gpu-lost', message: `Perangkat GPU terputus saat menjalankan Whisper (${info.message || 'device lost'})` });
       }

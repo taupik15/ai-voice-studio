@@ -1993,8 +1993,8 @@ export function stagingCacheNameFor(modelId) {
   return `${STAGING_CACHE_PREFIX}${modelId}`;
 }
 
-async function copyOpfsFileStreamed(srcHandle, dstDir, dstName) {
-  if (typeof srcHandle.move === 'function') {
+async function copyOpfsFileStreamed(srcHandle, dstDir, dstName, { keepSource = true } = {}) {
+  if (!keepSource && typeof srcHandle.move === 'function') {
     try {
       await srcHandle.move(dstDir, dstName);
       return;
@@ -2038,13 +2038,21 @@ export async function commitStagedDiskFile(stagingId, url) {
   const liveDir = await diskDir(true, null);
   const name = diskName(url);
 
-  const mainHandle = await stDir.getFileHandle(name);
-  await copyOpfsFileStreamed(mainHandle, liveDir, name);
+  // F-06: Invalidate old completion markers FIRST so a mid-copy crash/quota failure
+  // can NEVER be misread as a complete live file by inspectDiskFileReadOnly().
+  for (const suffix of ['.parts', '.subparts']) {
+    try { await liveDir.removeEntry(`${name}${suffix}`); } catch { /* not present */ }
+  }
 
+  // Keep staged source intact until the entire multi-file commit succeeds
+  const mainHandle = await stDir.getFileHandle(name);
+  await copyOpfsFileStreamed(mainHandle, liveDir, name, { keepSource: true });
+
+  // Write .subparts first, then .parts strictly LAST as the completion commit barrier
   for (const suffix of ['.subparts', '.parts']) {
     try {
       const mHandle = await stDir.getFileHandle(`${name}${suffix}`);
-      await copyOpfsFileStreamed(mHandle, liveDir, `${name}${suffix}`);
+      await copyOpfsFileStreamed(mHandle, liveDir, `${name}${suffix}`, { keepSource: true });
     } catch { /* .subparts may be optional */ }
   }
   return true;

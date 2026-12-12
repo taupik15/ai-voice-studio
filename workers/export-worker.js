@@ -403,7 +403,20 @@ async function streamJoinedJobPcm(jobId, chunksMeta, gains, sampleRate, { onPcm,
 /**
  * Assemble a streaming WAV Blob from OPFS/IDB job chunks WITHOUT holding a giant Float32Array in RAM!
  */
-async function buildStreamedWavBlob(jobId, chunksMeta, gains, sampleRate, onProgress, requestId = null) {
+async function buildStreamedWavBlob(jobId, chunksMeta, gains, sampleRate, onProgress, requestId = null, expectedTotalChunks = null) {
+  if (!Array.isArray(chunksMeta) || chunksMeta.length === 0) {
+    throw new Error('Daftar bagian audio kosong — tidak dapat menyusun WAV.');
+  }
+  if (typeof expectedTotalChunks === 'number' && expectedTotalChunks > 0) {
+    if (chunksMeta.length !== expectedTotalChunks) {
+      throw new Error(`Jumlah bagian audio tidak lengkap (${chunksMeta.length}/${expectedTotalChunks}).`);
+    }
+    for (let i = 0; i < expectedTotalChunks; i++) {
+      if (chunksMeta[i]?.index !== i) {
+        throw new Error(`Urutan bagian audio tidak kontigu pada indeks #${i + 1} (ditemukan #${(chunksMeta[i]?.index ?? -1) + 1}).`);
+      }
+    }
+  }
   const blobParts = [null]; // slot 0 reserved for 44-byte WAV header
   const checkCancel = () => checkExportCancelled(requestId);
   const totalSamples = await streamJoinedJobPcm(jobId, chunksMeta, gains, sampleRate, {
@@ -895,7 +908,8 @@ self.onmessage = async (e) => {
         msg.gains,
         msg.sampleRate || 24000,
         (pct) => postMessage({ type: 'progress', requestId, percent: pct, detail: `Menyusun audio WAV (${pct}%)...` }),
-        requestId
+        requestId,
+        msg.expectedTotalChunks ?? null
       );
       postMessage({ type: 'result', requestId, blob, totalSamples });
     } else if (msg.type === 'export-mp3-job') {

@@ -780,7 +780,7 @@ async function handleCommitStagedUpdate({ requestId, modelId, stagedFiles = [], 
     await cleanupStagedModelStorage(modelId);
     postMessage({ type: 'commit-update-complete', requestId, modelId });
   } catch (err) {
-    await cleanupStagedModelStorage(modelId).catch(() => {});
+    // F-06: Keep staged files intact on commit failure so verified files are not lost mid-install
     throw err;
   }
 }
