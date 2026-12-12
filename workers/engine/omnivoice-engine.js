@@ -874,13 +874,16 @@ class Plan {
     }
     const { NH, HD } = this.e.cfg;
     const d = this.e.device;
-    const Ls = this.Ls;
+    // v3.6.8: Compute tight Ls = ceil(L, 4) dynamically instead of pinning to Lmax!
+    // Eliminates ~350-400 empty zero-padded rows on Chunk 1 of multi-chunk scripts (up to 2x faster & prevents iOS Metal stalls).
+    const Ls = ceil(L, 4);
     const Mr = Ls + T;
     const Th = ceil(T, 32);
     const segs = [
       { s0: 0, valid: L, n: ceil(L, PAD) },
       { s0: Ls, valid: T, n: ceil(T, PAD) },
     ];
+    this.Ls = Ls;
     this.L = L;
     this.T = T;
     this.Mr = Mr;
@@ -892,7 +895,7 @@ class Plan {
     for (let r = 0; r < T; r++) { rowmap[r] = L - T + r; rowmap[Th + r] = Ls + r; }
     d.queue.writeBuffer(this.b.rowmap, 0, rowmap);
 
-    // Update uniform slots & dispatch grids in place
+    // Update uniform slots & dispatch grids in place (including dynamic seg.s0 offsets for segment 1)
     const att = this._att, pv = this._pv;
     for (const s of this.steps) {
       const dyn = s.dyn;
@@ -915,13 +918,17 @@ class Plan {
         const seg = segs[dyn.segIdx];
         const tiles = seg.n / att.NT;
         const u = this._slots[s.u];
-        u[0] = seg.n; u[1] = seg.n; u[5] = seg.n / 4; u[11] = (seg.n * seg.n) / 4; u[13] = seg.valid; u[15] = tiles;
+        u[0] = seg.n; u[1] = seg.n; u[5] = seg.n / 4;
+        u[6] = (seg.s0 * HD) / 4; u[7] = seg.s0 / 4;
+        u[11] = (seg.n * seg.n) / 4; u[13] = seg.valid; u[15] = tiles;
         s.grid[0] = tiles; s.grid[1] = seg.n / att.MT; s.grid[2] = NH;
       } else if (dyn.type === 'pv') {
         const seg = segs[dyn.segIdx];
         const tiles = seg.n / att.NT;
         const u = this._slots[s.u];
-        u[0] = seg.n; u[2] = seg.n; u[3] = seg.n / 4; u[9] = (seg.n * seg.n) / 4; u[13] = seg.valid; u[15] = tiles;
+        u[0] = seg.n; u[2] = seg.n; u[3] = seg.n / 4;
+        u[7] = (seg.s0 * HD) / 4; u[8] = (seg.s0 * NH * HD) / 4;
+        u[9] = (seg.n * seg.n) / 4; u[13] = seg.valid; u[15] = tiles;
         s.grid[0] = HD / pv.NT; s.grid[1] = seg.n / pv.MT; s.grid[2] = NH;
       }
     }
@@ -988,9 +995,12 @@ class Plan {
       if (!last && this.e.segWait) await d.queue.onSubmittedWorkDone();
     }
     await p.rb.mapAsync(GPUMapMode.READ, 0, n * 8);
-    const m = p.rb.getMappedRange(0, n * 8);
-    pred.set(new Int32Array(m, 0, n)); scores.set(new Float32Array(m, n * 4, n));
-    p.rb.unmap();
+    try {
+      const m = p.rb.getMappedRange(0, n * 8);
+      pred.set(new Int32Array(m, 0, n)); scores.set(new Float32Array(m, n * 4, n));
+    } finally {
+      try { p.rb.unmap(); } catch { /* ignore */ }
+    }
   }
 
   encode(enc, a = 0, b = this.steps.length) {
