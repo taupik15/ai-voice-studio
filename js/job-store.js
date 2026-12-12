@@ -260,8 +260,24 @@ export async function saveJobCheckpoint(jobRecord) {
   return rec;
 }
 
-export async function getLatestIncompleteJob() {
+export async function getJobRunById(jobId) {
+  if (!jobId) return null;
   try {
+    const db = await openDataDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_JOB_RUNS, 'readonly');
+      const req = tx.objectStore(STORE_JOB_RUNS).get(jobId);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function getLatestIncompleteJob({ excludeIds = null } = {}) {
+  try {
+    const excluded = excludeIds ? new Set(excludeIds) : null;
     const db = await openDataDb();
     const all = await new Promise((resolve) => {
       const tx = db.transaction(STORE_JOB_RUNS, 'readonly');
@@ -271,6 +287,7 @@ export async function getLatestIncompleteJob() {
     });
     const incomplete = all
       .filter((j) => j.status === 'paused' || j.status === 'running')
+      .filter((j) => !excluded || !excluded.has(j.id))
       .filter((j) => {
         const decodedDone = j.completedChunks?.length || 0;
         const tokenDone = Array.isArray(j.completedTokenIndices)
@@ -279,7 +296,8 @@ export async function getLatestIncompleteJob() {
           ? Object.keys(j.completedTokens).length
           : 0;
         const total = j.totalChunks || 0;
-        return total > 0 && (decodedDone > 0 || tokenDone > 0) && decodedDone < total;
+        // F-19: Include decodedDone === total when status is still paused/running (crash during 99% WAV assembly)
+        return total > 0 && (decodedDone > 0 || tokenDone > 0) && decodedDone <= total;
       })
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     return incomplete[0] || null;
@@ -321,9 +339,16 @@ export async function deleteJobData(jobId) {
   } catch { /* ignore */ }
 }
 
-/** Clean up old completed temp jobs (keeps active resumable jobs intact). */
-export async function pruneStaleJobStores(keepJobId = null) {
+/** Clean up old completed temp jobs AND orphan OPFS/IDB job folders (F-19). */
+export async function pruneStaleJobStores(keepJobIds = null) {
   try {
+    const keepSet = new Set(
+      typeof keepJobIds === 'string'
+        ? [keepJobIds]
+        : keepJobIds && typeof keepJobIds[Symbol.iterator] === 'function'
+        ? [...keepJobIds].filter(Boolean)
+        : []
+    );
     const db = await openDataDb();
     const all = await new Promise((resolve) => {
       const tx = db.transaction(STORE_JOB_RUNS, 'readonly');
@@ -332,12 +357,50 @@ export async function pruneStaleJobStores(keepJobId = null) {
       req.onerror = () => resolve([]);
     });
     const now = Date.now();
+    const liveIds = new Set(keepSet);
     for (const j of all) {
-      if (j.id === keepJobId) continue;
+      if (keepSet.has(j.id)) {
+        liveIds.add(j.id);
+        continue;
+      }
       if (j.status === 'done' || now - (j.updatedAt || 0) > 7 * 24 * 3600 * 1000) {
         await deleteJobData(j.id);
+      } else {
+        liveIds.add(j.id);
       }
     }
+
+    // F-19: Sweep orphaned OPFS `studio-jobs/<id>` folders with no live `job_runs` entry
+    if (navigator?.storage?.getDirectory) {
+      try {
+        const root = await navigator.storage.getDirectory();
+        const base = await root.getDirectoryHandle(OPFS_JOBS_DIR, { create: false });
+        const orphanDirs = [];
+        for await (const [name] of base.entries()) {
+          if (!liveIds.has(name)) orphanDirs.push(name);
+        }
+        for (const name of orphanDirs) {
+          await base.removeEntry(name, { recursive: true }).catch(() => {});
+        }
+      } catch { /* studio-jobs dir absent */ }
+    }
+
+    // F-19: Sweep orphaned IndexedDB `job_chunks` & `job_tokens` records whose jobId is no longer live
+    await new Promise((resolve) => {
+      const tx = db.transaction([STORE_JOB_CHUNKS, STORE_JOB_TOKENS], 'readwrite');
+      for (const sName of [STORE_JOB_CHUNKS, STORE_JOB_TOKENS]) {
+        const req = tx.objectStore(sName).openCursor();
+        req.onsuccess = (e) => {
+          const c = e.target.result;
+          if (!c) return;
+          if (c.value?.jobId && !liveIds.has(c.value.jobId)) c.delete();
+          c.continue();
+        };
+      }
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+    });
   } catch { /* ignore */ }
 }
 

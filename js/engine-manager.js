@@ -14,7 +14,7 @@
 
 import { SPEAKERS } from './arbo/dsp.js';
 import { getArboModelData, releaseIdleDownloadWorker, HF_OMNIVOICE_BASE } from './model-manager.js';
-import { chunkText, PAUSE_TAG, DEFAULT_PAUSE_S } from '../vendor/text-chunker.js';
+import { chunkText, PAUSE_TAG, DEFAULT_PAUSE_S } from '../vendor/text-chunker.js';\nimport { SentenceBuffer } from '../vendor/sentence-buffer.js';
 import {
   writeJobChunk,
   writeJobToken,
@@ -103,6 +103,8 @@ export class EngineManager {
 
     this.activeSynthesisAbort = false;
     this.jobSeq = 0;
+    this._activeWatchdogs = new Set(); // F-16: reset active stall timers when iOS wakes tab from suspend
+    this._flushCheckpointFn = null;    // F-16: flush checkpoint on visibilitychange->hidden / pagehide
   }
 
   _setRuntime(modelId, state) {
@@ -232,6 +234,21 @@ export class EngineManager {
     return Object.assign(new Error(message), { name: 'AbortError', code: 'aborted' });
   }
 
+  /** F-16: Reset active stall watchdogs after browser tab wakes from background/sleep so iOS suspend never triggers false timeouts. */
+  notifyPageVisibility(visible) {
+    if (!visible) return;
+    for (const resetFn of this._activeWatchdogs) {
+      try { resetFn(); } catch { /* ignore */ }
+    }
+  }
+
+  /** F-16: Best-effort flush of current job checkpoint before iOS suspends or hides the tab. */
+  async flushActiveCheckpoint() {
+    if (typeof this._flushCheckpointFn === 'function') {
+      try { await this._flushCheckpointFn(); } catch { /* ignore */ }
+    }
+  }
+
   cancelSynthesis() {
     this.activeSynthesisAbort = true;
     // QA-05 Target 1: Immediately terminate & reject OmniVoice if still initializing
@@ -339,7 +356,7 @@ export class EngineManager {
       { type: 'assemble-wav', jobId, chunksMeta, expectedTotalChunks, gains, sampleRate },
       { onProgress }
     );
-    return { wavBlob: res.blob, totalSamples: res.totalSamples };
+    return { wavBlob: res.blob, totalSamples: res.totalSamples, tempWavFile: res.tempExportFile || null };
   }
 
   _assertContiguousChunks(chunksMeta, totalChunks) {
@@ -577,8 +594,16 @@ export class EngineManager {
     const jobId = ++this.jobSeq;
     return new Promise((resolve, reject) => {
       let settled = false;
+      let timer = null;
+      const resetWatchdog = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          finish(reject, Object.assign(new Error('ArboTTS tidak merespons (timeout 60 dtk).'), { code: 'timeout' }));
+        }, 60000);
+      };
       const cleanup = () => {
         clearTimeout(timer);
+        this._activeWatchdogs.delete(resetWatchdog);
         worker.removeEventListener('message', handler);
         worker.removeEventListener('error', onErr);
         this._arboPending.delete(entry);
@@ -594,10 +619,8 @@ export class EngineManager {
         cancel: (err) => finish(reject, err || this._abortError('Proses ArboTTS dibatalkan oleh pengguna.')),
       };
       this._arboPending.add(entry);
-
-      const timer = setTimeout(() => {
-        finish(reject, Object.assign(new Error('ArboTTS tidak merespons (timeout 60 dtk).'), { code: 'timeout' }));
-      }, 60000);
+      this._activeWatchdogs.add(resetWatchdog);
+      resetWatchdog();
       const onErr = (err) => {
         finish(reject, Object.assign(new Error(err?.message || 'ArboTTS worker terhenti'), { code: 'worker-crashed' }));
       };
@@ -738,6 +761,7 @@ export class EngineManager {
 
         const meta = await writeJobChunk(jobId, curIdx, res.pcm16, {
           sampleRate: 24000,
+          pauseBeforeMs: curIdx === 0 ? Math.max(0, rawChunks[0]?.pauseBeforeMs || 0) : 0,
           pauseAfterMs: res.pauseAfterMs,
           crossfadeMs: 0,
           boundary: rawChunks[curIdx]?.boundary || 'sentence',
@@ -789,6 +813,13 @@ export class EngineManager {
       flushChain = next.catch(() => {});
       return next;
     };
+
+    const flushArboCheckpoint = async () => {
+      if (completedChunks.length > 0 && completedChunks.length < totalChunks) {
+        await saveJobCheckpoint({ ...checkpointBase, completedChunks: [...completedChunks], status: 'paused' }).catch(() => {});
+      }
+    };
+    this._flushCheckpointFn = flushArboCheckpoint;
 
     try {
       const workerLoops = workers.map(async (w) => {
@@ -859,13 +890,14 @@ export class EngineManager {
 
       // Assemble streaming WAV in export-worker (keeps main-thread RAM flat!)
       onProgress?.({ stage: 'assembling', percent: 99, detail: 'Menyusun file audio akhir (background worker)...' });
-      const { wavBlob, totalSamples } = await this.assembleWavFromJob({
+      const { wavBlob, totalSamples, tempWavFile } = await this.assembleWavFromJob({
         jobId,
         chunksMeta: completedChunks,
         expectedTotalChunks: totalChunks,
         sampleRate: 24000,
       });
       if (this.activeSynthesisAbort) {
+        if (tempWavFile) this.cleanupExportTemp(tempWavFile).catch(() => {});
         throw this._abortError('Dibatalkan oleh pengguna.');
       }
       const duration = totalSamples / 24000;
@@ -881,6 +913,7 @@ export class EngineManager {
       return {
         jobId,
         wavBlob,
+        tempWavFile: tempWavFile || null,
         peaks,
         duration,
         sampleRate: 24000,
@@ -890,6 +923,7 @@ export class EngineManager {
         backend: workers.length > 1 ? `wasm-simd (${workers.length}x pool)` : 'wasm-simd',
       };
     } finally {
+      if (this._flushCheckpointFn === flushArboCheckpoint) this._flushCheckpointFn = null;
       if (this.capabilities.lowMemory || this.activeSynthesisAbort) {
         this._releaseArboExtraPool();
       } else if (this.arboPool.length > 0) {
@@ -982,14 +1016,6 @@ export class EngineManager {
           if (settled || cancelled || this.omniWorker !== worker) return;
           const msg = e.data;
           if (!msg) return;
-          if (msg.type === 'memory-check' && msg.state === 'start') {
-            worker.postMessage({ type: 'memory-check-go' });
-            return;
-          }
-          if (msg.type === 'memory-check' && msg.ok === false) {
-            settleReject(Object.assign(new Error('Memori GPU perangkat tidak mencukupi untuk OmniVoice (~1.2 GB). Gunakan ArboTTS Fast.'), { code: 'gpu-lost' }));
-            return;
-          }
           if (msg.type === 'plan') {
             if (localOnly && msg.filesToDownload > 0) {
               settleReject(Object.assign(new Error('OmniVoice Pro belum lengkap di penyimpanan lokal. Unduh terlebih dahulu di Model Manager.'), { code: 'models-gone' }));
@@ -1044,7 +1070,6 @@ export class EngineManager {
           forceCPU,
           confirmDownload: false,
           lowMemory: this.capabilities.lowMemory,
-          probeBytes: 0,
           localOnly,
           skipDecoder: resolvedSkipDecoder,
         });
@@ -1074,22 +1099,6 @@ export class EngineManager {
       // Heartbeat-reset stall watchdog (90 s with zero step progress) prevents silent GPU hang (BUG-11)
       let settled = false;
       let stallTimer = null;
-      const cleanup = () => {
-        clearTimeout(stallTimer);
-        worker.removeEventListener('message', handler);
-        if (this._omniActiveReject === cancelActive) {
-          this._omniActiveReject = null;
-        }
-      };
-      const finish = (fn, val) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        fn(val);
-      };
-      const cancelActive = (err) => finish(reject, err || this._abortError('Sintesis OmniVoice dibatalkan oleh pengguna.'));
-      this._omniActiveReject = cancelActive;
-
       const resetWatchdog = () => {
         clearTimeout(stallTimer);
         stallTimer = setTimeout(() => {
@@ -1103,6 +1112,24 @@ export class EngineManager {
           if (this.omniWorker === worker) this.unload('omnivoice');
         }, 90000);
       };
+      const cleanup = () => {
+        clearTimeout(stallTimer);
+        this._activeWatchdogs.delete(resetWatchdog);
+        worker.removeEventListener('message', handler);
+        if (this._omniActiveReject === cancelActive) {
+          this._omniActiveReject = null;
+        }
+      };
+      const finish = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(val);
+      };
+      const cancelActive = (err) => finish(reject, err || this._abortError('Sintesis OmniVoice dibatalkan oleh pengguna.'));
+      this._omniActiveReject = cancelActive;
+      this._activeWatchdogs.add(resetWatchdog);
+
       const handler = (e) => {
         if (settled) return;
         const msg = e.data;
@@ -1135,51 +1162,6 @@ export class EngineManager {
     });
   }
 
-  _omniDecodeBatch(items, onStatus = null) {
-    const worker = this.omniWorker;
-    if (!worker) {
-      return Promise.reject(this._abortError('Worker OmniVoice tidak aktif.'));
-    }
-    const batchId = ++this.jobSeq;
-    const transfers = items.map((it) => it.tokens.buffer);
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const cleanup = () => {
-        worker.removeEventListener('message', handler);
-        if (this._omniActiveReject === cancelActive) {
-          this._omniActiveReject = null;
-        }
-      };
-      const finish = (fn, val) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        fn(val);
-      };
-      const cancelActive = (err) => finish(reject, err || this._abortError('Decode audio dibatalkan oleh pengguna.'));
-      this._omniActiveReject = cancelActive;
-
-      const handler = (e) => {
-        if (settled) return;
-        const msg = e.data;
-        if (!msg) return;
-        if (msg.type === 'progress' && msg.stage === 'decoding') {
-          onStatus?.(msg.detail);
-          return;
-        }
-        if (msg.type === 'error' && msg.code === 'gpu-lost') {
-          finish(reject, Object.assign(new Error(msg.message), { code: 'gpu-lost' }));
-          return;
-        }
-        if (msg.batchId !== batchId) return;
-        if (msg.type === 'batch-decoded') finish(resolve, msg.items);
-        else finish(reject, Object.assign(new Error(msg.message || 'Batch decode gagal'), { code: msg.code }));
-      };
-      worker.addEventListener('message', handler);
-      worker.postMessage({ type: 'decode-batch', batchId, items }, transfers);
-    });
-  }
-
   /**
    * V3.1 Isolated Mobile AudioDecoder: runs in its own short-lived worker AFTER tts-worker
    * has terminated (0 MB main model VRAM), decodes all tokens in batch, then terminates cleanly!
@@ -1198,21 +1180,23 @@ export class EngineManager {
       return await new Promise((resolve, reject) => {
         let settled = false;
         let stallTimer = null;
-        const finish = (fn, val) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(stallTimer);
-          if (this._decoderReject === cancelRej) this._decoderReject = null;
-          fn(val);
-        };
-        const cancelRej = (err) => finish(reject, err);
-        this._decoderReject = cancelRej;
         const resetWatchdog = () => {
           clearTimeout(stallTimer);
           stallTimer = setTimeout(() => {
             finish(reject, Object.assign(new Error('AudioDecoder terisolasi tidak merespons (timeout 180 dtk).'), { code: 'timeout' }));
           }, 180000);
         };
+        const finish = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(stallTimer);
+          this._activeWatchdogs.delete(resetWatchdog);
+          if (this._decoderReject === cancelRej) this._decoderReject = null;
+          fn(val);
+        };
+        const cancelRej = (err) => finish(reject, err);
+        this._decoderReject = cancelRej;
+        this._activeWatchdogs.add(resetWatchdog);
         resetWatchdog();
         worker.onerror = (err) =>
           finish(reject, Object.assign(new Error(err?.message || 'Decoder worker error'), { code: 'worker-crashed' }));
@@ -1523,6 +1507,7 @@ export class EngineManager {
       const { gapMs, crossfadeMs } = computeJoinMeta(items[chunkIndex]);
       const meta = await writeJobChunk(jobId, chunkIndex, pcm16, {
         sampleRate,
+        pauseBeforeMs: chunkIndex === 0 ? Math.max(0, Math.round((items[0]?.pauseBefore || 0) * 1000)) : 0,
         pauseAfterMs: gapMs,
         crossfadeMs,
         boundary: items[chunkIndex]?.boundary || 'sentence',
@@ -1583,6 +1568,14 @@ export class EngineManager {
       }
       await saveCheckpoint('running');
     };
+
+    const flushOmniCheckpoint = async () => {
+      const hasProgress = completedChunks.length > 0 || Object.keys(completedTokens).length > 0;
+      if (hasProgress && completedChunks.length < totalChunks) {
+        await saveCheckpoint('paused').catch(() => {});
+      }
+    };
+    this._flushCheckpointFn = flushOmniCheckpoint;
 
     try {
       let diffusedThisWave = 0;
@@ -1754,13 +1747,14 @@ export class EngineManager {
       completedChunks.push(...omniCheck.unique);
 
       onProgress?.({ stage: 'assembling', percent: 99, detail: 'Menyusun audio WAV akhir (background worker)...' });
-      const { wavBlob, totalSamples } = await this.assembleWavFromJob({
+      const { wavBlob, totalSamples, tempWavFile } = await this.assembleWavFromJob({
         jobId,
         chunksMeta: completedChunks,
         expectedTotalChunks: totalChunks,
         sampleRate: 24000,
       });
       if (this.activeSynthesisAbort) {
+        if (tempWavFile) this.cleanupExportTemp(tempWavFile).catch(() => {});
         throw this._abortError('Dibatalkan oleh pengguna.');
       }
       const duration = totalSamples / 24000;
@@ -1788,6 +1782,7 @@ export class EngineManager {
       return {
         jobId,
         wavBlob,
+        tempWavFile: tempWavFile || null,
         peaks,
         duration,
         sampleRate: 24000,
@@ -1808,6 +1803,8 @@ export class EngineManager {
         err.resumable = true;
       }
       throw err;
+    } finally {
+      if (this._flushCheckpointFn === flushOmniCheckpoint) this._flushCheckpointFn = null;
     }
   }
 
@@ -2027,14 +2024,17 @@ export class EngineManager {
  * while respecting [pause] or [pause 1.5s] tags and double newlines.
  */
 function splitArboText(raw) {
-  const cleaned = raw.trim();
+  const cleaned = String(raw || '').trim();
   if (!cleaned) return [];
 
-  const paragraphs = cleaned.split(/\n{2,}/);
+  // F-09 + P2-F07: Use abbreviation/decimal-aware SentenceBuffer (respects "3.5", "Dr.", "dll.",
+  // and breaks >220 char clauses without punctuation cleanly at commas/spaces) + leading [pause].
+  const paragraphs = cleaned.split(/\r?\n\s*\r?\n+/);
   const chunks = [];
+  let leadPauseMs = 0;
 
   for (let p = 0; p < paragraphs.length; p++) {
-    const para = paragraphs[p].trim();
+    const para = paragraphs[p].replace(/\s*[\r\n]+\s*/g, ' ').trim();
     if (!para) continue;
 
     const segs = [];
@@ -2052,20 +2052,33 @@ function splitArboText(raw) {
 
     for (const [part, pauseAfterMs] of segs) {
       if (!part) {
-        if (pauseAfterMs !== null && chunks.length > 0) {
-          chunks[chunks.length - 1].pauseMs = (chunks[chunks.length - 1].pauseMs || 0) + pauseAfterMs;
+        if (pauseAfterMs !== null) {
+          if (chunks.length > 0) {
+            chunks[chunks.length - 1].pauseMs = (chunks[chunks.length - 1].pauseMs || 0) + pauseAfterMs;
+          } else {
+            leadPauseMs += pauseAfterMs;
+          }
         }
         continue;
       }
 
-      const sentences = part.match(/[^.!?]+[.!?]*\s*/g) || [part];
+      const units = [];
+      const sb = new SentenceBuffer({
+        minChars: 12,
+        maxChars: 210,
+        onSentence: (text) => { if (text) units.push(text); },
+      });
+      sb.addText(part + ' ');
+      sb.flush();
+
       let buf = '';
-      for (const s of sentences) {
-        if ((buf + s).length > 220 && buf.trim()) {
+      for (const s of units) {
+        const candidate = buf ? `${buf} ${s}` : s;
+        if (candidate.length > 220 && buf) {
           chunks.push({ text: buf.trim(), pauseMs: null });
           buf = s;
         } else {
-          buf += s;
+          buf = candidate;
         }
       }
       if (buf.trim()) chunks.push({ text: buf.trim(), pauseMs: null });
@@ -2082,5 +2095,8 @@ function splitArboText(raw) {
     }
   }
 
+  if (chunks.length > 0 && leadPauseMs > 0) {
+    chunks[0].pauseBeforeMs = leadPauseMs;
+  }
   return chunks;
 }

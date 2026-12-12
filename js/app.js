@@ -60,6 +60,7 @@ import { createPerfModalController } from './ui-perf-modal.js';
 import { createVoicesController } from './ui-voices.js';
 import {
   readJobChunk,
+  getJobRunById,
   getLatestIncompleteJob,
   deleteJobData,
   pruneStaleJobStores,
@@ -846,8 +847,10 @@ function buildCurrentJobSpec(overrides = {}) {
     speakerId = sel.builtIn.id;
   }
 
+  const jobId = overrides.resumeJob?.id || `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   return {
-    id: overrides.resumeJob?.id || `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: jobId,
+    checkpointJobId: jobId,
     text,
     engine,
     lang,
@@ -913,8 +916,10 @@ async function executeJob(job, { autoPlay = true } = {}) {
   };
 
   let result;
+  const stableJobId = job.checkpointJobId || job.id;
   if (job.engine === 'arbo') {
     result = await engineManager.synthesizeArbo({
+      jobId: stableJobId,
       title: job.title,
       text: job.text,
       lang: job.lang,
@@ -929,6 +934,7 @@ async function executeJob(job, { autoPlay = true } = {}) {
     });
   } else {
     result = await engineManager.synthesizeOmniVoice({
+      jobId: stableJobId,
       title: job.title,
       text: job.text,
       lang: job.lang,
@@ -993,12 +999,14 @@ async function executeJob(job, { autoPlay = true } = {}) {
     jobId: result.jobId,
     chunksMeta: result.chunksMeta,
     wavBlob: result.wavBlob,
+    tempWavFile: result.tempWavFile || null,
     latencyMs: result.latencyMs,
     voiceCapture: result.voiceCapture || null,
     autoPlay,
   });
   await refreshResumableJobBanner();
-  pruneStaleJobStores(result.jobId).catch(() => {});
+  const keepIds = [result.jobId, ...productionQueue.map((q) => q.checkpointJobId || q.id)];
+  pruneStaleJobStores(keepIds).catch(() => {});
   // Lightweight UI badge update only — never wake up model-download-worker right after heavy TTS!
   updateEngineStatusUI();
   updateActiveRamBadge();
@@ -1038,8 +1046,16 @@ async function handleGenerate(overrides = {}) {
     streamPlayer?.stop();
     $('stream-play-row')?.classList.add('hidden');
     const info = classifyModelError(err);
+    if (info.code === 'gpu-lost') {
+      engineManager.unload('omnivoice');
+      updateEngineStatusUI();
+      updateActiveRamBadge();
+    }
     if (info.code !== 'aborted') {
-      showErrorBox('tts-error-box', `${info.title}: ${info.message}`, info.recovery);
+      const recovery = info.code === 'gpu-lost' && err?.resumable
+        ? 'Progres tersimpan. Klik "Lanjutkan Render" di atas untuk melanjutkan tanpa mengulang dari awal, atau pilih Mode Pacing Ketat di Pengaturan Performa.'
+        : info.recovery;
+      showErrorBox('tts-error-box', `${info.title}: ${info.message}`, recovery);
     }
     notifyRenderComplete({ ok: false, enabled: !!prefs.notifyComplete, label: info.title });
     showToast(info.title);
@@ -1125,15 +1141,25 @@ async function runProductionQueue() {
         break;
       }
 
+      job.checkpointJobId = job.checkpointJobId || job.id;
       job.status = 'running';
       renderQueue();
       try {
-        await executeJob(job, { autoPlay: false });
+        // F-04: Resume from saved checkpoint if this queued job was previously interrupted/stopped
+        const savedCp = await getJobRunById(job.checkpointJobId);
+        const canResumeCp = savedCp && (savedCp.status === 'paused' || savedCp.status === 'running') &&
+          ((savedCp.completedChunks?.length || 0) > 0 || (savedCp.completedTokenIndices?.length || 0) > 0);
+        await executeJob(canResumeCp ? { ...job, resumeJob: savedCp } : job, { autoPlay: false });
         job.status = 'done';
         await deleteQueueJob(job.id).catch(() => {});
         completed++;
       } catch (err) {
         const info = classifyModelError(err);
+        if (info.code === 'gpu-lost') {
+          engineManager.unload('omnivoice');
+          updateEngineStatusUI();
+          updateActiveRamBadge();
+        }
         if (info.code === 'aborted' || engineManager.activeSynthesisAbort) {
           wasAborted = true;
           job.status = 'pending';
@@ -1187,6 +1213,7 @@ function loadAudioIntoPlayer({
   pcm = null,
   pcm16 = null,
   wavBlob = null,
+  tempWavFile = null,
   jobId = null,
   chunksMeta = null,
   sampleRate = 24000,
@@ -1199,6 +1226,9 @@ function loadAudioIntoPlayer({
   autoPlay = true,
 }) {
   if (currentAudio?.wavUrl) URL.revokeObjectURL(currentAudio.wavUrl);
+  if (currentAudio?.tempWavFile && currentAudio.tempWavFile !== tempWavFile) {
+    engineManager?.cleanupExportTemp(currentAudio.tempWavFile).catch(() => {});
+  }
   let finalWav = wavBlob;
   if (!finalWav && pcm) {
     finalWav = encodeWav(pcm, sampleRate);
@@ -1213,7 +1243,7 @@ function loadAudioIntoPlayer({
   const finalPeaks = peaks || (pcm ? computeWaveformPeaks(pcm, 72) : new Float32Array(72).fill(0.35));
   const dur = duration || Math.max(0.1, (finalWav.size - 44) / (sampleRate * 2));
 
-  currentAudio = { jobId, chunksMeta, pcm16, sampleRate, wavBlob: finalWav, wavUrl, peaks: finalPeaks, title, duration: dur, engine, voiceCapture, voiceLocked: false };
+  currentAudio = { jobId, chunksMeta, pcm16, sampleRate, wavBlob: finalWav, tempWavFile: tempWavFile || null, wavUrl, peaks: finalPeaks, title, duration: dur, engine, voiceCapture, voiceLocked: false };
 
   const lockBtn = $('btn-lock-voice');
   if (lockBtn) {
@@ -1242,7 +1272,9 @@ function loadAudioIntoPlayer({
 async function refreshResumableJobBanner() {
   const banner = $('resume-job-banner');
   if (!banner) return;
-  pendingResumableJob = await getLatestIncompleteJob();
+  // F-04: Never duplicate an interrupted Queue item in the standalone Resume banner
+  const queueJobIds = productionQueue.filter((q) => q.status !== 'done').map((q) => q.checkpointJobId || q.id);
+  pendingResumableJob = await getLatestIncompleteJob({ excludeIds: queueJobIds });
   if (!pendingResumableJob) {
     banner.classList.add('hidden');
     banner.innerHTML = '';
@@ -2127,12 +2159,18 @@ async function init() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       restoreDocumentTitle();
+      engineManager.notifyPageVisibility(true);
       const q = getDownloadQueueState();
       if (isGenerating || isCloningBusy || q.active.length > 0 || q.queued.length > 0) {
         acquireDownloadWakeLock();
       }
       refreshAllModelUI().catch(() => {});
+    } else if (document.visibilityState === 'hidden') {
+      engineManager.flushActiveCheckpoint();
     }
+  });
+  window.addEventListener('pagehide', () => {
+    engineManager.flushActiveCheckpoint();
   });
 
   selectEngine('arbo');
@@ -2260,9 +2298,14 @@ async function init() {
   });
   $('btn-run-queue').addEventListener('click', runProductionQueue);
   $('btn-clear-queue').addEventListener('click', async () => {
+    const removed = productionQueue.filter((j) => j.status !== 'running');
     productionQueue = productionQueue.filter((j) => j.status === 'running');
     await clearQueueJobs(productionQueue.map((j) => j.id)).catch(() => {});
+    for (const r of removed) {
+      await deleteJobData(r.checkpointJobId || r.id).catch(() => {});
+    }
     renderQueue();
+    await refreshResumableJobBanner();
   });
   const queueListEl = $('queue-list');
   if (queueListEl && !queueListEl.dataset.delegatedBound) {
@@ -2272,9 +2315,12 @@ async function init() {
       if (!btn || !queueListEl.contains(btn)) return;
       const delId = btn.getAttribute('data-qdel');
       if (delId) {
+        const target = productionQueue.find((j) => j.id === delId);
         productionQueue = productionQueue.filter((j) => j.id !== delId);
         await deleteQueueJob(delId).catch(() => {});
+        if (target) await deleteJobData(target.checkpointJobId || target.id).catch(() => {});
         renderQueue();
+        await refreshResumableJobBanner();
       }
     });
   }
@@ -2733,11 +2779,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.5';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.6';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.5';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.6';
     }
 
     perfModal?.syncUI();
@@ -2745,7 +2791,7 @@ async function init() {
     engineManager.cleanupExportTemp(null).catch(() => {});
     await refreshAllModelUI();
     await refreshResumableJobBanner();
-    pruneStaleJobStores().catch(() => {});
+    pruneStaleJobStores(productionQueue.map((q) => q.checkpointJobId || q.id)).catch(() => {});
     selectEngine(activeEngine);
     renderQueue();
     renderVoiceStudioAndLibrary();

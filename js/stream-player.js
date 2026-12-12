@@ -28,7 +28,9 @@ export class StreamAudioPlayer {
     this.finishedStream = false;
     this.totalBufferedSec = 0;
     this._scheduling = false;
+    this._rescheduleWanted = false;
     this._sessionGen = 0;
+    this.failedChunks = 0;
   }
 
   reset(sampleRate = 24000) {
@@ -39,6 +41,8 @@ export class StreamAudioPlayer {
     this.lastCompletedIndex = -1;
     this.totalBufferedSec = 0;
     this.finishedStream = false;
+    this.failedChunks = 0;
+    this._rescheduleWanted = false;
     this._emit();
   }
 
@@ -97,6 +101,7 @@ export class StreamAudioPlayer {
 
     if (this.nextIndexToSchedule >= this.items.length && this.activeSources.size === 0) {
       this.nextIndexToSchedule = 0;
+      this.lastCompletedIndex = -1;
     }
 
     this.playing = true;
@@ -139,8 +144,15 @@ export class StreamAudioPlayer {
   }
 
   async _scheduleAvailable() {
-    if (this._scheduling || !this.playing || !this.ctx) return;
+    if (!this.playing || !this.ctx) return;
+    // F-20: If pause()->play() happened while a prior loadChunk await was still unwinding,
+    // queue an immediate re-run in finally instead of silently dropping playback!
+    if (this._scheduling) {
+      this._rescheduleWanted = true;
+      return;
+    }
     this._scheduling = true;
+    this._rescheduleWanted = false;
     const gen = this._sessionGen;
 
     try {
@@ -156,12 +168,23 @@ export class StreamAudioPlayer {
         let pcm16 = item.pcm16;
         if (!pcm16 && this.loadChunk && item.jobId != null) {
           pcm16 = await this.loadChunk(item.jobId, item.chunkIndex, item.storage).catch(() => null);
+          if ((!pcm16 || pcm16.length === 0) && this.playing && gen === this._sessionGen) {
+            await new Promise((r) => setTimeout(r, 60));
+            if (this.playing && gen === this._sessionGen) {
+              pcm16 = await this.loadChunk(item.jobId, item.chunkIndex, item.storage).catch(() => null);
+            }
+          }
         }
         // Release inline reference immediately once copied into AudioBuffer
         item.pcm16 = null;
 
         if (!this.playing || !this.ctx || gen !== this._sessionGen) break;
-        if (!pcm16 || pcm16.length === 0) continue;
+        if (!pcm16 || pcm16.length === 0) {
+          this.failedChunks++;
+          console.warn(`[StreamAudioPlayer] Chunk #${item.chunkIndex} gagal dimuat untuk live preview.`);
+          this._emit();
+          continue;
+        }
 
         const buf = this.ctx.createBuffer(1, pcm16.length, this.sampleRate);
         const ch = buf.getChannelData(0);
@@ -219,6 +242,10 @@ export class StreamAudioPlayer {
       }
     } finally {
       this._scheduling = false;
+      if (this._rescheduleWanted && this.playing && this.ctx) {
+        this._rescheduleWanted = false;
+        this._scheduleAvailable();
+      }
     }
   }
 
@@ -229,6 +256,7 @@ export class StreamAudioPlayer {
         bufferedChunks: this.items.length,
         bufferedSec: this.totalBufferedSec,
         finished: this.finishedStream,
+        failedChunks: this.failedChunks,
       });
     } catch { /* ignore */ }
   }

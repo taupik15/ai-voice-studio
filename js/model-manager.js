@@ -75,13 +75,22 @@ async function idbPut(storeName, key, value) {
   const db = await openDb();
   return await new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).put(value, key);
-    tx.oncomplete = () => resolve(true);
-    tx.onerror = () => {
-      const err = tx.error || new Error('Gagal menulis ke IndexedDB');
+    let settled = false;
+    const fail = (fallbackMsg) => {
+      if (settled) return;
+      settled = true;
+      const err = tx.error || Object.assign(new Error(fallbackMsg), { name: 'QuotaExceededError' });
       if (err.name === 'QuotaExceededError') err.code = 'disk-full';
       reject(err);
     };
+    tx.objectStore(storeName).put(value, key);
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      resolve(true);
+    };
+    tx.onerror = () => fail('Gagal menulis ke IndexedDB');
+    tx.onabort = () => fail('Transaksi IndexedDB dibatalkan (kuota penyimpanan penuh)');
   });
 }
 

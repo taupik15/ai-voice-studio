@@ -65,15 +65,31 @@ export function txRun(storeName, mode, fn) {
       new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, mode);
         const store = tx.objectStore(storeName);
+        let settled = false;
+        const done = (ok, val) => {
+          if (settled) return;
+          settled = true;
+          ok ? resolve(val) : reject(val);
+        };
         let result;
         try {
           result = fn(store);
         } catch (err) {
-          reject(err);
+          done(false, err);
           return;
         }
-        tx.oncomplete = () => resolve(result?.result ?? result);
-        tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed'));
+        tx.oncomplete = () => done(true, result?.result ?? result);
+        tx.onerror = () => {
+          const err = tx.error || new Error('IndexedDB transaction failed');
+          if (err.name === 'QuotaExceededError') err.code = 'disk-full';
+          done(false, err);
+        };
+        // F-18: Handle transaction abort (e.g. QuotaExceededError on commit) so Promises never hang
+        tx.onabort = () => {
+          const err = tx.error || Object.assign(new Error('Transaksi penyimpanan dibatalkan (kuota penuh)'), { name: 'QuotaExceededError' });
+          if (err.name === 'QuotaExceededError') err.code = 'disk-full';
+          done(false, err);
+        };
       })
   );
 }
@@ -202,11 +218,24 @@ export function parseImportedVoiceProfiles(jsonText) {
     if (item.refInfo && typeof item.refInfo === 'object' && typeof item.refInfo.pitch === 'number') {
       profile.refInfo = { key: String(item.refInfo.key || ''), pitch: item.refInfo.pitch };
     }
+    // F-12: Strictly validate refTokens shape (multiple of 8 codebooks) and token ID range [0, 1024]
+    const validateRefTokens = (arr) => {
+      if (!arr || arr.length < 8 || arr.length % 8 !== 0 || arr.length > 8 * 2000) return null;
+      const out = arr instanceof Int32Array ? new Int32Array(arr.length) : new Int32Array(arr.length);
+      for (let i = 0; i < arr.length; i++) {
+        const v = Number(arr[i]);
+        if (!Number.isInteger(v) || v < 0 || v > 1024) return null;
+        out[i] = v;
+      }
+      return out;
+    };
     if (typeof item.refTokensB64 === 'string' && item.refTokensB64.length > 0) {
       const decoded = base64ToInt32(item.refTokensB64);
-      if (decoded && decoded.length >= 8) profile.refTokens = decoded;
+      const checked = validateRefTokens(decoded);
+      if (checked) profile.refTokens = checked;
     } else if (Array.isArray(item.refTokens) && item.refTokens.length >= 8) {
-      profile.refTokens = Int32Array.from(item.refTokens, Number);
+      const checked = validateRefTokens(item.refTokens);
+      if (checked) profile.refTokens = checked;
     }
     if (kind === 'neural-clone' && !profile.refTokens) continue;
     valid.push(profile);
