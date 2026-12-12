@@ -720,30 +720,39 @@ export class AudioEncoder {
   async submit(P) {
     const d = this.device;
     const ub = d.createBuffer({ size: Math.max(1, P.steps.length) * UNI, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const all = new Int32Array(P.steps.length * UNI / 4);
-    P.steps.forEach((s, k) => all.set(s.u.map((x) => x | 0), k * UNI / 4));
-    d.queue.writeBuffer(ub, 0, all);
-    const enc = d.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    P.steps.forEach((s, k) => {
-      const bg = d.createBindGroup({ layout: s.pipe.getBindGroupLayout(0), entries: [
-        { binding: 0, resource: { buffer: ub, offset: k * UNI, size: 64 } },
-        ...s.buffers.map((buffer, i) => ({ binding: i + 1, resource: { buffer } })),
-      ] });
-      pass.setPipeline(s.pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(...s.grid);
-    });
-    pass.end();
-    d.queue.submit([enc.finish()]);
-    await d.queue.onSubmittedWorkDone();
-    ub.destroy();
+    try {
+      const all = new Int32Array(P.steps.length * UNI / 4);
+      P.steps.forEach((s, k) => all.set(s.u.map((x) => x | 0), k * UNI / 4));
+      d.queue.writeBuffer(ub, 0, all);
+      const enc = d.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      P.steps.forEach((s, k) => {
+        const bg = d.createBindGroup({ layout: s.pipe.getBindGroupLayout(0), entries: [
+          { binding: 0, resource: { buffer: ub, offset: k * UNI, size: 64 } },
+          ...s.buffers.map((buffer, i) => ({ binding: i + 1, resource: { buffer } })),
+        ] });
+        pass.setPipeline(s.pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(...s.grid);
+      });
+      pass.end();
+      d.queue.submit([enc.finish()]);
+      await d.queue.onSubmittedWorkDone();
+    } finally {
+      try { ub.destroy(); } catch { /* ignore */ }
+    }
   }
 
   async read(buf, floats) {
     const d = this.device, rb = d.createBuffer({ size: floats * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const enc = d.createCommandEncoder(); enc.copyBufferToBuffer(buf, 0, rb, 0, floats * 4); d.queue.submit([enc.finish()]);
-    await rb.mapAsync(GPUMapMode.READ);
-    const out = new Float32Array(rb.getMappedRange().slice(0)); rb.unmap(); rb.destroy();
-    return out;
+    let mapped = false;
+    try {
+      const enc = d.createCommandEncoder(); enc.copyBufferToBuffer(buf, 0, rb, 0, floats * 4); d.queue.submit([enc.finish()]);
+      await rb.mapAsync(GPUMapMode.READ);
+      mapped = true;
+      return new Float32Array(rb.getMappedRange().slice(0));
+    } finally {
+      if (mapped) try { rb.unmap(); } catch { /* ignore */ }
+      try { rb.destroy(); } catch { /* ignore */ }
+    }
   }
 
   destroy() { for (const b of Object.values(this.w)) b.destroy(); this.w = {}; this.zeros.destroy(); }

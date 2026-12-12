@@ -209,7 +209,7 @@ export class AudioDecoder {
    * decodes all items in `batch` ([{ codes: Int32Array, T: number }]),
    * and releases weights ONCE when non-resident — cutting OPFS & GPU upload I/O by 75–85%!
    */
-  async decodeBatch(batch, onItem = null) {
+  async decodeBatch(batch, onItem = null, { retainResults = !onItem } = {}) {
     if (!batch || batch.length === 0) return [];
     await this.loadWeights();
     const { hop } = this.cfg;
@@ -233,8 +233,8 @@ export class AudioDecoder {
           }
         }
         if (!this.resident) this.releasePlans();
-        results.push(pcm);
         if (onItem) await onItem(idx, pcm);
+        if (retainResults) results.push(pcm);
       }
       return results;
     } finally {

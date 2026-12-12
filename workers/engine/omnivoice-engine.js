@@ -544,11 +544,15 @@ export class OmniVoiceEngine {
     await Promise.all([
       ...LIN_KINDS.map(async (k) => {
         const pool = this.skipTune ? mobileLinPref(k) : LIN_CANDIDATES;
-        this.lin[k] = await this.linPipe(k, pool.find((c) => this.linOk(k, c)));
+        const chosen = pool.find((c) => this.linOk(k, c));
+        if (!chosen) throw new Error(`WebGPU device limits tidak mencukupi untuk tile linear "${k}".`);
+        this.lin[k] = await this.linPipe(k, chosen);
       }),
       ...ATT_KINDS.map(async (k) => {
         const pool = this.skipTune ? mobileAttPref[k] : ATT_CANDIDATES[k];
-        this.att[k] = await this.attPipe(k, pool.find((c) => this.attOk(k, c)));
+        const chosen = pool.find((c) => this.attOk(k, c));
+        if (!chosen) throw new Error(`WebGPU device limits tidak mencukupi untuk tile attention "${k}".`);
+        this.att[k] = await this.attPipe(k, chosen);
       }),
     ]);
   }
@@ -605,80 +609,89 @@ export class OmniVoiceEngine {
     // attention: Q [NH][M][HD], Kt [NKV][HD][M] (also stands in for V), scores, stats (NT ≥ 32)
     const Q = mk(NH * M * HD * 4), Kt = mk(NKV * HD * M * 4), S = mk(NH * n * n * 4), ST = mk(NH * n * (n / 32) * 8);
     const runs = [];
-    const add = (kind, lp, buffers, u, grid) => {
-      const ub = d.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-      d.queue.writeBuffer(ub, 0, new Uint32Array(u));
-      const bg = d.createBindGroup({ layout: lp.pipe.getBindGroupLayout(0), entries: [ub, ...buffers].map((b, binding) => ({ binding, resource: res0(b) })) });
-      runs.push({ kind, lp, bg, grid, ub });
-    };
-    LIN_KINDS.forEach((kind, ki) => {
-      const [real, N, K] = shapes[kind];
-      const w = this.linWeight(kind);
-      for (const lp of lps[ki]) {
-        const { MT, NT } = dims(lp.cfg);
-        const rows = ceil(real, MT);
-        if (N % NT || K % lp.cfg.KT) continue;
-        add(kind, lp, [A, this.w[w], C, ...(this.w[`${w}.s`] ? [this.w[`${w}.s`]] : [])],
-          [rows, N, K, K / 4, N / 4, kind === 'gate_up' ? FF / 4 : N / 4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0], [N / NT, rows / MT, 1]);
-      }
-    });
-    const scale = new Uint32Array(new Float32Array([1 / Math.sqrt(HD)]).buffer)[0];
-    ATT_KINDS.forEach((kind, ki) => {
-      for (const lp of aps[ki]) {
-        const { MT, NT } = dims(lp.cfg);
-        if (kind === 'score') {
-          if (PAD % MT || PAD % NT || HD % lp.cfg.KT) continue;
-          add(kind, lp, [Q, Kt, S, ST], [n, n, HD, HD / 4, M / 4, n / 4, 0, 0, 0, M * HD / 4, HD * M / 4, n * n / 4, NH / NKV, n, scale, n / NT],
-            [n / NT, n / MT, NH]);
-        } else {
-          if (PAD % MT || HD % NT || PAD % lp.cfg.KT) continue;
-          add(kind, lp, [S, Kt, A, ST], [n, HD, n, n / 4, HD / 4, NH * HD / 4, 0, 0, 0, n * n / 4, M * HD / 4, HD / 4, NH / NKV, n, 0, n / PAD],
-            [HD / NT, n / MT, NH]);
+    const best = {}, report = {};
+    try {
+      const add = (kind, lp, buffers, u, grid) => {
+        const ub = d.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        d.queue.writeBuffer(ub, 0, new Uint32Array(u));
+        const bg = d.createBindGroup({ layout: lp.pipe.getBindGroupLayout(0), entries: [ub, ...buffers].map((b, binding) => ({ binding, resource: res0(b) })) });
+        runs.push({ kind, lp, bg, grid, ub });
+      };
+      LIN_KINDS.forEach((kind, ki) => {
+        const [real, N, K] = shapes[kind];
+        const w = this.linWeight(kind);
+        for (const lp of lps[ki]) {
+          const { MT, NT } = dims(lp.cfg);
+          const rows = ceil(real, MT);
+          if (N % NT || K % lp.cfg.KT) continue;
+          add(kind, lp, [A, this.w[w], C, ...(this.w[`${w}.s`] ? [this.w[`${w}.s`]] : [])],
+            [rows, N, K, K / 4, N / 4, kind === 'gate_up' ? FF / 4 : N / 4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0], [N / NT, rows / MT, 1]);
+        }
+      });
+      const scale = new Uint32Array(new Float32Array([1 / Math.sqrt(HD)]).buffer)[0];
+      ATT_KINDS.forEach((kind, ki) => {
+        for (const lp of aps[ki]) {
+          const { MT, NT } = dims(lp.cfg);
+          if (kind === 'score') {
+            if (PAD % MT || PAD % NT || HD % lp.cfg.KT) continue;
+            add(kind, lp, [Q, Kt, S, ST], [n, n, HD, HD / 4, M / 4, n / 4, 0, 0, 0, M * HD / 4, HD * M / 4, n * n / 4, NH / NKV, n, scale, n / NT],
+              [n / NT, n / MT, NH]);
+          } else {
+            if (PAD % MT || HD % NT || PAD % lp.cfg.KT) continue;
+            add(kind, lp, [S, Kt, A, ST], [n, HD, n, n / 4, HD / 4, NH * HD / 4, 0, 0, 0, n * n / 4, M * HD / 4, HD / 4, NH / NKV, n, 0, n / PAD],
+              [HD / NT, n / MT, NH]);
+          }
+        }
+      });
+      const pass = (enc, r, n, timestampWrites) => {
+        const p = enc.beginComputePass(timestampWrites ? { timestampWrites } : {});
+        p.setPipeline(r.lp.pipe); p.setBindGroup(0, r.bg);
+        for (let k = 0; k < n; k++) p.dispatchWorkgroups(...r.grid);
+        p.end();
+      };
+      let times;
+      if (d.features.has('timestamp-query')) {
+        const qs = d.createQuerySet({ type: 'timestamp', count: 2 * runs.length });
+        const rbuf = d.createBuffer({ size: 16 * runs.length, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+        const rb = d.createBuffer({ size: 16 * runs.length, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        let mapped = false;
+        try {
+          const enc = d.createCommandEncoder();
+          runs.forEach((r) => pass(enc, r, 1));
+          runs.forEach((r, i) => pass(enc, r, reps, { querySet: qs, beginningOfPassWriteIndex: 2 * i, endOfPassWriteIndex: 2 * i + 1 }));
+          enc.resolveQuerySet(qs, 0, 2 * runs.length, rbuf, 0); enc.copyBufferToBuffer(rbuf, 0, rb, 0, 16 * runs.length);
+          d.queue.submit([enc.finish()]);
+          await rb.mapAsync(GPUMapMode.READ);
+          mapped = true;
+          const t = new BigUint64Array(rb.getMappedRange());
+          times = runs.map((r, i) => Number(t[2 * i + 1] - t[2 * i]) / 1e6 / reps);
+        } finally {
+          if (mapped) try { rb.unmap(); } catch { /* ignore */ }
+          try { rb.destroy(); } catch { /* ignore */ }
+          try { rbuf.destroy(); } catch { /* ignore */ }
+          try { qs.destroy(); } catch { /* ignore */ }
+        }
+      } else {
+        times = [];
+        for (const r of runs) {
+          for (const n of [1, reps]) {
+            const t = performance.now(), enc = d.createCommandEncoder();
+            pass(enc, r, n); d.queue.submit([enc.finish()]);
+            await d.queue.onSubmittedWorkDone();
+            if (n === reps) times.push((performance.now() - t) / reps);
+          }
         }
       }
-    });
-    const pass = (enc, r, n, timestampWrites) => {
-      const p = enc.beginComputePass(timestampWrites ? { timestampWrites } : {});
-      p.setPipeline(r.lp.pipe); p.setBindGroup(0, r.bg);
-      for (let k = 0; k < n; k++) p.dispatchWorkgroups(...r.grid);
-      p.end();
-    };
-    let times;
-    if (d.features.has('timestamp-query')) {
-      // warm-up and timed passes in one submission: an idle gap lets the GPU clock down, which
-      // made the first candidates measure up to 2× slow on the iPhone
-      const qs = d.createQuerySet({ type: 'timestamp', count: 2 * runs.length });
-      const rbuf = d.createBuffer({ size: 16 * runs.length, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
-      const rb = d.createBuffer({ size: 16 * runs.length, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-      const enc = d.createCommandEncoder();
-      runs.forEach((r) => pass(enc, r, 1));
-      runs.forEach((r, i) => pass(enc, r, reps, { querySet: qs, beginningOfPassWriteIndex: 2 * i, endOfPassWriteIndex: 2 * i + 1 }));
-      enc.resolveQuerySet(qs, 0, 2 * runs.length, rbuf, 0); enc.copyBufferToBuffer(rbuf, 0, rb, 0, 16 * runs.length);
-      d.queue.submit([enc.finish()]);
-      await rb.mapAsync(GPUMapMode.READ);
-      const t = new BigUint64Array(rb.getMappedRange());
-      times = runs.map((r, i) => Number(t[2 * i + 1] - t[2 * i]) / 1e6 / reps);
-      rb.unmap(); rb.destroy(); rbuf.destroy(); qs.destroy();
-    } else {
-      // wall clock per candidate, right after its warm-up (includes one submit round trip, the
-      // same for every candidate of a kind)
-      times = [];
-      for (const r of runs) {
-        for (const n of [1, reps]) {
-          const t = performance.now(), enc = d.createCommandEncoder();
-          pass(enc, r, n); d.queue.submit([enc.finish()]);
-          await d.queue.onSubmittedWorkDone();
-          if (n === reps) times.push((performance.now() - t) / reps);
-        }
+      runs.forEach((r, i) => {
+        const ms = times[i];
+        (report[r.kind] ??= {})[r.lp.name] = +ms.toFixed(3);
+        if (!best[r.kind] || ms < best[r.kind].ms) best[r.kind] = { ms, lp: r.lp };
+      });
+    } finally {
+      for (const b of [A, C, Q, Kt, S, ST, ...runs.map((r) => r.ub)]) {
+        try { b.destroy(); } catch { /* ignore */ }
       }
     }
-    const best = {}, report = {};
-    runs.forEach((r, i) => {
-      const ms = times[i];
-      (report[r.kind] ??= {})[r.lp.name] = +ms.toFixed(3);
-      if (!best[r.kind] || ms < best[r.kind].ms) best[r.kind] = { ms, lp: r.lp };
-    });
-    for (const b of [A, C, Q, Kt, S, ST, ...runs.map((r) => r.ub)]) b.destroy();
     for (const k of LIN_KINDS) if (best[k]) this.lin[k] = best[k].lp;
     for (const k of ATT_KINDS) if (best[k]) this.att[k] = best[k].lp;
     this.tuned = Object.fromEntries([...LIN_KINDS.map((k) => [k, this.lin[k].name]), ...ATT_KINDS.map((k) => [k, this.att[k].name])]);
@@ -1004,30 +1017,44 @@ class Plan {
     const qs = d.createQuerySet({ type: 'timestamp', count: 2 * n });
     const res = d.createBuffer({ size: 16 * n, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
     const rb = d.createBuffer({ size: 16 * n, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const enc = d.createCommandEncoder();
-    this.steps.forEach((s, i) => {
-      const p = enc.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: 2 * i, endOfPassWriteIndex: 2 * i + 1 } });
-      p.setPipeline(s.pipe); p.setBindGroup(0, s.bg); p.dispatchWorkgroups(...s.grid); p.end();
-    });
-    enc.resolveQuerySet(qs, 0, 2 * n, res, 0);
-    enc.copyBufferToBuffer(res, 0, rb, 0, 16 * n);
-    d.queue.submit([enc.finish()]);
-    await rb.mapAsync(GPUMapMode.READ);
-    const t = new BigUint64Array(rb.getMappedRange());
-    const by = {};
-    this.steps.forEach((s, i) => { by[s.label] = (by[s.label] || 0) + Number(t[2 * i + 1] - t[2 * i]) / 1e6; });
-    rb.unmap(); rb.destroy(); res.destroy(); qs.destroy();
-    for (const k of Object.keys(by)) by[k] = +by[k].toFixed(2);
-    return by;
+    let mapped = false;
+    try {
+      const enc = d.createCommandEncoder();
+      this.steps.forEach((s, i) => {
+        const p = enc.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: 2 * i, endOfPassWriteIndex: 2 * i + 1 } });
+        p.setPipeline(s.pipe); p.setBindGroup(0, s.bg); p.dispatchWorkgroups(...s.grid); p.end();
+      });
+      enc.resolveQuerySet(qs, 0, 2 * n, res, 0);
+      enc.copyBufferToBuffer(res, 0, rb, 0, 16 * n);
+      d.queue.submit([enc.finish()]);
+      await rb.mapAsync(GPUMapMode.READ);
+      mapped = true;
+      const t = new BigUint64Array(rb.getMappedRange());
+      const by = {};
+      this.steps.forEach((s, i) => { by[s.label] = (by[s.label] || 0) + Number(t[2 * i + 1] - t[2 * i]) / 1e6; });
+      for (const k of Object.keys(by)) by[k] = +by[k].toFixed(2);
+      return by;
+    } finally {
+      if (mapped) try { rb.unmap(); } catch { /* ignore */ }
+      try { rb.destroy(); } catch { /* ignore */ }
+      try { res.destroy(); } catch { /* ignore */ }
+      try { qs.destroy(); } catch { /* ignore */ }
+    }
   }
 
   async read(buf, bytes = buf.size) {
     const d = this.e.device;
     const rb = d.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const enc = d.createCommandEncoder(); enc.copyBufferToBuffer(buf, 0, rb, 0, bytes); d.queue.submit([enc.finish()]);
-    await rb.mapAsync(GPUMapMode.READ);
-    const out = new Float32Array(rb.getMappedRange().slice(0)); rb.unmap(); rb.destroy();
-    return out;
+    let mapped = false;
+    try {
+      const enc = d.createCommandEncoder(); enc.copyBufferToBuffer(buf, 0, rb, 0, bytes); d.queue.submit([enc.finish()]);
+      await rb.mapAsync(GPUMapMode.READ);
+      mapped = true;
+      return new Float32Array(rb.getMappedRange().slice(0));
+    } finally {
+      if (mapped) try { rb.unmap(); } catch { /* ignore */ }
+      try { rb.destroy(); } catch { /* ignore */ }
+    }
   }
 
   destroy() {

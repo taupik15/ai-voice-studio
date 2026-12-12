@@ -329,57 +329,74 @@ export class WhisperEngine {
     const last = ['e.ln.g', 'e.ln.b', ...this.decoderNames()]; // read during the last layer
     await this.upload(stem);
     let next = this.prefetch(layers[0]);
-    {
-      const c1 = mk(T * H * 4, 'whisper c1');
-      const enc = d.createCommandEncoder();
-      enc.copyBufferToBuffer(this.w['e.pos'], 0, h, 0, F * H * 4);
-      d.queue.submit([enc.finish()]);
-      const P = this.prog();
-      this.conv(P, 'gelu', X, 'e.c1.w', 'e.c1.b', c1, { M: T, N: H, cin: c.conv1.cin, taps: c.conv1.kernel, pad: c.conv1.pad });
-      this.conv(P, 'geluAdd', c1, 'e.c2.w', 'e.c2.b', h, { M: F, N: H, cin: c.conv2.cin, taps: c.conv2.kernel, stride: c.conv2.stride, pad: c.conv2.pad, xlen: T });
-      await this.submit(P);
-      c1.destroy();
-    }
-    if (!this.resident) this.drop(stem);
-    await tap('e_stem', h, F * H);
-    // layers
-    const qkv = mk(F * 3 * H * 4, 'whisper qkv'), ff = mk(F * c.ffn * 4, 'whisper ff'), att = mk(Mp * H * 4, 'whisper att');
-    const q = mk(NH * Mp * HD * 4, 'whisper q'), kt = mk(NH * HD * Mp * 4, 'whisper kt'), v = mk(NH * Mp * HD * 4, 'whisper v');
-    const G = Math.min(HEAD_GROUP, NH), sc = mk(G * Mp * Mp * 4, 'whisper scores'), stt = mk(G * Mp * (Mp / 64) * 8, 'whisper score stats');
-    const scale = new Uint32Array(new Float32Array([c.q_scale]).buffer)[0];
-    const att0 = dims(parseCfg(ATT_SCORE)), pv0 = dims(parseCfg(ATT_PV)), tiles = Mp / att0.NT;
-    for (let i = 0; i < c.encoder_layers; i++) {
-      const Lw = (n) => `e.L${i}.${n}`;
-      await this.upload(layers[i], await next);
-      next = this.prefetch(layers[i + 1] ?? last); // read while this layer runs
-      const P = this.prog();
-      this.ln(P, h, Lw('ln1'), hn, F);
-      this.conv(P, 'raw', hn, Lw('qkv.w'), Lw('qkv.b'), qkv, { M: F, N: 3 * H, cin: H });
-      P.add(this.p.qkv, [qkv, q, kt, v], [Mp], [F, 3 * NH, 1]);
-      for (let g0 = 0; g0 < NH; g0 += G) {
-        P.add(this.p.score, [q, kt, sc, stt], [Mp, Mp, HD, HD / 4, Mp / 4, Mp / 4, g0 * Mp * HD / 4, g0 * HD * Mp / 4, 0, Mp * HD / 4, HD * Mp / 4, Mp * Mp / 4, 1, F, scale, tiles],
-          [tiles, Mp / att0.MT, G]);
-        P.add(this.p.pv, [sc, v, att, stt], [Mp, HD, Mp, Mp / 4, HD / 4, H / 4, 0, g0 * Mp * HD / 4, g0 * HD / 4, Mp * Mp / 4, Mp * HD / 4, HD / 4, 1, F, 0, tiles],
-          [HD / pv0.NT, Mp / pv0.MT, G]);
+    next.catch(() => {}); // P2-F08: prevent unhandled rejection if earlier stage throws
+    let activeLayerIdx = -1;
+    try {
+      {
+        const c1 = mk(T * H * 4, 'whisper c1');
+        try {
+          const enc = d.createCommandEncoder();
+          enc.copyBufferToBuffer(this.w['e.pos'], 0, h, 0, F * H * 4);
+          d.queue.submit([enc.finish()]);
+          const P = this.prog();
+          this.conv(P, 'gelu', X, 'e.c1.w', 'e.c1.b', c1, { M: T, N: H, cin: c.conv1.cin, taps: c.conv1.kernel, pad: c.conv1.pad });
+          this.conv(P, 'geluAdd', c1, 'e.c2.w', 'e.c2.b', h, { M: F, N: H, cin: c.conv2.cin, taps: c.conv2.kernel, stride: c.conv2.stride, pad: c.conv2.pad, xlen: T });
+          await this.submit(P);
+        } finally {
+          try { c1.destroy(); } catch { /* ignore */ }
+        }
       }
-      this.conv(P, 'rmw', att, Lw('o.w'), Lw('o.b'), h, { M: F, N: H, cin: H });
-      this.ln(P, h, Lw('ln2'), hn, F);
-      this.conv(P, 'gelu', hn, Lw('ff1.w'), Lw('ff1.b'), ff, { M: F, N: c.ffn, cin: H });
-      this.conv(P, 'rmw', ff, Lw('ff2.w'), Lw('ff2.b'), h, { M: F, N: H, cin: c.ffn });
+      if (!this.resident) this.drop(stem);
+      await tap('e_stem', h, F * H);
+      // layers
+      const qkv = mk(F * 3 * H * 4, 'whisper qkv'), ff = mk(F * c.ffn * 4, 'whisper ff'), att = mk(Mp * H * 4, 'whisper att');
+      const q = mk(NH * Mp * HD * 4, 'whisper q'), kt = mk(NH * HD * Mp * 4, 'whisper kt'), v = mk(NH * Mp * HD * 4, 'whisper v');
+      const G = Math.min(HEAD_GROUP, NH), sc = mk(G * Mp * Mp * 4, 'whisper scores'), stt = mk(G * Mp * (Mp / 64) * 8, 'whisper score stats');
+      const scale = new Uint32Array(new Float32Array([c.q_scale]).buffer)[0];
+      const att0 = dims(parseCfg(ATT_SCORE)), pv0 = dims(parseCfg(ATT_PV)), tiles = Mp / att0.NT;
+      for (let i = 0; i < c.encoder_layers; i++) {
+        activeLayerIdx = i;
+        const Lw = (n) => `e.L${i}.${n}`;
+        await this.upload(layers[i], await next);
+        next = this.prefetch(layers[i + 1] ?? last); // read while this layer runs
+        next.catch(() => {});
+        const P = this.prog();
+        this.ln(P, h, Lw('ln1'), hn, F);
+        this.conv(P, 'raw', hn, Lw('qkv.w'), Lw('qkv.b'), qkv, { M: F, N: 3 * H, cin: H });
+        P.add(this.p.qkv, [qkv, q, kt, v], [Mp], [F, 3 * NH, 1]);
+        for (let g0 = 0; g0 < NH; g0 += G) {
+          P.add(this.p.score, [q, kt, sc, stt], [Mp, Mp, HD, HD / 4, Mp / 4, Mp / 4, g0 * Mp * HD / 4, g0 * HD * Mp / 4, 0, Mp * HD / 4, HD * Mp / 4, Mp * Mp / 4, 1, F, scale, tiles],
+            [tiles, Mp / att0.MT, G]);
+          P.add(this.p.pv, [sc, v, att, stt], [Mp, HD, Mp, Mp / 4, HD / 4, H / 4, 0, g0 * Mp * HD / 4, g0 * HD / 4, Mp * Mp / 4, Mp * HD / 4, HD / 4, 1, F, 0, tiles],
+            [HD / pv0.NT, Mp / pv0.MT, G]);
+        }
+        this.conv(P, 'rmw', att, Lw('o.w'), Lw('o.b'), h, { M: F, N: H, cin: H });
+        this.ln(P, h, Lw('ln2'), hn, F);
+        this.conv(P, 'gelu', hn, Lw('ff1.w'), Lw('ff1.b'), ff, { M: F, N: c.ffn, cin: H });
+        this.conv(P, 'rmw', ff, Lw('ff2.w'), Lw('ff2.b'), h, { M: F, N: H, cin: c.ffn });
+        await this.submit(P);
+        if (!this.resident) this.drop(layers[i]);
+        activeLayerIdx = -1;
+        if (i === 0) await tap('e_L0', h, F * H);
+        if (i === 15) await tap('e_L15', h, F * H);
+      }
+      for (const b of [qkv, ff, att, q, kt, v, sc, stt]) b.destroy();
+      const encOut = mk(F * H * 4, 'whisper enc');
+      await this.upload(last, await next); // the decoder's weights too (decode's upload skips them)
+      const P = this.prog();
+      this.ln(P, h, 'e.ln', encOut, F);
       await this.submit(P);
-      if (!this.resident) this.drop(layers[i]);
-      if (i === 0) await tap('e_L0', h, F * H);
-      if (i === 15) await tap('e_L15', h, F * H);
+      if (!this.resident) this.drop(['e.ln.g', 'e.ln.b']);
+      await tap('e_out', encOut, F * H);
+      return encOut;
+    } catch (err) {
+      if (!this.resident) {
+        this.drop(stem);
+        if (activeLayerIdx >= 0) this.drop(layers[activeLayerIdx]);
+        this.drop(['e.ln.g', 'e.ln.b']);
+      }
+      throw err;
     }
-    for (const b of [qkv, ff, att, q, kt, v, sc, stt]) b.destroy();
-    const encOut = mk(F * H * 4, 'whisper enc');
-    await this.upload(last, await next); // the decoder's weights too (decode's upload skips them)
-    const P = this.prog();
-    this.ln(P, h, 'e.ln', encOut, F);
-    await this.submit(P);
-    if (!this.resident) this.drop(['e.ln.g', 'e.ln.b']);
-    await tap('e_out', encOut, F * H);
-    return encOut;
   }
 
   // Greedy decoding as the app always did (asr-worker.js): <|startoftranscript|>; the language
@@ -419,15 +436,37 @@ export class WhisperEngine {
         if (debug.includes('logits_first') && pos < 4) first.push(lg.slice());
         if (n === 2 || n === 3) { ids.push(force ? force[n] : forced[n - 2]); continue; }
         let next;
-        if (n === 1) next = argmax(lg, langIds);
-        else {
+        if (n === 1) {
+          next = argmax(lg, langIds);
+          if (next < 0) next = langIds[0] ?? g.eos_token_id;
+        } else {
           for (const id of suppress) lg[id] = -Infinity;
           if (n === 4) for (const id of begin) lg[id] = -Infinity;
           next = argmax(lg, null);
+          if (next < 0 || next >= V) next = g.eos_token_id;
         }
         if (force) { if (n >= force.length) break; next = force[n]; }
         ids.push(next);
         if (next === g.eos_token_id) break;
+        // P2-F08: Guard against runaway greedy repetition loops on silent/noisy audio
+        if (!force && ids.length >= 16) {
+          const tail = ids.length;
+          let sameRun = 1;
+          while (sameRun < 12 && ids[tail - 1 - sameRun] === next) sameRun++;
+          if (sameRun >= 12) break;
+          let ngramLoop = false;
+          for (const patLen of [2, 3, 4]) {
+            if (tail < patLen * 6 + 4) continue;
+            let matches = true;
+            for (let rep = 1; rep < 6 && matches; rep++) {
+              for (let k = 0; k < patLen; k++) {
+                if (ids[tail - 1 - k] !== ids[tail - 1 - rep * patLen - k]) { matches = false; break; }
+              }
+            }
+            if (matches) { ngramLoop = true; break; }
+          }
+          if (ngramLoop) break;
+        }
       }
       const res = { ids, lang: Object.keys(g.lang_to_id).find((k) => g.lang_to_id[k] === ids[1])?.slice(2, -2) ?? null, text: this.text(ids) };
       if (debug.includes('logits_first')) res.logits_first = first;
@@ -487,8 +526,11 @@ export class WhisperEngine {
   text(ids) {
     const dc = this.cfg.decode, voc = this.man.vocab, bytes = [];
     for (const id of ids) {
-      if (id >= dc.skip_ids_from) continue;
-      for (const ch of voc[id]) bytes.push(this.bytes.get(ch));
+      if (id < 0 || id >= dc.skip_ids_from || !voc[id]) continue;
+      for (const ch of voc[id]) {
+        const b = this.bytes.get(ch);
+        if (b !== undefined) bytes.push(b);
+      }
     }
     let s = new TextDecoder('utf-8').decode(new Uint8Array(bytes));
     if (dc.clean_up_tokenization_spaces) for (const [a, b] of dc.clean_up) s = s.split(a).join(b);
@@ -532,39 +574,57 @@ export class WhisperEngine {
   async submit(P) {
     const d = this.device;
     const ub = d.createBuffer({ size: Math.max(1, P.steps.length) * UNI, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const all = new Int32Array(P.steps.length * UNI / 4);
-    P.steps.forEach((s, k) => all.set(s.u.map((v) => v | 0), k * UNI / 4));
-    d.queue.writeBuffer(ub, 0, all);
-    const enc = d.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    P.steps.forEach((s, k) => {
-      const bg = d.createBindGroup({ layout: s.pipe.getBindGroupLayout(0), entries: [
-        { binding: 0, resource: { buffer: ub, offset: k * UNI, size: 64 } },
-        ...s.buffers.map((buffer, i) => ({ binding: i + 1, resource: { buffer } })),
-      ] });
-      pass.setPipeline(s.pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(...s.grid);
-    });
-    pass.end();
-    d.queue.submit([enc.finish()]);
-    await d.queue.onSubmittedWorkDone();
-    ub.destroy();
+    try {
+      const all = new Int32Array(P.steps.length * UNI / 4);
+      P.steps.forEach((s, k) => all.set(s.u.map((v) => v | 0), k * UNI / 4));
+      d.queue.writeBuffer(ub, 0, all);
+      const enc = d.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      P.steps.forEach((s, k) => {
+        const bg = d.createBindGroup({ layout: s.pipe.getBindGroupLayout(0), entries: [
+          { binding: 0, resource: { buffer: ub, offset: k * UNI, size: 64 } },
+          ...s.buffers.map((buffer, i) => ({ binding: i + 1, resource: { buffer } })),
+        ] });
+        pass.setPipeline(s.pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(...s.grid);
+      });
+      pass.end();
+      d.queue.submit([enc.finish()]);
+      await d.queue.onSubmittedWorkDone();
+    } finally {
+      try { ub.destroy(); } catch { /* ignore */ }
+    }
   }
 
   async read(buf, floats) {
     const d = this.device, rb = d.createBuffer({ size: floats * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const enc = d.createCommandEncoder(); enc.copyBufferToBuffer(buf, 0, rb, 0, floats * 4); d.queue.submit([enc.finish()]);
-    await rb.mapAsync(GPUMapMode.READ);
-    const out = new Float32Array(rb.getMappedRange().slice(0)); rb.unmap(); rb.destroy();
-    return out;
+    let mapped = false;
+    try {
+      const enc = d.createCommandEncoder(); enc.copyBufferToBuffer(buf, 0, rb, 0, floats * 4); d.queue.submit([enc.finish()]);
+      await rb.mapAsync(GPUMapMode.READ);
+      mapped = true;
+      return new Float32Array(rb.getMappedRange().slice(0));
+    } finally {
+      if (mapped) try { rb.unmap(); } catch { /* ignore */ }
+      try { rb.destroy(); } catch { /* ignore */ }
+    }
   }
 
   destroy() { this.drop(Object.keys(this.w)); this.zeros.destroy(); }
 }
 
-// first index of the maximum (over `ids` only, if given)
+// first index of the maximum (ignores NaN; returns -1 if all values are non-finite)
 function argmax(a, ids) {
   let best = -Infinity, bi = -1;
-  if (ids) { for (const i of ids) if (a[i] > best) { best = a[i]; bi = i; } return bi; }
-  for (let i = 0; i < a.length; i++) if (a[i] > best) { best = a[i]; bi = i; }
+  if (ids) {
+    for (const i of ids) {
+      const v = a[i];
+      if (Number.isFinite(v) && v > best) { best = v; bi = i; }
+    }
+    return bi;
+  }
+  for (let i = 0; i < a.length; i++) {
+    const v = a[i];
+    if (Number.isFinite(v) && v > best) { best = v; bi = i; }
+  }
   return bi;
 }
