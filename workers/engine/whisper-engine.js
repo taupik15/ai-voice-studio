@@ -309,8 +309,9 @@ export class WhisperEngine {
       out.ms.decoder = Math.round(performance.now() - t0);
       return out;
     } finally {
-      await d.queue.onSubmittedWorkDone();
-      for (const b of keep) b.destroy();
+      // P2-F03: Never allow onSubmittedWorkDone() rejection on gpu-lost to skip cleanup or mask error
+      try { await d.queue.onSubmittedWorkDone(); } catch { /* device lost */ }
+      for (const b of keep) { try { b.destroy(); } catch { /* ignore */ } }
     }
   }
 
@@ -432,7 +433,7 @@ export class WhisperEngine {
       if (debug.includes('logits_first')) res.logits_first = first;
       return res;
     } finally {
-      await d.queue.onSubmittedWorkDone();
+      try { await d.queue.onSubmittedWorkDone(); } catch { /* device lost */ }
       if (!this.resident) this.drop(names);
     }
   }

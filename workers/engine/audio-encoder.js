@@ -407,12 +407,20 @@ export class AudioEncoder {
   async upload(names) {
     let pending = 0;
     for (const name of names) {
-      if (this.w[name]) continue;
       const t = this.man.tensors[name];
+      if (!t) continue;
+      // P2-F02: rs.kernel is used ONLY on the CPU for resampling; never allocate an unused GPUBuffer for it
+      if (name === 'rs.kernel') {
+        if (!this.rs) {
+          const data = await this.source.read(t.offset, t.bytes);
+          this.rs = new Float32Array(data.slice(0));
+        }
+        continue;
+      }
+      if (this.w[name]) continue;
       const buf = this.device.createBuffer({ size: Math.ceil(t.bytes / 16) * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, label: `enc ${name}` });
       const data = await this.source.read(t.offset, t.bytes);
       this.device.queue.writeBuffer(buf, 0, data);
-      if (name === 'rs.kernel') this.rs = new Float32Array(data.slice(0));
       this.w[name] = buf;
       if ((pending += t.bytes) >= UPLOAD_BATCH) { await this.device.queue.onSubmittedWorkDone(); pending = 0; }
     }
@@ -428,8 +436,9 @@ export class AudioEncoder {
     try { return await fn(); } finally {
       ms[name] = Math.round(performance.now() - t0);
       if (!this.resident) {
-        await this.device.queue.onSubmittedWorkDone();
-        for (const n of names) { this.w[n].destroy(); delete this.w[n]; }
+        // P2-F03: Guard onSubmittedWorkDone() in finally so gpu-lost never skips buffer destruction or masks the original error
+        try { await this.device.queue.onSubmittedWorkDone(); } catch { /* device lost */ }
+        for (const n of names) { this.w[n]?.destroy(); delete this.w[n]; }
       }
     }
   }
@@ -441,16 +450,44 @@ export class AudioEncoder {
     const T = pcm.length / hop;
     if (!Number.isInteger(T) || T < 1) throw new Error(`encoder: ${pcm.length} samples is not a whole number of ${hop}-sample frames`);
     const d = this.device;
-    const keep = [];
-    const mk = (bytes, label) => { const b = d.createBuffer({ size: Math.max(16, Math.ceil(bytes / 16) * 16), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, label }); keep.push(b); return b; };
+    const keepLong = [];
+    const makeMk = (bucket) => (bytes, label) => {
+      const b = d.createBuffer({
+        size: Math.max(16, Math.ceil(bytes / 16) * 16),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        label,
+      });
+      bucket.push(b);
+      return b;
+    };
+    const mkLong = makeMk(keepLong);
+    // P2-F02: Isolate working GPUBuffers per stage so dead HuBERT buffers (~60-90 MB) are destroyed
+    // immediately before semantic/acoustic stages run (critical for iPhone Safari WebKit VRAM limits).
+    const withStagePool = async (fn) => {
+      const stageBufs = [];
+      try {
+        return await fn(makeMk(stageBufs));
+      } finally {
+        try { await d.queue.onSubmittedWorkDone(); } catch { /* device lost */ }
+        for (const b of stageBufs) { try { b.destroy(); } catch { /* ignore */ } }
+      }
+    };
     const out = { T, stageMs: {} };
     const tap = async (name, buf, floats) => { if (debug.includes(name)) out[name] = await this.read(buf, floats); };
+    this.semIn = null;
     try {
-      const cat = mk(T * hidden * 4, 'enc cat'); // [T][256 acoustic | 768 semantic]
-      await this.stage('hubert', ['rs.', 'h.'], () => this.hubert(pcm, T, mk, tap), out.stageMs);
-      await this.stage('semantic', ['s.'], () => this.semantic(T, cat, mk, tap), out.stageMs);
-      await this.stage('acoustic', ['a.'], () => this.acoustic(pcm, T, cat, mk, tap), out.stageMs);
-      await this.stage('quant', ['fc.', 'q'], async () => {
+      const cat = mkLong(T * hidden * 4, 'enc cat'); // [T][256 acoustic | 768 semantic]
+      await this.stage('hubert', ['rs.', 'h.'], () => withStagePool((mk) => this.hubert(pcm, T, mk, tap, mkLong)), out.stageMs);
+      await this.stage('semantic', ['s.'], () => withStagePool((mk) => this.semantic(T, cat, mk, tap)), out.stageMs);
+      // Release semIn immediately after semantic stage finishes (no longer needed by acoustic or quant)
+      if (this.semIn) {
+        const sIdx = keepLong.indexOf(this.semIn);
+        if (sIdx >= 0) keepLong.splice(sIdx, 1);
+        try { this.semIn.destroy(); } catch { /* ignore */ }
+        this.semIn = null;
+      }
+      await this.stage('acoustic', ['a.'], () => withStagePool((mk) => this.acoustic(pcm, T, cat, mk, tap)), out.stageMs);
+      await this.stage('quant', ['fc.', 'q'], () => withStagePool(async (mk) => {
         const emb = mk(T * hidden * 4, 'enc emb'), codes = mk(C * T * 4, 'enc codes');
         const P = this.prog();
         this.conv(P, 'raw', cat, 'fc.w', 'fc.b', emb, { M: T, N: hidden, cin: hidden });
@@ -462,17 +499,19 @@ export class AudioEncoder {
         }
         await this.submit(Q);
         out.codes = new Int32Array((await this.read(codes, C * T)).buffer);
-      }, out.stageMs);
+      }), out.stageMs);
       return out;
     } finally {
-      await d.queue.onSubmittedWorkDone();
-      for (const b of keep) b.destroy();
+      // P2-F03: Never allow onSubmittedWorkDone() rejection on gpu-lost to skip buffer cleanup
+      try { await d.queue.onSubmittedWorkDone(); } catch { /* device lost */ }
+      for (const b of keepLong) { try { b.destroy(); } catch { /* ignore */ } }
+      this.semIn = null;
     }
   }
 
   // HuBERT: resample, conv stack (windows), projection, positional conv, 12 layers; leaves the
   // semantic input [T][768] (mean of the 13 hidden states at every 2nd frame) in this.semIn.
-  async hubert(pcm, T, mk, tap) {
+  async hubert(pcm, T, mk, tap, mkPersist = mk) {
     const { resample: rs, semantic_pad: spad, hubert: hb } = this.cfg;
     const d = this.device;
     // resample with torchaudio's kernel: y[i·new + j] = Σ_k K[j][k] · x[i·orig + k − width], then pad
@@ -561,7 +600,7 @@ export class AudioEncoder {
       this.conv(P, 'rmw', ff, Lw('ff2.w'), Lw('ff2.b'), h, { M: F, N: H, cin: hb.ff });
       P.add(this.p.ln768acc, [h, this.w[Lw('ln2.g')], this.w[Lw('ln2.b')], hs], [F], [F, 1, 1]);
     }
-    this.semIn = mk(T * H * 4, 'enc sem in');
+    this.semIn = mkPersist(T * H * 4, 'enc sem in');
     P.add(this.p.downmean, [hs, this.semIn], [T], [T, 1, 1]);
     await this.submit(P);
     await tap('hmean', hs, F * H); // the sum; the page divides by 13

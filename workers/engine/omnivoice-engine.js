@@ -450,13 +450,21 @@ function interleaveGateUp(data, rows, FF) {
 
 export async function compile(device, code, label) {
   device.pushErrorScope('validation');
-  const module = device.createShaderModule({ code, label });
-  const msgs = (await module.getCompilationInfo()).messages.filter((m) => m.type === 'error');
-  if (msgs.length) throw new Error(`${label}: ${msgs.map((m) => `line ${m.lineNum}: ${m.message}`).join('; ')}`);
-  const pipeline = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main' }, label });
-  const err = await device.popErrorScope();
-  if (err) throw new Error(`${label}: ${err.message}`);
-  return pipeline;
+  let popped = false;
+  try {
+    const module = device.createShaderModule({ code, label });
+    const msgs = (await module.getCompilationInfo()).messages.filter((m) => m.type === 'error');
+    if (msgs.length) throw new Error(`${label}: ${msgs.map((m) => `line ${m.lineNum}: ${m.message}`).join('; ')}`);
+    const pipeline = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main' }, label });
+    popped = true;
+    const err = await device.popErrorScope();
+    if (err) throw new Error(`${label}: ${err.message}`);
+    return pipeline;
+  } finally {
+    if (!popped) {
+      await device.popErrorScope().catch(() => {});
+    }
+  }
 }
 
 export class OmniVoiceEngine {
