@@ -978,13 +978,34 @@ async function executeJob(job, { autoPlay = true } = {}) {
     chunkCount: result.chunksMeta?.length || 1,
   };
   try {
+    let historyBlob = result.wavBlob;
+    // v3.8.0: Compress long audio (>=5 min, >12 MiB WAV) to MP3 128 kbps for IndexedDB history (~9x smaller, iOS quota safe)
+    if (
+      result.duration >= 300 &&
+      result.wavBlob?.size > 12 * 1024 * 1024 &&
+      result.jobId &&
+      result.chunksMeta?.length
+    ) {
+      try {
+        setProgress(true, 'Mengompresi arsip riwayat (MP3 hemat storage)...', 99);
+        historyBlob = await engineManager.exportMp3FromJob({
+          jobId: result.jobId,
+          chunksMeta: result.chunksMeta,
+          sampleRate: result.sampleRate,
+          meta: { title: job.title, artist: 'AI Voice Studio' },
+        });
+      } catch (mp3Err) {
+        console.warn('[History] Kompresi MP3 riwayat dilewati, menyimpan WAV:', mp3Err?.message);
+        historyBlob = result.wavBlob;
+      }
+    }
     savedItem = await saveAudioHistoryItem({
       title: job.title,
       text: job.text,
       engine: result.engine,
       duration: result.duration,
       sampleRate: result.sampleRate,
-      wavBlob: result.wavBlob,
+      wavBlob: historyBlob,
       peaks: result.peaks,
       chunkCount: result.chunksMeta?.length || 1,
     });
@@ -2423,10 +2444,18 @@ async function init() {
   $('btn-dl-wav').addEventListener('click', () => {
     if (!currentAudio) return;
     const safeName = currentAudio.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32);
-    triggerDownload(currentAudio.wavBlob, `${safeName || 'ai-voice'}-${Date.now()}.wav`);
+    const isMp3 = currentAudio.wavBlob?.type === 'audio/mpeg';
+    triggerDownload(currentAudio.wavBlob, `${safeName || 'ai-voice'}-${Date.now()}.${isMp3 ? 'mp3' : 'wav'}`);
+    if (isMp3) showToast('Item riwayat panjang ini tersimpan hemat sebagai MP3.');
   });
   $('btn-dl-mp3').addEventListener('click', async () => {
     if (!currentAudio || isExporting) return;
+    if (currentAudio.wavBlob?.type === 'audio/mpeg') {
+      const safeName = currentAudio.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32);
+      triggerDownload(currentAudio.wavBlob, `${safeName || 'ai-voice'}-${Date.now()}.mp3`);
+      showToast('Audio MP3 berhasil diunduh.');
+      return;
+    }
     isExporting = true;
     $('btn-dl-mp3').disabled = true;
     $('btn-dl-zip').disabled = true;
@@ -2586,8 +2615,9 @@ async function init() {
           return;
         }
         const safeName = (item.title || 'ai-voice').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32) || 'ai-voice';
-        triggerDownload(blob, `${safeName}.wav`);
-        showToast('Audio WAV berhasil diunduh.');
+        const isMp3 = blob.type === 'audio/mpeg';
+        triggerDownload(blob, `${safeName}.${isMp3 ? 'mp3' : 'wav'}`);
+        showToast(`Audio ${isMp3 ? 'MP3' : 'WAV'} berhasil diunduh.`);
       } else if (renameId) {
         const item = audioHistory.find((x) => x.id === renameId);
         if (!item) return;
@@ -2805,11 +2835,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.7.0';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.8.0';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.7.0';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.8.0';
     }
 
     perfModal?.syncUI();

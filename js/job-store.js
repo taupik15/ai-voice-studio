@@ -138,8 +138,10 @@ export function computeLevelingGains(chunkMetaList) {
 export async function writeJobChunk(jobId, chunkIndex, pcmOrInt16, meta = {}) {
   const pcm16 = pcmOrInt16 instanceof Int16Array ? pcmOrInt16 : float32ToInt16(pcmOrInt16);
   const sampleRate = meta.sampleRate || 24000;
-  const stats = measureInt16Stats(pcm16, sampleRate);
-  const peaks = Array.from(computeChunkSummaryPeaks(pcm16, 16));
+  // v3.8.0: Reuse worker-computed RMS/peak/peaks when provided (0 ms main-thread PCM scan)
+  const hasWorkerStats = typeof meta.rms === 'number' && typeof meta.peak === 'number' && Array.isArray(meta.peaks) && meta.peaks.length > 0;
+  const stats = hasWorkerStats ? { rms: meta.rms, peak: meta.peak } : measureInt16Stats(pcm16, sampleRate);
+  const peaks = hasWorkerStats ? meta.peaks : Array.from(computeChunkSummaryPeaks(pcm16, 16));
 
   let storage = 'idb';
   if (hasOpfsWritable()) {
@@ -167,6 +169,7 @@ export async function writeJobChunk(jobId, chunkIndex, pcmOrInt16, meta = {}) {
     samples: pcm16.length,
     sampleRate,
     duration: pcm16.length / sampleRate,
+    pauseBeforeMs: meta.pauseBeforeMs || 0,
     pauseAfterMs: meta.pauseAfterMs ?? 250,
     crossfadeMs: meta.crossfadeMs || 0,
     boundary: meta.boundary || 'sentence',

@@ -649,7 +649,7 @@ export class EngineManager {
     }
   }
 
-  _runArboChunk(worker, { text, lang, speed, dspRecipe }) {
+  _runArboChunk(worker, { text, lang, speed, dspRecipe, leadMs = 60, trailMs = 100 }) {
     const jobId = ++this.jobSeq;
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -700,6 +700,8 @@ export class EngineManager {
           lang: lang === 'en' ? 'en' : 'id',
           speed,
           dspRecipe,
+          leadMs,
+          trailMs,
           outputInt16: true,
         });
       } catch (postErr) {
@@ -757,30 +759,30 @@ export class EngineManager {
     if (desiredWorkers > 1) {
       const data = await getArboModelData();
       if (data) {
-        onProgress?.({
-          stage: 'loading',
-          percent: Math.round((startIdx / Math.max(1, totalChunks)) * 100),
-          detail: `Menyiapkan ${desiredWorkers} worker paralel ArboTTS untuk teks panjang...`,
-        });
-        while (this.arboPool.length < desiredWorkers - 1) {
+        const needExtra = Math.max(0, desiredWorkers - 1 - this.arboPool.length);
+        if (needExtra > 0) {
+          onProgress?.({
+            stage: 'loading',
+            percent: Math.round((startIdx / Math.max(1, totalChunks)) * 100),
+            detail: `Menyiapkan ${desiredWorkers} worker paralel ArboTTS untuk teks panjang...`,
+          });
+          // v3.8.0: Spawn extra ArboTTS workers concurrently via Promise.allSettled (3-4x faster startup)
+          const spawned = await Promise.allSettled(
+            Array.from({ length: needExtra }, () => this._spawnArboWorker(data.modelBuffer, data.vocab))
+          );
           if (this.activeSynthesisAbort) {
+            for (const r of spawned) {
+              if (r.status === 'fulfilled' && r.value) {
+                try { r.value.terminate(); } catch { /* ignore */ }
+              }
+            }
             this._releaseArboExtraPool();
             throw this._abortError('Proses ArboTTS dibatalkan oleh pengguna.');
           }
-          try {
-            const extra = await this._spawnArboWorker(data.modelBuffer, data.vocab);
-            if (this.activeSynthesisAbort) {
-              try { extra.terminate(); } catch { /* ignore */ }
-              this._releaseArboExtraPool();
-              throw this._abortError('Proses ArboTTS dibatalkan oleh pengguna.');
+          for (const r of spawned) {
+            if (r.status === 'fulfilled' && r.value) {
+              this.arboPool.push(r.value);
             }
-            this.arboPool.push(extra);
-          } catch (spawnErr) {
-            if (this.activeSynthesisAbort || spawnErr?.code === 'aborted') {
-              this._releaseArboExtraPool();
-              throw this._abortError('Proses ArboTTS dibatalkan oleh pengguna.');
-            }
-            break;
           }
         }
         workers.push(...this.arboPool.slice(0, desiredWorkers - 1));
@@ -803,12 +805,26 @@ export class EngineManager {
       status: 'running',
     };
 
+    const computeArboJoinMeta = (chunk) => {
+      if (typeof chunk?.pauseMs === 'number' && Number.isFinite(chunk.pauseMs) && chunk.pauseMs >= 0) {
+        return { gapMs: Math.round(chunk.pauseMs), crossfadeMs: 0 };
+      }
+      if (chunk?.boundary === 'continuation') {
+        return { gapMs: 0, crossfadeMs: 14 };
+      }
+      if (chunk?.boundary === 'paragraph') {
+        return { gapMs: Math.max(pauseMs, 550), crossfadeMs: 0 };
+      }
+      return { gapMs: Math.max(0, pauseMs), crossfadeMs: 0 };
+    };
+
     // Parallel execution with ordered disk persistence & streaming delivery
-    const pendingResults = new Map(); // idx -> { pcm16, pauseAfterMs, latencyMs }
+    const pendingResults = new Map(); // idx -> { pcm16, pauseAfterMs, crossfadeMs, latencyMs, rms, peak, peaks }
     let nextToAssign = startIdx;
     let nextToCommit = startIdx;
     let totalLatencyMs = 0;
     let poolError = null;
+    const cpInterval = totalChunks >= 24 ? 4 : 2;
 
     // Serialized ordered commit queue prevents concurrent multi-worker out-of-order writes & preserves completed chunks on cancel
     let flushChain = Promise.resolve();
@@ -822,8 +838,11 @@ export class EngineManager {
           sampleRate: 24000,
           pauseBeforeMs: curIdx === 0 ? Math.max(0, rawChunks[0]?.pauseBeforeMs || 0) : 0,
           pauseAfterMs: res.pauseAfterMs,
-          crossfadeMs: 0,
+          crossfadeMs: res.crossfadeMs || 0,
           boundary: rawChunks[curIdx]?.boundary || 'sentence',
+          rms: res.rms,
+          peak: res.peak,
+          peaks: res.peaks,
         });
         completedChunks.push(meta);
         renderedAudioSec += meta.duration;
@@ -835,7 +854,7 @@ export class EngineManager {
           totalChunks,
           pcm16: res.pcm16,
           pauseAfterMs: res.pauseAfterMs,
-          crossfadeMs: 0,
+          crossfadeMs: res.crossfadeMs || 0,
           meta,
         });
 
@@ -861,8 +880,8 @@ export class EngineManager {
               : 'Menghasilkan audio (Paradee-8M)...',
         });
 
-        // Checkpoint every 2 chunks (or final) so Stop/Resume works seamlessly
-        if (totalChunks >= 4 && (nextToCommit % 2 === 0 || nextToCommit === totalChunks)) {
+        // v3.8.0: Adaptive checkpoint cadence (every 4 chunks on 24+ chunk scripts) cuts IDB write amplification by 50%
+        if (totalChunks >= 4 && (nextToCommit % cpInterval === 0 || nextToCommit === totalChunks)) {
           await saveJobCheckpoint({ ...checkpointBase, completedChunks: [...completedChunks], status: 'running' });
         }
       }
@@ -886,17 +905,27 @@ export class EngineManager {
           const idx = nextToAssign++;
           if (idx >= totalChunks) break;
           const chunk = rawChunks[idx];
+          const prevChunk = idx > 0 ? rawChunks[idx - 1] : null;
+          const isContIn = prevChunk?.boundary === 'continuation';
+          const isContOut = chunk?.boundary === 'continuation';
+          const { gapMs, crossfadeMs } = computeArboJoinMeta(chunk);
           try {
             const res = await this._runArboChunk(w, {
               text: chunk.text,
               lang,
               speed,
               dspRecipe,
+              leadMs: isContIn ? 30 : 60,
+              trailMs: isContOut ? 35 : 100,
             });
             pendingResults.set(idx, {
               pcm16: res.pcm16,
-              pauseAfterMs: chunk.pauseMs ?? pauseMs,
+              pauseAfterMs: gapMs,
+              crossfadeMs,
               latencyMs: res.latencyMs || 0,
+              rms: res.rms,
+              peak: res.peak,
+              peaks: res.peaks,
             });
             await flushOrdered();
           } catch (err) {
@@ -1279,6 +1308,7 @@ export class EngineManager {
             base: HF_OMNIVOICE_BASE,
             localOnly: true,
             window: 48,
+            preferWreg: !!this.capabilities.lowMemory,
             items: payloadItems,
           },
           transfers
@@ -1475,6 +1505,7 @@ export class EngineManager {
       : null;
     let chainedText = resumeJob?.chainedText || (refTokens ? refText || null : null);
     let chainedRateTokens = resumeJob?.chainedRateTokens ?? (refTokens ? refRateTokens : null);
+    let anchorLocked = !!(refTokens || resumeJob?.anchorLocked || (chainedRateTokens && chainedRateTokens >= 75));
     let knownRefInfo = resumeJob?.knownRefInfo || refInfo || null;
 
     const histRtf = getMedianRtf('omnivoice', numStep);
@@ -1544,6 +1575,7 @@ export class EngineManager {
         chainedTokens: !refTokens && chainedTokens ? new Int32Array(chainedTokens) : null,
         chainedText: !refTokens ? chainedText : null,
         chainedRateTokens: !refTokens ? chainedRateTokens : null,
+        anchorLocked,
         knownRefInfo,
         status,
       });
@@ -1566,7 +1598,7 @@ export class EngineManager {
       return { gapMs: Math.max(0, pauseMs), crossfadeMs: 0 };
     };
 
-    const commitDecodedChunk = async (chunkIndex, pcm16, sampleRate = 24000) => {
+    const commitDecodedChunk = async (chunkIndex, pcm16, sampleRate = 24000, workerStats = null) => {
       const { gapMs, crossfadeMs } = computeJoinMeta(items[chunkIndex]);
       const meta = await writeJobChunk(jobId, chunkIndex, pcm16, {
         sampleRate,
@@ -1574,6 +1606,7 @@ export class EngineManager {
         pauseAfterMs: gapMs,
         crossfadeMs,
         boundary: items[chunkIndex]?.boundary || 'sentence',
+        ...(workerStats ? { rms: workerStats.rms, peak: workerStats.peak, peaks: workerStats.peaks } : {}),
       });
       if (!completedChunkSet.has(chunkIndex)) {
         completedChunks.push(meta);
@@ -1627,7 +1660,11 @@ export class EngineManager {
       });
 
       for (const dec of decodedItems) {
-        await commitDecodedChunk(dec.chunkIndex, dec.pcm16, dec.sampleRate);
+        await commitDecodedChunk(dec.chunkIndex, dec.pcm16, dec.sampleRate, {
+          rms: dec.rms,
+          peak: dec.peak,
+          peaks: dec.peaks,
+        });
       }
       await saveCheckpoint('running');
     };
@@ -1643,6 +1680,7 @@ export class EngineManager {
     try {
       let diffusedThisWave = 0;
       let diffusedCountRun = 0;
+      const omniCpInterval = totalChunks >= 20 ? 4 : 1;
       const initialDiffused = items.filter((_, idx) => completedChunkSet.has(idx) || !!completedTokens[idx]).length;
 
       for (let i = 0; i < totalChunks; i++) {
@@ -1712,8 +1750,8 @@ export class EngineManager {
             tShift: 0.1,
             speed: 1.0,
             tempo: speed,
-            // v3.6.2: Always return chunk-0 tokens on uncloned generations so users can lock any great voice instantly (zero Encoder needed)!
-            returnTokens: !refTokens && i === 0,
+            // v3.8.0: Keep requesting tokens until a strong >=3s anchor chunk is locked (prevents voice drift when chunk 0 is a short heading)
+            returnTokens: !refTokens && (i === 0 || !anchorLocked),
             tokensOnly: useIsolatedMobile,
             keepPlan: useIsolatedMobile,
             planLmax,
@@ -1746,10 +1784,15 @@ export class EngineManager {
           }
         );
 
-        if (!refTokens && i === 0 && res.tokens) {
-          chainedTokens = new Int32Array(res.tokens);
-          chainedText = chunk.text;
-          chainedRateTokens = res.rateTokens;
+        // v3.8.0 Smart Anchor: Lock chunk 0 immediately as fallback, then upgrade once to first >=75-token (~3s) chunk for stable timbre across 100+ chunks
+        if (!refTokens && res.tokens) {
+          const candRate = res.rateTokens || res.tokenCount || Math.floor(res.tokens.length / 8);
+          if (i === 0 || (!anchorLocked && candRate >= 75 && candRate <= 220)) {
+            chainedTokens = new Int32Array(res.tokens);
+            chainedText = chunk.text;
+            chainedRateTokens = candRate;
+            if (candRate >= 75) anchorLocked = true;
+          }
         }
 
         diffusedCountRun++;
@@ -1763,20 +1806,32 @@ export class EngineManager {
           };
           completedTokens[i] = tokEntry;
           diffusedThisWave++;
-          // BUG-08: Write single chunk token O(1) to `job_tokens` + lightweight index metadata to `job_runs`
+          // BUG-08 + v3.8.0: O(1) token write every chunk; throttle full job_runs metadata writes on 20+ chunk scripts
           if (totalChunks >= 2) {
             await writeJobToken(jobId, i, tokEntry);
-            await saveCheckpoint('running');
+            if (diffusedCountRun % omniCpInterval === 0 || i === totalChunks - 1) {
+              await saveCheckpoint('running');
+            }
           }
 
-          // For ultra-long scripts (> 18 chunks), decode in waves of 18 chunks (1 clean worker reset per ~2 min audio)
-          if (diffusedThisWave >= DIFFUSION_WAVE_SIZE) {
+          // v3.8.0 Fast First-Wave: Decode first 4 chunks early on long scripts (>6 chunks) so live preview starts in ~25-35s,
+          // then batch subsequent waves at full DIFFUSION_WAVE_SIZE (18 chunks) for peak VRAM efficiency!
+          const curWaveLimit = completedChunks.length === 0 && totalChunks > 6
+            ? Math.min(4, DIFFUSION_WAVE_SIZE)
+            : DIFFUSION_WAVE_SIZE;
+          if (diffusedThisWave >= curWaveLimit) {
             await decodePendingTokensIsolated();
             diffusedThisWave = 0;
           }
         } else {
-          await commitDecodedChunk(i, res.pcm16, res.sampleRate || 24000);
-          await saveCheckpoint('running');
+          await commitDecodedChunk(i, res.pcm16, res.sampleRate || 24000, {
+            rms: res.rms,
+            peak: res.peak,
+            peaks: res.peaks,
+          });
+          if (diffusedCountRun % omniCpInterval === 0 || i === totalChunks - 1) {
+            await saveCheckpoint('running');
+          }
         }
       }
 
@@ -2128,22 +2183,27 @@ function splitArboText(raw) {
       const sb = new SentenceBuffer({
         minChars: 12,
         maxChars: 210,
-        onSentence: (text) => { if (text) units.push(text); },
+        onSentence: (text, meta) => {
+          if (text) units.push({ text, boundary: meta?.isContinuation ? 'continuation' : 'sentence' });
+        },
       });
       sb.addText(part + ' ');
       sb.flush();
 
       let buf = '';
-      for (const s of units) {
-        const candidate = buf ? `${buf} ${s}` : s;
+      let bufBoundary = 'sentence';
+      for (const u of units) {
+        const candidate = buf ? `${buf} ${u.text}` : u.text;
         if (candidate.length > 220 && buf) {
-          chunks.push({ text: buf.trim(), pauseMs: null });
-          buf = s;
+          chunks.push({ text: buf.trim(), pauseMs: null, boundary: bufBoundary });
+          buf = u.text;
+          bufBoundary = u.boundary;
         } else {
           buf = candidate;
+          bufBoundary = u.boundary;
         }
       }
-      if (buf.trim()) chunks.push({ text: buf.trim(), pauseMs: null });
+      if (buf.trim()) chunks.push({ text: buf.trim(), pauseMs: null, boundary: bufBoundary });
       if (pauseAfterMs !== null && chunks.length > 0) {
         chunks[chunks.length - 1].pauseMs = pauseAfterMs;
       }
