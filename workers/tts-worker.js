@@ -6,7 +6,7 @@
 
 import { estimateTargetTokens } from '../vendor/duration-estimator.js';
 import { addEndPunctuation } from '../vendor/sentence-buffer.js';
-import { float32ToInt16, postProcessAudio } from './shared-audio.js';
+import { float32ToInt16, postProcessAudio, computeInt16StatsAndPeaks } from './shared-audio.js';
 import { timeStretch } from '../vendor/time-stretch.js';
 import { GpuPostProcessor } from './gpu-postprocess.js';
 import { unmaskSchedule } from './unmask-schedule.js';
@@ -298,22 +298,51 @@ async function prepareInferenceInputs(text, numTargetTokens, tok, cfg, opts = {}
 
 // ─── Top-k unmask using partial selection ───────────────────────────────────
 
+// v3.8.0: True O(n) 3-way Quickselect for top-k unmasking (replaces O(n*k) selection sort)
 function topKUnmask(scores, pred, tokens, n, k) {
-  // Find k-th largest score using nth_element-style partition
-  // For small k (typically 2-300), a simple selection is fast enough
   const indices = new Int32Array(n);
   let count = 0;
   for (let i = 0; i < n; i++) {
     if (scores[i] > -Infinity) indices[count++] = i;
   }
-  // Partial sort: only find top k
-  for (let i = 0; i < Math.min(k, count); i++) {
-    let maxIdx = i;
-    for (let j = i + 1; j < count; j++) {
-      if (scores[indices[j]] > scores[indices[maxIdx]]) maxIdx = j;
+  const target = Math.min(k, count);
+  if (target <= 0) return;
+
+  if (target < count) {
+    let lo = 0;
+    let hi = count - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const a = scores[indices[lo]], b = scores[indices[mid]], c = scores[indices[hi]];
+      const pivotIdx = (a > b) ? (b > c ? mid : (a > c ? hi : lo)) : (a > c ? lo : (b > c ? hi : mid));
+      const pivotVal = scores[indices[pivotIdx]];
+      // 3-way partition descending: [lo..lt-1] > pivot, [lt..gt] == pivot, [gt+1..hi] < pivot
+      let lt = lo, i = lo, gt = hi;
+      while (i <= gt) {
+        const v = scores[indices[i]];
+        if (v > pivotVal) {
+          const tmp = indices[lt]; indices[lt] = indices[i]; indices[i] = tmp;
+          lt++; i++;
+        } else if (v < pivotVal) {
+          const tmp = indices[i]; indices[i] = indices[gt]; indices[gt] = tmp;
+          gt--;
+        } else {
+          i++;
+        }
+      }
+      if (target <= lt) {
+        hi = lt - 1;
+      } else if (target > gt + 1) {
+        lo = gt + 1;
+      } else {
+        break;
+      }
     }
-    if (maxIdx !== i) { const tmp = indices[i]; indices[i] = indices[maxIdx]; indices[maxIdx] = tmp; }
-    tokens[indices[i]] = BigInt(pred[indices[i]]);
+  }
+
+  for (let i = 0; i < target; i++) {
+    const idx = indices[i];
+    tokens[idx] = BigInt(pred[idx]);
   }
 }
 
@@ -456,6 +485,11 @@ async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layer
   // so no single Metal command buffer ever runs long enough to hang (~15-25 ms fence overhead/step, 100% stall-free).
   const useStrictPacing = gpuPacing === 'safe' || (gpuPacing !== 'fast' && lowMemory && numStep >= 28);
   const useMobileAutoPacing = gpuPacing !== 'fast' && lowMemory && !useStrictPacing;
+  let thermalBackoff = false;
+  let baselineSum = 0;
+  let baselineCount = 0;
+  let baselineStepMs = 0;
+  const recentStepMs = [];
   if (engine) {
     if (useStrictPacing) {
       engine.segments = 10;
@@ -477,7 +511,7 @@ async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layer
   for (let step = 0; step < numStep; step++) {
     // Let a pending 'cancel' message land, then honor it between steps
     await yieldMacrotask();
-    if (useStrictPacing && step > 0 && step % 4 === 0) {
+    if ((useStrictPacing || thermalBackoff) && step > 0 && step % 4 === 0) {
       await new Promise((r) => setTimeout(r, 8));
     } else if (useMobileAutoPacing && step > 0 && step % 5 === 0) {
       await new Promise((r) => setTimeout(r, 4));
@@ -512,7 +546,7 @@ async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layer
         if (tokens[i] !== bigMaskId) scores[i] = -Infinity;
     }
 
-    // Partial top-k using quickselect instead of full sort
+    // Partial top-k using O(n) quickselect
     topKUnmask(scores, pred, tokens, nPos, k);
 
     // Feed the new tokens to both passes (the engine reads them from tokens at the next step)
@@ -521,6 +555,27 @@ async function generateIterative(inp, cfg, numStep, guidanceScale, tShift, layer
         passes.setTarget(c, t, tokens[c * numTargetTokens + t]);
 
     const stepMs = performance.now() - stepT0;
+    // v3.8.0: Adaptive thermal pacing on mobile — if stepMs spikes >1.8x baseline (sustained 3 steps),
+    // automatically step up to 10 segments + 8 ms micro-cooldown to prevent Metal watchdog stalls.
+    if (engine && useMobileAutoPacing && !thermalBackoff) {
+      if (step >= 1 && step <= 3) {
+        baselineSum += stepMs;
+        baselineCount++;
+        if (baselineCount === 3) baselineStepMs = baselineSum / 3;
+      } else if (step >= 5 && baselineStepMs > 0) {
+        recentStepMs.push(stepMs);
+        if (recentStepMs.length > 3) recentStepMs.shift();
+        if (recentStepMs.length === 3) {
+          const avgRecent = (recentStepMs[0] + recentStepMs[1] + recentStepMs[2]) / 3;
+          if (avgRecent > baselineStepMs * 1.8 && avgRecent > 120) {
+            thermalBackoff = true;
+            engine.segments = 10;
+            engine.segWait = true;
+          }
+        }
+      }
+    }
+
     postMessage({
       type: 'progress', stage: 'generating', jobId: activeJobId,
       step: step + 1, numStep, stepMs: Math.round(stepMs),
@@ -671,6 +726,7 @@ async function loadEngine(adapter, man, source, decMan = null, decSource = null)
     audioDecoder = await AudioDecoder.load(engineDevice, decMan, decSource, {
       resident: !lowMemory,
       window: lowMemory ? 48 : 128,
+      preferWreg: lowMemory,
     });
   } else {
     audioDecoder = null;
@@ -1119,7 +1175,11 @@ async function synthesize(params) {
     const reply = { type: 'audio', jobId, sampleRate: config.sampling_rate, peak };
     if (params.outputInt16) {
       const pcm16 = float32ToInt16(pcm);
+      const stats = computeInt16StatsAndPeaks(pcm16, config.sampling_rate, 16);
       reply.pcm16 = pcm16;
+      reply.rms = stats.rms;
+      reply.peak = stats.peak || peak;
+      reply.peaks = stats.peaks;
       transfers.push(pcm16.buffer);
     } else {
       reply.pcm = pcm;

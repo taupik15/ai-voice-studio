@@ -21,7 +21,7 @@ import { fetchAndCacheManifestJson } from './model-files.js';
 import { AudioDecoder } from './engine/audio-decoder.js';
 import { timeStretch } from '../vendor/time-stretch.js';
 import { voicePitch, refInfoKey } from './voice-pitch.js';
-import { float32ToInt16, postProcessAudio, resolveWorkerWeights } from './shared-audio.js';
+import { float32ToInt16, postProcessAudio, computeInt16StatsAndPeaks, resolveWorkerWeights } from './shared-audio.js';
 
 const DECODER_FILES = 'engine/decoder-f32';
 const CACHE_NAME = 'omnivoice-models-v1';
@@ -37,7 +37,7 @@ const resolveDecoderSource = (url, localOnly = true) =>
     missingMessage: 'Bobot AudioDecoder lokal tidak ditemukan. Verifikasi OmniVoice Pro di Model Manager.',
   });
 
-async function ensureDecoder(base, { localOnly = true, windowSize = 48 } = {}) {
+async function ensureDecoder(base, { localOnly = true, windowSize = 48, preferWreg = false } = {}) {
   if (audioDecoder && gpuDevice) return audioDecoder;
 
   const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null);
@@ -75,6 +75,7 @@ async function ensureDecoder(base, { localOnly = true, windowSize = 48 } = {}) {
   audioDecoder = await AudioDecoder.load(gpuDevice, decMan, decSource, {
     resident: true,
     window: windowSize,
+    preferWreg,
   });
   return audioDecoder;
 }
@@ -100,10 +101,10 @@ self.onmessage = (e) => {
 
   queue = queue.then(async () => {
     if (msg.type === 'decode-batch') {
-      const { batchId, base, localOnly = true, window: win = 48, items = [] } = msg;
+      const { batchId, base, localOnly = true, window: win = 48, preferWreg = false, items = [] } = msg;
       try {
         postMessage({ type: 'progress', stage: 'decoding', detail: `Menyiapkan decoder terisolasi (${items.length} bagian)...` });
-        const dec = await ensureDecoder(base, { localOnly, windowSize: win });
+        const dec = await ensureDecoder(base, { localOnly, windowSize: win, preferWreg });
         postMessage({ type: 'progress', stage: 'decoding', detail: `Mendekode ${items.length} bagian audio...` });
 
         // P2-P05: Convert each decoded Float32Array immediately to compact Int16Array via onItem callback
@@ -120,11 +121,14 @@ self.onmessage = (e) => {
               trailMs: it.trailMs ?? 180,
             });
             const pcm16 = float32ToInt16(pcm);
+            const stats = computeInt16StatsAndPeaks(pcm16, loadedSampleRate, 16);
             outItems.push({
               jobId: it.jobId,
               chunkIndex: it.chunkIndex,
               pcm16,
-              peak,
+              peak: stats.peak || peak,
+              rms: stats.rms,
+              peaks: stats.peaks,
               sampleRate: loadedSampleRate,
             });
             transfers.push(pcm16.buffer);

@@ -7,6 +7,7 @@
 
 import { textToParadeeTokens } from '../js/arbo/g2p.js';
 import { applyAcousticDsp, peakNormalize } from '../js/arbo/dsp.js';
+import { trimAndFade } from '../vendor/audio-postprocess.js';
 
 const ORT_VERSION = '1.20.1';
 const ORT_RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
@@ -131,6 +132,45 @@ function f32ToI16(f32) {
   return out;
 }
 
+function computeInt16StatsAndPeaks(pcm16, sampleRate = 24000, buckets = 16) {
+  const len = pcm16?.length || 0;
+  const peaks = new Array(buckets).fill(0);
+  if (len === 0) return { rms: 0, peak: 0, peaks };
+  const frame = Math.max(1, Math.round(sampleRate * 0.02));
+  const minSq = 10 ** (-45 / 10);
+  let activeSum = 0;
+  let activeCount = 0;
+  let maxAbs = 0;
+  const inv = 1 / 32768;
+  for (let i = 0; i < len; i += frame) {
+    const end = Math.min(len, i + frame);
+    let fSum = 0;
+    for (let j = i; j < end; j++) {
+      const v = pcm16[j] * inv;
+      const a = v < 0 ? -v : v;
+      if (a > maxAbs) maxAbs = a;
+      fSum += v * v;
+    }
+    const meanSq = fSum / Math.max(1, end - i);
+    if (meanSq >= minSq) {
+      activeSum += meanSq;
+      activeCount++;
+    }
+  }
+  const step = Math.max(1, Math.floor(len / buckets));
+  for (let b = 0; b < buckets; b++) {
+    let pk = 0;
+    const s = b * step;
+    const e = Math.min(len, s + step);
+    for (let i = s; i < e; i++) {
+      const a = Math.abs(pcm16[i]) * inv;
+      if (a > pk) pk = a;
+    }
+    peaks[b] = pk;
+  }
+  return { rms: activeCount > 0 ? Math.sqrt(activeSum / activeCount) : 0, peak: maxAbs, peaks };
+}
+
 self.onmessage = async (e) => {
   const msg = e.data;
   if (!msg) return;
@@ -161,7 +201,16 @@ self.onmessage = async (e) => {
   }
 
   if (msg.type === 'synthesize') {
-    const { jobId, text, lang = 'id', speed = 1.0, dspRecipe = null, outputInt16 = true } = msg;
+    const {
+      jobId,
+      text,
+      lang = 'id',
+      speed = 1.0,
+      dspRecipe = null,
+      outputInt16 = true,
+      leadMs = 60,
+      trailMs = 100,
+    } = msg;
     try {
       if (!session || !vocabConfig) throw new Error('Model ArboTTS belum dimuat.');
 
@@ -187,10 +236,27 @@ self.onmessage = async (e) => {
         pcm = peakNormalize(pcm, 0.94);
       }
 
+      // v3.8.0: Smart outer-edge silence trim & 5 ms anti-click fade so multi-chunk joins are seamless
+      pcm = trimAndFade(pcm, 24000, { smartTrim: true, minRunMs: 35, leadMs, trailMs, fadeMs: 5 }).pcm;
+
       const latencyMs = Math.round(performance.now() - t0);
       if (outputInt16) {
         const pcm16 = f32ToI16(pcm);
-        postMessage({ type: 'audio', jobId, pcm16, sampleRate: 24000, ipa, latencyMs }, [pcm16.buffer]);
+        const stats = computeInt16StatsAndPeaks(pcm16, 24000, 16);
+        postMessage(
+          {
+            type: 'audio',
+            jobId,
+            pcm16,
+            sampleRate: 24000,
+            ipa,
+            latencyMs,
+            rms: stats.rms,
+            peak: stats.peak,
+            peaks: stats.peaks,
+          },
+          [pcm16.buffer]
+        );
       } else {
         postMessage({ type: 'audio', jobId, pcm, sampleRate: 24000, ipa, latencyMs }, [pcm.buffer]);
       }
