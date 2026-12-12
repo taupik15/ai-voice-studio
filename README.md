@@ -1,10 +1,10 @@
-# AI Voice Studio (v3.6.5 — High-Speed Studio)
+# AI Voice Studio (v3.6.6 — High-Speed Studio)
 
 Aplikasi web **100% statis (GitHub Pages)** untuk Text-to-Speech (TTS) multilingual, **Neural Zero-Shot Voice Cloning**, Voice Studio, dan Audio Production Studio langsung di browser (iPhone Safari/PWA, Android Chrome, dan Desktop) — **tanpa backend, tanpa server, dan tanpa API berbayar**.
 
 Seluruh bobot model AI diunduh langsung dari Hugging Face / CDN ke penyimpanan lokal browser (OPFS / IndexedDB / Cache Storage) dan tidak disimpan di repository GitHub.
 
-## Fitur Utama (v3.6.5)
+## Fitur Utama (v3.6.6)
 
 - **Dual Local AI Engine (Web Workers):**
   - **ArboTTS Fast (`Paradee-8M INT8`, ~8,6 MB):** WASM SIMD multi-worker pool (1–4 worker paralel, 45 dtk idle warm reuse di Desktop) + off-thread RBJ Biquad EQ & SOLA pitch-shift, mendukung Bahasa Indonesia & Inggris lengkap dengan ejaan angka, desimal, dan persen.
