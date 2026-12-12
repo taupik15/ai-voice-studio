@@ -14,7 +14,8 @@
 
 import { SPEAKERS } from './arbo/dsp.js';
 import { getArboModelData, releaseIdleDownloadWorker, HF_OMNIVOICE_BASE } from './model-manager.js';
-import { chunkText, PAUSE_TAG, DEFAULT_PAUSE_S } from '../vendor/text-chunker.js';\nimport { SentenceBuffer } from '../vendor/sentence-buffer.js';
+import { chunkText, PAUSE_TAG, DEFAULT_PAUSE_S } from '../vendor/text-chunker.js';
+import { SentenceBuffer } from '../vendor/sentence-buffer.js';
 import {
   writeJobChunk,
   writeJobToken,
