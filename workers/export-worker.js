@@ -54,11 +54,23 @@ async function deleteTempExportFile(fileName) {
   }
 }
 
-async function cleanupAllTempExportFiles() {
+async function cleanupAllTempExportFiles(preserveFiles = null) {
   if (!navigator?.storage?.getDirectory) return false;
+  const keep = new Set(Array.isArray(preserveFiles) ? preserveFiles.filter(Boolean) : []);
   try {
     const root = await navigator.storage.getDirectory();
-    await root.removeEntry(OPFS_EXPORTS_DIR, { recursive: true });
+    if (keep.size === 0) {
+      await root.removeEntry(OPFS_EXPORTS_DIR, { recursive: true });
+      return true;
+    }
+    const dir = await root.getDirectoryHandle(OPFS_EXPORTS_DIR, { create: false });
+    const toDelete = [];
+    for await (const [name] of dir.entries()) {
+      if (!keep.has(name)) toDelete.push(name);
+    }
+    for (const name of toDelete) {
+      await dir.removeEntry(name, { recursive: true }).catch(() => {});
+    }
     return true;
   } catch {
     return false;
@@ -200,8 +212,15 @@ function openJobIdb() {
   if (idbCache) return idbCache;
   idbCache = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => { idbCache = null; };
+      resolve(db);
+    };
+    req.onerror = () => {
+      idbCache = null;
+      reject(req.error);
+    };
   });
   return idbCache;
 }
@@ -967,7 +986,7 @@ self.onmessage = async (e) => {
   }
   if (msg.type === 'cleanup-export-temp') {
     if (msg.tempExportFile) await deleteTempExportFile(msg.tempExportFile);
-    else await cleanupAllTempExportFiles();
+    else await cleanupAllTempExportFiles(msg.preserveFiles || null);
     if (requestId != null) postMessage({ type: 'result', requestId, cleaned: true });
     return;
   }

@@ -128,6 +128,12 @@ self.onmessage = (e) => {
               sampleRate: loadedSampleRate,
             });
             transfers.push(pcm16.buffer);
+            // P2-1: Emit per-chunk heartbeat so 180s watchdog resets even on waveSize=30 mobile batches
+            postMessage({
+              type: 'progress',
+              stage: 'decoding',
+              detail: `Mendekode bagian ${i + 1}/${items.length}...`,
+            });
           },
           { retainResults: false }
         );

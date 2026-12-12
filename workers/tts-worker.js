@@ -1153,27 +1153,17 @@ let jobQueue = Promise.resolve();
 
 async function decodeBatchMessage(msg) {
   const { batchId, items = [] } = msg;
+  activeCancelBaseline = msg._cancelBaseline ?? cancelCounter;
   try {
     const C = config.num_audio_codebook;
     const sr = config.sampling_rate;
     postMessage({ type: 'progress', stage: 'decoding', detail: `Mendekode batch ${items.length} bagian audio...` });
-    let rawList;
-    if (audioDecoder) {
-      rawList = await audioDecoder.decodeBatch(
-        items.map((it) => ({ codes: it.tokens, T: it.tokenCount }))
-      );
-    } else {
-      rawList = [];
-      for (const it of items) {
-        const big = BigInt64Array.from(it.tokens, BigInt);
-        rawList.push(await decodeTokens(big, C, it.tokenCount, { quiet: true }));
-      }
-    }
     const outItems = [];
     const transfers = [];
-    for (let i = 0; i < items.length; i++) {
+    const pushProcessed = (i, rawPcm) => {
+      if (isCancelRequested()) throw new CancelledError('cancelled');
       const it = items[i];
-      const stretched = timeStretch(rawList[i], sr, it.tempo ?? 1.0);
+      const stretched = timeStretch(rawPcm, sr, it.tempo ?? 1.0);
       const { pcm, peak } = postProcessAudio(stretched, sr, it.normalize ?? true, {
         leadMs: it.leadMs ?? 120,
         trailMs: it.trailMs ?? 180,
@@ -1181,9 +1171,28 @@ async function decodeBatchMessage(msg) {
       const pcm16 = float32ToInt16(pcm);
       outItems.push({ jobId: it.jobId, chunkIndex: it.chunkIndex, pcm16, peak, sampleRate: sr });
       transfers.push(pcm16.buffer);
+    };
+    if (audioDecoder) {
+      await audioDecoder.decodeBatch(
+        items.map((it) => ({ codes: it.tokens, T: it.tokenCount })),
+        (i, rawPcm) => pushProcessed(i, rawPcm),
+        { retainResults: false }
+      );
+    } else {
+      for (let i = 0; i < items.length; i++) {
+        if (isCancelRequested()) throw new CancelledError('cancelled');
+        const it = items[i];
+        const big = BigInt64Array.from(it.tokens, BigInt);
+        const rawPcm = await decodeTokens(big, C, it.tokenCount, { quiet: true });
+        pushProcessed(i, rawPcm);
+      }
     }
     postMessage({ type: 'batch-decoded', batchId, items: outItems }, transfers);
   } catch (err) {
+    if (err instanceof CancelledError) {
+      postMessage({ type: 'error', batchId, code: 'aborted', message: 'Decode audio dibatalkan oleh pengguna.' });
+      return;
+    }
     postMessage({ type: 'error', batchId, code: errorCode(err), message: `Batch decode failed: ${err.message}` });
   }
 }
