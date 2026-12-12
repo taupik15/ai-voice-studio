@@ -211,36 +211,51 @@ export function englishWordToIpa(word) {
   if (!w) return "";
   if (EN_LEXICON[w]) return EN_LEXICON[w];
 
-  // Heuristic rule fallback for out-of-lexicon English words
-  let ipa = w
-    .replace(/tion\b/g, "ʃən")
-    .replace(/sion\b/g, "ʒən")
-    .replace(/cious\b/g, "ʃəs")
-    .replace(/tious\b/g, "ʃəs")
-    .replace(/ing\b/g, "ɪŋ")
-    .replace(/ed\b/g, "d")
-    .replace(/th/g, "θ")
-    .replace(/sh/g, "ʃ")
-    .replace(/ch/g, "tʃ")
-    .replace(/ph/g, "f")
-    .replace(/ee/g, "iː")
-    .replace(/oo/g, "uː")
-    .replace(/ea/g, "iː")
-    .replace(/oa/g, "oʊ")
-    .replace(/ai/g, "eɪ")
-    .replace(/ay/g, "eɪ")
-    .replace(/igh/g, "aɪ")
-    .replace(/qu/g, "kw")
-    .replace(/c(?=[eiy])/g, "s")
-    .replace(/c/g, "k")
-    .replace(/g/g, "ɡ")
-    .replace(/r/g, "ɹ")
-    .replace(/a/g, "æ")
-    .replace(/e/g, "ɛ")
-    .replace(/i/g, "ɪ")
-    .replace(/o/g, "ɒ")
-    .replace(/u/g, "ʌ");
-  return ipa;
+  // P2-F06: Single-pass left-to-right scan prevents chained vowel replacements from corrupting
+  // IPA diphthongs that contain Latin letters (e.g. oa->oʊ, ai/ay->eɪ, igh->aɪ).
+  const RULES = [
+    ["cious", "ʃəs", true],
+    ["tious", "ʃəs", true],
+    ["tion", "ʃən", true],
+    ["sion", "ʒən", true],
+    ["ing", "ɪŋ", true],
+    ["igh", "aɪ", false],
+    ["ed", "d", true],
+    ["th", "θ", false],
+    ["sh", "ʃ", false],
+    ["ch", "tʃ", false],
+    ["ph", "f", false],
+    ["ee", "iː", false],
+    ["oo", "uː", false],
+    ["ea", "iː", false],
+    ["oa", "oʊ", false],
+    ["ai", "eɪ", false],
+    ["ay", "eɪ", false],
+    ["qu", "kw", false],
+  ];
+  const SINGLE = { c: "k", g: "ɡ", r: "ɹ", a: "æ", e: "ɛ", i: "ɪ", o: "ɒ", u: "ʌ" };
+  let out = "";
+  let i = 0;
+  while (i < w.length) {
+    let matched = false;
+    for (const [pat, repl, endOnly] of RULES) {
+      if (w.startsWith(pat, i) && (!endOnly || i + pat.length === w.length)) {
+        out += repl;
+        i += pat.length;
+        matched = true;
+        break;
+      }
+    }
+    if (matched) continue;
+    const ch = w[i];
+    if (ch === "c" && i + 1 < w.length && "eiy".includes(w[i + 1])) {
+      out += "s";
+    } else {
+      out += SINGLE[ch] || ch;
+    }
+    i++;
+  }
+  return out;
 }
 
 /**
