@@ -9,7 +9,8 @@ Repository ini hanya berisi kode aplikasi statis (HTML, CSS, JavaScript). Bobot 
   - Lisensi: **Apache License 2.0** (lihat `workers/engine/LICENSE`).
 - **ArboTTS G2P, Lexicon & DSP Modules** (`js/arbo/g2p.js`, `js/arbo/en_dict.js`, `js/arbo/dsp.js`)
   - Sumber: [ARBO-TEAM/arbotts-demo](https://github.com/ARBO-TEAM/arbotts-demo)
-- **lamejs MP3 Encoder** (`vendor/lamejs.min.js`)
+- **lamejs MP3 Encoder** (`vendor/lamejs.min.js`, port LAME 3.98.4, unmodified)
+  - Sumber (*Corresponding Source*): [zhuker/lamejs](https://github.com/zhuker/lamejs)
   - Lisensi: **LGPL-3.0** (lihat `vendor/LICENSE-lamejs`).
 - **ONNX Runtime Web** (dimuat via CDN jsDelivr saat runtime)
   - Lisensi: **MIT License**.

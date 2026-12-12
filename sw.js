@@ -7,8 +7,21 @@
  *   without ever intercepting Hugging Face weights.
  */
 
-const SHELL_CACHE = 'ai-voice-studio-shell-v25';
+const SHELL_CACHE = 'ai-voice-studio-shell-v26';
 const RUNTIME_CACHE = 'ai-voice-studio-runtime-v1';
+
+const CORE_SHELL_ASSETS = new Set([
+  './',
+  './index.html',
+  './styles.css',
+  './manifest.json',
+  './js/app.js',
+  './js/engine-manager.js',
+  './js/model-manager.js',
+  './js/model-registry.js',
+  './js/storage-db.js',
+  './js/job-store.js',
+]);
 
 const SHELL_ASSETS = [
   './',
@@ -65,26 +78,59 @@ function isOrtRuntimeAsset(url) {
   return hostOk && url.pathname.includes('onnxruntime-web@') && /\.(mjs|js|wasm)$/i.test(url.pathname);
 }
 
+// F-15: Validate all core shell assets during install (never silently install a broken partial shell)
+// and avoid mid-render version skew by waiting for idle SKIP_WAITING when existing tabs are active.
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(SHELL_CACHE).then((cache) =>
-      Promise.allSettled(SHELL_ASSETS.map((asset) => cache.add(asset)))
-    )
-  );
-  self.skipWaiting();
+  event.waitUntil((async () => {
+    const cache = await caches.open(SHELL_CACHE);
+    const results = await Promise.allSettled(
+      SHELL_ASSETS.map(async (asset) => {
+        const resp = await fetch(new Request(asset, { cache: 'reload' }));
+        if (!resp || !resp.ok || resp.status !== 200) {
+          throw new Error(`HTTP ${resp?.status || 0} for ${asset}`);
+        }
+        await cache.put(asset, resp);
+        return asset;
+      })
+    );
+    const coreFailed = [];
+    const optFailed = [];
+    results.forEach((r, idx) => {
+      if (r.status === 'rejected') {
+        const asset = SHELL_ASSETS[idx];
+        if (CORE_SHELL_ASSETS.has(asset)) coreFailed.push(`${asset} (${r.reason?.message || 'error'})`);
+        else optFailed.push(asset);
+      }
+    });
+    if (optFailed.length > 0) {
+      console.warn('[sw] Optional assets failed precache:', optFailed.join(', '));
+    }
+    if (coreFailed.length > 0) {
+      throw new Error(`[sw] Core shell precache failed: ${coreFailed.join('; ')}`);
+    }
+    const existingClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    if (existingClients.length === 0) {
+      await self.skipWaiting();
+    }
+  })());
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data?.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys
-          .filter((k) => k.startsWith('ai-voice-studio-shell-') && k !== SHELL_CACHE)
-          .map((k) => caches.delete(k))
-      )
-    )
-  );
-  self.clients.claim();
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(
+      keys
+        .filter((k) => k.startsWith('ai-voice-studio-shell-') && k !== SHELL_CACHE)
+        .map((k) => caches.delete(k))
+    );
+    await self.clients.claim();
+  })());
 });
 
 self.addEventListener('fetch', (event) => {

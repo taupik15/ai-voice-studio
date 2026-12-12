@@ -1,10 +1,10 @@
-# AI Voice Studio (v3.6.6 — High-Speed Studio)
+# AI Voice Studio (v3.6.7 — High-Speed Studio)
 
 Aplikasi web **100% statis (GitHub Pages)** untuk Text-to-Speech (TTS) multilingual, **Neural Zero-Shot Voice Cloning**, Voice Studio, dan Audio Production Studio langsung di browser (iPhone Safari/PWA, Android Chrome, dan Desktop) — **tanpa backend, tanpa server, dan tanpa API berbayar**.
 
 Seluruh bobot model AI diunduh langsung dari Hugging Face / CDN ke penyimpanan lokal browser (OPFS / IndexedDB / Cache Storage) dan tidak disimpan di repository GitHub.
 
-## Fitur Utama (v3.6.6)
+## Fitur Utama (v3.6.7)
 
 - **Dual Local AI Engine (Web Workers):**
   - **ArboTTS Fast (`Paradee-8M INT8`, ~8,6 MB):** WASM SIMD multi-worker pool (1–4 worker paralel, 45 dtk idle warm reuse di Desktop) + off-thread RBJ Biquad EQ & SOLA pitch-shift, mendukung Bahasa Indonesia & Inggris lengkap dengan ejaan angka, desimal, dan persen.
@@ -22,4 +22,4 @@ Seluruh bobot model AI diunduh langsung dari Hugging Face / CDN ke penyimpanan l
 
 ## Catatan Lisensi & Privasi
 
-Seluruh teks, rekaman suara, dan audio hasil diproses **100% lokal di perangkat Anda**. Lihat `LICENSES.md` untuk detail lisensi model eksternal (termasuk lisensi **CC BY-NC** non-komersial untuk bobot OmniVoice).
+Seluruh teks, rekaman suara, dan audio hasil diproses **100% lokal di perangkat Anda** (tidak ada telemetri atau pengiriman ke server). Untuk fitur Stop/Resume dan Antrean, potongan naskah & token suara sementara disimpan lokal di IndexedDB/OPFS hingga selesai atau otomatis dibersihkan setelah 7 hari (dapat dihapus kapan saja melalui tombol **Buang** / **Hapus Semua**). Lihat `LICENSES.md` untuk detail lisensi model eksternal (termasuk lisensi **CC BY-NC** non-komersial untuk bobot OmniVoice dan **LGPL-3.0** untuk `lamejs`).
