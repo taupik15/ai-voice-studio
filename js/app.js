@@ -2802,11 +2802,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.7';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.8';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.7';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.8';
     }
 
     perfModal?.syncUI();

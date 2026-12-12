@@ -1469,8 +1469,10 @@ export class EngineManager {
     const DIFFUSION_WAVE_SIZE = Math.max(4, Math.min(40, prefWave));
     const maxEstT = items.reduce((mx, c) => Math.max(mx, (c.estTokens || 100) + 20), 64);
     const planTmax = useIsolatedMobile ? Math.min(260, Math.ceil(maxEstT / 32) * 32) : 0;
-    const estTextPromptTokens = Math.min(180, Math.ceil(((refText || '').length + 260) / 3) + 24);
-    const estRefFrames = refTokenFrames || (totalChunks > 1 ? planTmax : 0);
+    const maxChunkChars = items.reduce((mx, c) => Math.max(mx, (c.text || '').length), 0);
+    const estRefChars = refTokens ? (refText || '').length : (totalChunks > 1 ? (items[0]?.text || '').length : 0);
+    const estTextPromptTokens = Math.min(160, Math.ceil((estRefChars + maxChunkChars) * 0.65) + 32);
+    const estRefFrames = refTokenFrames || (totalChunks > 1 ? Math.min(planTmax, (items[0]?.estTokens || planTmax) + 15) : 0);
     const planLmax = useIsolatedMobile ? Math.ceil((estRefFrames + estTextPromptTokens + planTmax) / 64) * 64 : 0;
 
     const saveCheckpoint = async (status = 'running') => {
@@ -1691,14 +1693,13 @@ export class EngineManager {
                 pct = Math.min(progressScale, Math.round(frac * progressScale));
               }
               const stepLabel = msg.step && totalSteps ? `Langkah ${msg.step}/${totalSteps}` : msg.detail || 'Memproses...';
-              const etaTag = etaSec > 2 ? ` • Sisa ${formatEta(etaSec)}` : '';
               onProgress?.({
                 stage: msg.stage || 'generating',
                 percent: pct,
                 doneChunks: doneBefore,
                 totalChunks,
                 etaSec,
-                detail: totalChunks > 1 ? `Bagian ${i + 1}/${totalChunks} • ${stepLabel}${etaTag}` : stepLabel,
+                detail: totalChunks > 1 ? `Bagian ${i + 1}/${totalChunks} • ${stepLabel}` : stepLabel,
               });
             },
           }
