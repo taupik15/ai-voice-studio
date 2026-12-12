@@ -137,25 +137,41 @@ function solaStretch(input, alpha, sampleRate = 24000) {
   let outPos = hopOut;
   let lastBestIn = 0;
 
+  const evalCorr = (curIn) => {
+    let corr = 0;
+    let eOut = 0;
+    let eIn = 0;
+    for (let i = 0; i < hopOut; i += 2) {
+      const a = out[outPos + i];
+      const b = input[curIn + i];
+      corr += a * b;
+      eOut += a * a;
+      eIn += b * b;
+    }
+    const norm = Math.sqrt(eOut * eIn);
+    return norm > 1e-8 ? corr / norm : 0;
+  };
+
   for (let h = 1; h < numHops; h++) {
     let bestOffset = 0;
     let maxCorr = -Infinity;
-    for (let delta = -maxSearch; delta <= maxSearch; delta++) {
+    // v3.8.0: Coarse-to-fine search (step 4, then +/-3 refinement) cuts SOLA CPU time by ~75%
+    for (let delta = -maxSearch; delta <= maxSearch; delta += 4) {
       const curIn = inPos + delta;
       if (curIn < 0 || curIn + winSize > input.length) continue;
-      let corr = 0;
-      let eOut = 0;
-      let eIn = 0;
-      // Correlate strictly across the actual overlap zone [0..hopOut) with energy normalization
-      for (let i = 0; i < hopOut; i += 2) {
-        const a = out[outPos + i];
-        const b = input[curIn + i];
-        corr += a * b;
-        eOut += a * a;
-        eIn += b * b;
+      const score = evalCorr(curIn);
+      if (score > maxCorr) {
+        maxCorr = score;
+        bestOffset = delta;
       }
-      const norm = Math.sqrt(eOut * eIn);
-      const score = norm > 1e-8 ? corr / norm : 0;
+    }
+    const refineLo = Math.max(-maxSearch, bestOffset - 3);
+    const refineHi = Math.min(maxSearch, bestOffset + 3);
+    for (let delta = refineLo; delta <= refineHi; delta++) {
+      if (delta === bestOffset) continue;
+      const curIn = inPos + delta;
+      if (curIn < 0 || curIn + winSize > input.length) continue;
+      const score = evalCorr(curIn);
       if (score > maxCorr) {
         maxCorr = score;
         bestOffset = delta;
