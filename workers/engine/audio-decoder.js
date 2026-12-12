@@ -34,7 +34,7 @@ fn snake(y: vec4<f32>, a: vec4<f32>) -> vec4<f32> {
 
 // out[orow][n] = B[n] + Σ_(j, ci) W[z][j·cin + ci][n] · X[m + j·dil − pad][ci],  orow = m·omul + oadd + z
 // Epilogue: rmw (y += OUT, residual stream updated in place), raw (OUT = y), snake (SN = snake(y, AL)).
-function convWGSL({ TM, TN, RM, VN, KT }, { rmw = false, raw = false, snake = false }) {
+function convWGSL({ TM, TN, RM, VN, KT }, { rmw = false, raw = false, snake = false, wreg = false }) {
   const MT = TM * RM, NT = TN * VN * 4, THREADS = TM * TN, KT4 = KT / 4, NT4 = NT / 4;
   let b = 4;
   const decls = [];
@@ -44,7 +44,11 @@ function convWGSL({ TM, TN, RM, VN, KT }, { rmw = false, raw = false, snake = fa
   for (let i = 0; i < RM; i++) inner += `\n      let a${i} = As[(ly + ${i * TM}u) * ${KT4}u + k4];`;
   for (let kk = 0; kk < 4; kk++) {
     const ch = 'xyzw'[kk];
-    for (let v = 0; v < VN; v++) inner += `\n      let b${kk}_${v} = Ws[(k4 * 4u + ${kk}u) * ${NT4}u + ${v * TN}u + lx];`;
+    for (let v = 0; v < VN; v++) {
+      inner += wreg
+        ? `\n      let b${kk}_${v} = W[wB + (k0 + k4 * 4u + ${kk}u) * N4 + n0 / 4u + ${v * TN}u + lx];`
+        : `\n      let b${kk}_${v} = Ws[(k4 * 4u + ${kk}u) * ${NT4}u + ${v * TN}u + lx];`;
+    }
     for (let i = 0; i < RM; i++) for (let v = 0; v < VN; v++) inner += `\n      c${i}_${v} = fma(vec4<f32>(a${i}.${ch}), b${kk}_${v}, c${i}_${v});`;
   }
   let decl = '', store = '';
@@ -59,6 +63,11 @@ function convWGSL({ TM, TN, RM, VN, KT }, { rmw = false, raw = false, snake = fa
     }
   }`;
   }
+  const loadW = wreg ? '' : `
+    for (var e = li; e < ${KT * NT4}u; e += ${THREADS}u) {
+      let r = e / ${NT4}u; let c = e % ${NT4}u;
+      Ws[e] = W[wB + (k0 + r) * N4 + n0 / 4u + c];
+    }`;
   return `struct U { M: u32, N: u32, K: u32, cin: u32, tin: u32, dil: u32, pad: u32, omul: u32, oadd: i32, tout: u32, wz: u32, p0: u32 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read> X: array<vec4<f32>>;
@@ -67,7 +76,7 @@ function convWGSL({ TM, TN, RM, VN, KT }, { rmw = false, raw = false, snake = fa
 ${decls.join('\n')}
 ${SNAKE}
 var<workgroup> As: array<vec4<f32>, ${MT * KT4}>;
-var<workgroup> Ws: array<vec4<f32>, ${KT * NT4}>;
+${wreg ? '' : `var<workgroup> Ws: array<vec4<f32>, ${KT * NT4}>;`}
 @compute @workgroup_size(${TN}, ${TM})
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let m0 = wg.y * ${MT}u; let n0 = wg.x * ${NT}u; let lx = lid.x; let ly = lid.y;
@@ -80,11 +89,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
       var v = vec4<f32>(0.0);
       if (src >= 0 && src < i32(u.tin)) { v = X[u32(src) * cin4 + ci4 + c]; }
       As[e] = v;
-    }
-    for (var e = li; e < ${KT * NT4}u; e += ${THREADS}u) {
-      let r = e / ${NT4}u; let c = e % ${NT4}u;
-      Ws[e] = W[wB + (k0 + r) * N4 + n0 / 4u + c];
-    }
+    }${loadW}
     workgroupBarrier();
     for (var k4 = 0u; k4 < ${KT4}u; k4++) {${inner}
     }
@@ -136,13 +141,17 @@ export class AudioDecoder {
   // manifest: parsed decoder-<dtype>.json; source: { read(offset, bytes) -> ArrayBuffer } over its .bin
   // resident: keep 85 MB weights on GPU between decodes (false on mobile saves 85 MB during diffusion!)
   // window: frames decoded per window (smaller on mobile bounds peak working buffer RAM)
-  static async load(device, manifest, source, { resident = true, window = WINDOW } = {}) {
+  static async load(device, manifest, source, { resident = true, window = WINDOW, preferWreg = false } = {}) {
     if (manifest.version !== 1) throw new Error(`decoder: weights in format ${manifest.version}, this code reads format 1`);
     const d = new AudioDecoder(device, manifest, source, { resident, window });
     if (resident) await d.loadWeights();
     const { codebooks, codebook_size: V, hidden } = d.cfg;
     const C = d.cfg.blocks.at(-1).cout;
-    const variants = { snake: { snake: true }, rawSnake: { raw: true, snake: true }, rmwSnake: { rmw: true, snake: true } };
+    const variants = {
+      snake: { snake: true, wreg: !!preferWreg },
+      rawSnake: { raw: true, snake: true, wreg: !!preferWreg },
+      rmwSnake: { rmw: true, snake: true, wreg: !!preferWreg },
+    };
     const jobs = [['embed', EMBED(codebooks, V, hidden)], ['out', OUTCONV(C)]];
     for (const [k, epi] of Object.entries(variants)) for (const [tk, cfg] of [['wide', CFG_WIDE], ['narrow', CFG_NARROW]]) jobs.push([`${k}.${tk}`, convWGSL(cfg, epi)]);
     const pipes = await Promise.all(jobs.map(([k, code]) => compile(device, code, `dec ${k}`)));
