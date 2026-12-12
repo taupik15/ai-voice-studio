@@ -119,10 +119,13 @@ function solaStretch(input, alpha, sampleRate = 24000) {
   const hopIn = Math.round(hopOut / alpha);
   const maxSearch = Math.round(sampleRate * 0.008);
 
-  const numHops = Math.floor((input.length - winSize - maxSearch) / hopIn);
+  const numHops = Math.floor((input.length - winSize) / hopIn);
   if (numHops <= 1) return input;
 
-  const outLen = numHops * hopOut + winSize;
+  // P2-P07: Preserve remaining tail (~33 ms) after final hop and normalize overlap correlation
+  const lastInEnd = Math.min(input.length, (numHops - 1) * hopIn + winSize);
+  const tailRem = Math.max(0, input.length - lastInEnd);
+  const outLen = (numHops - 1) * hopOut + winSize + tailRem;
   const out = new Float32Array(outLen);
   const window = new Float32Array(winSize);
   for (let i = 0; i < winSize; i++) {
@@ -135,6 +138,7 @@ function solaStretch(input, alpha, sampleRate = 24000) {
 
   let inPos = hopIn;
   let outPos = hopOut;
+  let lastBestIn = 0;
 
   for (let h = 1; h < numHops; h++) {
     let bestOffset = 0;
@@ -143,22 +147,50 @@ function solaStretch(input, alpha, sampleRate = 24000) {
       const curIn = inPos + delta;
       if (curIn < 0 || curIn + winSize > input.length) continue;
       let corr = 0;
-      for (let i = 0; i < winSize; i += 2) {
-        corr += out[outPos + i] * input[curIn + i];
+      let eOut = 0;
+      let eIn = 0;
+      // Correlate strictly across the actual overlap zone [0..hopOut) with energy normalization
+      for (let i = 0; i < hopOut; i += 2) {
+        const a = out[outPos + i];
+        const b = input[curIn + i];
+        corr += a * b;
+        eOut += a * a;
+        eIn += b * b;
       }
-      if (corr > maxCorr) {
-        maxCorr = corr;
+      const norm = Math.sqrt(eOut * eIn);
+      const score = norm > 1e-8 ? corr / norm : 0;
+      if (score > maxCorr) {
+        maxCorr = score;
         bestOffset = delta;
       }
     }
 
     const bestIn = inPos + bestOffset;
+    lastBestIn = bestIn;
     for (let i = 0; i < winSize; i++) {
       out[outPos + i] += input[bestIn + i] * window[i];
     }
 
     inPos += hopIn;
     outPos += hopOut;
+  }
+
+  // Smoothly blend any remaining audio tail so final consonant/syllable is never truncated
+  if (tailRem > 0) {
+    const tailSrcStart = Math.max(0, input.length - tailRem);
+    const tailDstStart = (numHops - 1) * hopOut + winSize;
+    const blendLen = Math.min(hopOut, tailRem, tailDstStart);
+    for (let i = 0; i < tailRem; i++) {
+      const sample = input[tailSrcStart + i];
+      if (i < blendLen && lastBestIn + winSize + i < input.length) {
+        const w = (i + 1) / (blendLen + 1);
+        out[tailDstStart - blendLen + i] = out[tailDstStart - blendLen + i] * (1 - w) + sample * w;
+      }
+      if (tailDstStart + i < out.length) {
+        const fadeOut = i >= tailRem - 32 ? (tailRem - 1 - i) / 32 : 1;
+        out[tailDstStart + i] = sample * Math.max(0, fadeOut);
+      }
+    }
   }
 
   return out;
@@ -287,10 +319,24 @@ export function estimateF0(channelData, sampleRate) {
   const minLag = Math.floor(sampleRate / maxFreq);
   const maxLag = Math.floor(sampleRate / minFreq);
 
-  // Take up to 2 seconds segment from the center
-  const center = Math.floor(channelData.length / 2);
+  // P2-F11: Scan 0.5 s windows to pick the highest-energy voiced segment instead of blindly slicing
+  // the exact center (which may fall inside a mid-clip silence pause and default to 130 Hz male).
   const frameLen = Math.min(Math.floor(sampleRate * 1.5), channelData.length);
-  const start = Math.max(0, center - Math.floor(frameLen / 2));
+  let start = Math.max(0, Math.floor(channelData.length / 2) - Math.floor(frameLen / 2));
+  if (channelData.length > frameLen) {
+    const winStep = Math.max(1, Math.floor(sampleRate * 0.5));
+    let bestCenter = Math.floor(channelData.length / 2);
+    let bestEnergy = -1;
+    for (let pos = 0; pos + winStep <= channelData.length; pos += winStep) {
+      let e = 0;
+      for (let i = pos; i < pos + winStep; i += 4) e += channelData[i] * channelData[i];
+      if (e > bestEnergy) {
+        bestEnergy = e;
+        bestCenter = pos + Math.floor(winStep / 2);
+      }
+    }
+    start = Math.max(0, Math.min(channelData.length - frameLen, bestCenter - Math.floor(frameLen / 2)));
+  }
   const segment = channelData.slice(start, start + frameLen);
 
   let bestLag = 0;

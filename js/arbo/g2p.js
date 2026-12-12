@@ -193,14 +193,28 @@ export function spellNumberEn(n) {
     if (rem > 0) res.push(...spellNumberEn(rem));
     return res;
   }
-  if (n < 1000000) {
+  if (n < 1_000_000) {
     const th = Math.floor(n / 1000);
     const rem = n % 1000;
     const res = [...spellNumberEn(th), "thousand"];
     if (rem > 0) res.push(...spellNumberEn(rem));
     return res;
   }
-  return [n.toString()];
+  if (n < 1_000_000_000) {
+    const m = Math.floor(n / 1_000_000);
+    const rem = n % 1_000_000;
+    const res = [...spellNumberEn(m), "million"];
+    if (rem > 0) res.push(...spellNumberEn(rem));
+    return res;
+  }
+  if (n <= 999_999_999_999) {
+    const b = Math.floor(n / 1_000_000_000);
+    const rem = n % 1_000_000_000;
+    const res = [...spellNumberEn(b), "billion"];
+    if (rem > 0) res.push(...spellNumberEn(rem));
+    return res;
+  }
+  return String(n).split("").map((d) => EN_NUM_ONES[parseInt(d, 10)] || d);
 }
 
 /**
@@ -355,14 +369,14 @@ function spellNumericTokenEn(raw) {
   const decMatch = clean.match(/^(\d+)\.(\d+)$/);
   if (decMatch) {
     const intPart = parseInt(decMatch[1], 10);
-    const intWords = Number.isSafeInteger(intPart) && intPart <= 999_999
+    const intWords = Number.isSafeInteger(intPart) && intPart <= 999_999_999_999
       ? spellNumberEn(intPart)
       : decMatch[1].split("").map((d) => EN_NUM_ONES[parseInt(d, 10)]);
     const fracWords = decMatch[2].split("").map((d) => EN_NUM_ONES[parseInt(d, 10)]);
     return [...intWords, "point", ...fracWords];
   }
   const numVal = parseInt(clean, 10);
-  if (Number.isSafeInteger(numVal) && numVal >= 0 && numVal <= 999_999) {
+  if (Number.isSafeInteger(numVal) && numVal >= 0 && numVal <= 999_999_999_999) {
     return spellNumberEn(numVal);
   }
   return clean.split("").map((d) => EN_NUM_ONES[parseInt(d, 10)] || d);
