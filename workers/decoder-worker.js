@@ -106,29 +106,31 @@ self.onmessage = (e) => {
         const dec = await ensureDecoder(base, { localOnly, windowSize: win });
         postMessage({ type: 'progress', stage: 'decoding', detail: `Mendekode ${items.length} bagian audio...` });
 
-        const rawList = await dec.decodeBatch(
-          items.map((it) => ({ codes: it.tokens, T: it.tokenCount }))
-        );
-
+        // P2-P05: Convert each decoded Float32Array immediately to compact Int16Array via onItem callback
+        // so 18-30 Float32Array chunks never accumulate in worker RAM simultaneously!
         const outItems = [];
         const transfers = [];
-        for (let i = 0; i < items.length; i++) {
-          const it = items[i];
-          const stretched = timeStretch(rawList[i], loadedSampleRate, it.tempo ?? 1.0);
-          const { pcm, peak } = postProcessAudio(stretched, loadedSampleRate, it.normalize ?? true, {
-            leadMs: it.leadMs ?? 120,
-            trailMs: it.trailMs ?? 180,
-          });
-          const pcm16 = float32ToInt16(pcm);
-          outItems.push({
-            jobId: it.jobId,
-            chunkIndex: it.chunkIndex,
-            pcm16,
-            peak,
-            sampleRate: loadedSampleRate,
-          });
-          transfers.push(pcm16.buffer);
-        }
+        await dec.decodeBatch(
+          items.map((it) => ({ codes: it.tokens, T: it.tokenCount })),
+          (i, rawPcm) => {
+            const it = items[i];
+            const stretched = timeStretch(rawPcm, loadedSampleRate, it.tempo ?? 1.0);
+            const { pcm, peak } = postProcessAudio(stretched, loadedSampleRate, it.normalize ?? true, {
+              leadMs: it.leadMs ?? 120,
+              trailMs: it.trailMs ?? 180,
+            });
+            const pcm16 = float32ToInt16(pcm);
+            outItems.push({
+              jobId: it.jobId,
+              chunkIndex: it.chunkIndex,
+              pcm16,
+              peak,
+              sampleRate: loadedSampleRate,
+            });
+            transfers.push(pcm16.buffer);
+          },
+          { retainResults: false }
+        );
 
         cleanup();
         postMessage({ type: 'batch-decoded', batchId, items: outItems }, transfers);

@@ -121,8 +121,6 @@ let onDownloadOk = null;
 function approveDownload() { downloadOk = true; onDownloadOk?.(); onDownloadOk = null; }
 function downloadApproved() { return downloadOk ? Promise.resolve() : new Promise((resolve) => { onDownloadOk = resolve; }); }
 
-// The memory check starts once app.js has noted it (its 'memory-check-go'), see probeMemory
-let onMemoryGo = null;
 
 // Whether model files were stored on this device before (a download agreed to then, maybe by
 // an earlier version): the engine's on disk, ONNX Runtime's in the Cache API. No network.
@@ -676,39 +674,8 @@ function releaseEngine() {
   enginePlan = engine = audioDecoder = engineDevice = null;
 }
 
-// Whether `bytes` of GPU memory can be held at once, on a device of its own: 64 MB buffers,
-// each cleared on the GPU so it is really backed, then freed. Where they don't fit, the system
-// reports out-of-memory, or (iOS) kills the tab, which app.js notices on the next load.
-async function probeMemory(bytes) {
-  const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null);
-  if (!adapter) return false;
-  const device = await adapter.requestDevice();
-  const PIECE = 64 << 20;
-  const bufs = [];
-  let ok = true;
-  try {
-    device.pushErrorScope('out-of-memory');
-    for (let left = bytes; left > 0; left -= PIECE) {
-      const b = device.createBuffer({ size: Math.min(PIECE, left), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      bufs.push(b);
-      const enc = device.createCommandEncoder();
-      enc.clearBuffer(b);
-      device.queue.submit([enc.finish()]);
-      await device.queue.onSubmittedWorkDone(); // piece by piece, so the system sees it grow
-    }
-    await new Promise((r) => setTimeout(r, 300)); // and has a moment to object
-    if (await device.popErrorScope()) ok = false;
-  } catch { ok = false; }
-  for (const b of bufs) b.destroy();
-  device.destroy();
-  return ok;
-}
-
-// lowMemory: phones and tablets, see lowMemory above; there ONNX Runtime (~2.4 GB) never fits,
-// so there is no fallback. probeBytes: the memory check before the download (probeMemory).
-// confirmDownload: ask before downloading. Where no model was ever stored, before anything at
-// all goes over the network (storedBefore); otherwise in downloadFiles, when a file is missing
-async function init({ modelBaseUrl, forceCPU = false, confirmDownload = false, lowMemory: lm = false, probeBytes = 0, localOnly = false, skipDecoder = false }) {
+// lowMemory: phones and tablets; there ONNX Runtime (~2.4 GB) never fits, so there is no fallback.
+async function init({ modelBaseUrl, forceCPU = false, confirmDownload = false, lowMemory: lm = false, localOnly = false, skipDecoder = false }) {
   lowMemory = lm;
   initLocalOnly = !!localOnly;
   initSkipDecoder = !!skipDecoder;
@@ -718,15 +685,6 @@ async function init({ modelBaseUrl, forceCPU = false, confirmDownload = false, l
     if (!adapter && lowMemory) {
       postMessage({ type: 'error', code: 'no-engine', message: "This browser can't run the voice model on a phone or tablet: it needs WebGPU with 16-bit floats (iOS or iPadOS 26 in any browser, or Chrome 121 or newer on Android)." });
       return;
-    }
-    // On the device only: a phone that can't hold the model hears so before being asked to download it
-    if (adapter && probeBytes) {
-      postMessage({ type: 'progress', stage: 'loading', phase: 'memory', detail: 'Checking memory...' });
-      // app.js notes the check before it runs: if iOS kills the tab, the next load knows why
-      await new Promise((resolve) => { onMemoryGo = resolve; postMessage({ type: 'memory-check', state: 'start' }); });
-      const ok = await probeMemory(probeBytes);
-      postMessage({ type: 'memory-check', ok });
-      if (!ok) return; // app.js explains
     }
     if (confirmDownload && !await storedBefore()) {
       // The size is an estimate here: the exact one would take a request to Hugging Face
@@ -997,12 +955,17 @@ async function encodeRefPcm(refAudio) {
 
 // Expand a flat Int32Array [C*T] into the nested [C][T] number arrays that
 // prepareInferenceInputs consumes.
-function expandTokens(flat, C) {
+// F-12: Defensively clamp expanded reference tokens to [0, vocabSize - 1] so shader EMBED never reads OOB
+function expandTokens(flat, C, vocabSize = 1025) {
+  const maxId = Math.max(0, (vocabSize || 1025) - 1);
   const T = Math.floor(flat.length / C);
   const out = [];
   for (let c = 0; c < C; c++) {
     const row = new Array(T);
-    for (let t = 0; t < T; t++) row[t] = flat[c * T + t];
+    for (let t = 0; t < T; t++) {
+      const raw = Number(flat[c * T + t]);
+      row[t] = Number.isFinite(raw) ? Math.max(0, Math.min(maxId, Math.trunc(raw))) : 0;
+    }
     out.push(row);
   }
   return out;
@@ -1064,7 +1027,7 @@ async function synthesize(params) {
     // 3. raw PCM without encoder — warn and proceed uncloned
     let refAudioTokens = null;
     if (refTokens && refTokens.length >= C) {
-      refAudioTokens = expandTokens(refTokens, C);
+      refAudioTokens = expandTokens(refTokens, C, config.audio_vocab_size || 1025);
       postMessage({ type: 'progress', stage: 'encoding', detail: `Using cached voice (${refAudioTokens[0].length} tokens)` });
     } else if (refAudio && await ensureEncoder()) {
       postMessage({ type: 'progress', stage: 'encoding', detail: 'Encoding reference audio...' });
@@ -1242,7 +1205,6 @@ self.onmessage = (e) => {
   const msg = e.data;
   if (msg.type === 'cancel') { cancelCounter++; return; }
   if (msg.type === 'start-download') { approveDownload(); return; }
-  if (msg.type === 'memory-check-go') { onMemoryGo?.(); onMemoryGo = null; return; }
   // Snapshot the cancel counter at arrival so a cancel that lands while this
   // job is still queued (e.g. behind an encode) is honored when it runs.
   if (msg.type === 'synthesize') msg._cancelBaseline = cancelCounter;

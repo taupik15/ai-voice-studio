@@ -288,6 +288,9 @@ function estimateJoinedSamples(chunksMeta, sampleRate) {
 
   for (let i = 0; i < chunksMeta.length; i++) {
     const cm = chunksMeta[i];
+    if (i === 0 && (cm.pauseBeforeMs || 0) > 0) {
+      total += Math.max(0, Math.round((cm.pauseBeforeMs / 1000) * sampleRate));
+    }
     let curLen = cm.samples || 0;
 
     if (pendingTailLen > 0) {
@@ -334,6 +337,13 @@ async function streamJoinedJobPcm(jobId, chunksMeta, gains, sampleRate, { onPcm,
   for (let i = 0; i < chunksMeta.length; i++) {
     checkCancel?.();
     const cm = chunksMeta[i];
+    if (i === 0 && (cm.pauseBeforeMs || 0) > 0) {
+      const leadGap = Math.max(0, Math.round((cm.pauseBeforeMs / 1000) * sampleRate));
+      if (leadGap > 0) {
+        onSilence(leadGap);
+        totalSamples += leadGap;
+      }
+    }
     const raw = await readChunkInt16(jobId, cm);
     let cur = applyGainInt16(raw, gains[i]);
 
@@ -417,8 +427,70 @@ async function buildStreamedWavBlob(jobId, chunksMeta, gains, sampleRate, onProg
       }
     }
   }
-  const blobParts = [null]; // slot 0 reserved for 44-byte WAV header
   const checkCancel = () => checkExportCancelled(requestId);
+
+  // F-07: For long audio (> 16 MiB, ~5.8 min mono 24 kHz), stream WAV directly into OPFS via SyncAccessHandle
+  // so worker RAM stays flat (~1 chunk) instead of accumulating 100+ MB of Int16 buffers in memory!
+  const estSamples = estimateJoinedSamples(chunksMeta, sampleRate);
+  const estBytes = 44 + estSamples * 2;
+  if (estBytes > 16 * 1024 * 1024 && canUseOpfsSyncHandle()) {
+    const tmpName = `wav_${Date.now()}_${requestId ?? 0}.wav`;
+    let access = null;
+    let fh = null;
+    let succeeded = false;
+    try {
+      const dir = await getExportsOpfsDir(true);
+      fh = await dir.getFileHandle(tmpName, { create: true });
+      access = await fh.createSyncAccessHandle();
+      access.truncate(0);
+      const placeholderHdr = buildWavHeader(0, sampleRate);
+      access.write(placeholderHdr, { at: 0 });
+      let writePos = 44;
+      const zeroSlice = new Uint8Array(Math.min(sampleRate, 24000) * 2);
+
+      const totalSamples = await streamJoinedJobPcm(jobId, chunksMeta, gains, sampleRate, {
+        checkCancel,
+        onPcm(pcm16) {
+          checkCancel();
+          const u8 = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
+          access.write(u8, { at: writePos });
+          writePos += u8.byteLength;
+        },
+        onSilence(samples) {
+          let leftBytes = samples * 2;
+          while (leftBytes > 0) {
+            checkCancel();
+            const take = Math.min(leftBytes, zeroSlice.byteLength);
+            const view = take === zeroSlice.byteLength ? zeroSlice : zeroSlice.subarray(0, take);
+            access.write(view, { at: writePos });
+            writePos += take;
+            leftBytes -= take;
+          }
+        },
+        onChunkDone(done, total) {
+          onProgress?.(Math.min(99, Math.round((done / total) * 100)));
+        },
+      });
+
+      checkCancel();
+      access.write(buildWavHeader(totalSamples, sampleRate), { at: 0 });
+      access.flush();
+      succeeded = true;
+      access.close();
+      access = null;
+      const file = await fh.getFile();
+      return { blob: file, totalSamples, tempExportFile: tmpName, usedOpfsStreaming: true };
+    } catch (err) {
+      if (access) { try { access.close(); } catch { /* ignore */ } access = null; }
+      if (!succeeded) await deleteTempExportFile(tmpName).catch(() => {});
+      if (err?.name === 'AbortError' || err?.code === 'aborted') throw err;
+      console.warn('[export-worker] OPFS streaming WAV fallback to Blob:', err?.message);
+    } finally {
+      if (access) { try { access.close(); } catch { /* ignore */ } }
+    }
+  }
+
+  const blobParts = [null]; // slot 0 reserved for 44-byte WAV header
   const totalSamples = await streamJoinedJobPcm(jobId, chunksMeta, gains, sampleRate, {
     checkCancel,
     onPcm(pcm16) {
@@ -436,7 +508,7 @@ async function buildStreamedWavBlob(jobId, chunksMeta, gains, sampleRate, onProg
 
   checkCancel();
   blobParts[0] = buildWavHeader(totalSamples, sampleRate);
-  return { blob: new Blob(blobParts, { type: 'audio/wav' }), totalSamples };
+  return { blob: new Blob(blobParts, { type: 'audio/wav' }), totalSamples, tempExportFile: null, usedOpfsStreaming: false };
 }
 
 /**
@@ -902,7 +974,7 @@ self.onmessage = async (e) => {
 
   try {
     if (msg.type === 'assemble-wav') {
-      const { blob, totalSamples } = await buildStreamedWavBlob(
+      const res = await buildStreamedWavBlob(
         msg.jobId,
         msg.chunksMeta,
         msg.gains,
@@ -911,7 +983,14 @@ self.onmessage = async (e) => {
         requestId,
         msg.expectedTotalChunks ?? null
       );
-      postMessage({ type: 'result', requestId, blob, totalSamples });
+      postMessage({
+        type: 'result',
+        requestId,
+        blob: res.blob,
+        totalSamples: res.totalSamples,
+        tempExportFile: res.tempExportFile || null,
+        usedOpfsStreaming: !!res.usedOpfsStreaming,
+      });
     } else if (msg.type === 'export-mp3-job') {
       const blob = await exportMp3FromJob(
         msg.jobId,
