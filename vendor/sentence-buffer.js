@@ -70,7 +70,7 @@ export class SentenceBuffer {
 
   flush() {
     const cleaned = cleanForTts(this.buf);
-    if (cleaned) this.onSentence(cleaned);
+    if (cleaned) this.onSentence(cleaned, { isContinuation: false });
     this.buf = '';
   }
 
@@ -97,7 +97,7 @@ export class SentenceBuffer {
       const effectiveMin = cjkPunct || CJK_KANA_RE.test(cleaned) ? Math.min(this.minChars, 6) : this.minChars;
 
       if (cleaned.length >= effectiveMin) {
-        this.onSentence(cleaned);
+        this.onSentence(cleaned, { isContinuation: false });
         this.buf = this.buf.slice(pos);
         searchStart = 0;
       } else {
@@ -123,8 +123,13 @@ export class SentenceBuffer {
       }
 
       const cleaned = cleanForTts(this.buf.slice(0, splitPos));
-      if (cleaned) this.onSentence(cleaned);
-      this.buf = this.buf.slice(splitPos);
+      const rest = this.buf.slice(splitPos);
+      const endsWithSentencePunct = /[.!?;:。！？；：]\s*$/.test(cleaned);
+      if (cleaned) {
+        // P2-F05: Mark mid-sentence force splits as continuation so downstream uses 14 ms crossfade (no 300 ms dead gap)
+        this.onSentence(cleaned, { isContinuation: !endsWithSentencePunct && rest.trim().length > 0 });
+      }
+      this.buf = rest;
     }
   }
 }

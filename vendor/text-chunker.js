@@ -130,14 +130,18 @@ function chunkSegment(norm, est, { budget = CHUNK_TOKEN_BUDGET, minTail = MIN_TA
   if (!/[\p{L}\p{N}]/u.test(norm)) return [];
 
   const units = [];
-  const sb = new SentenceBuffer({ minChars: 18, maxChars: 280, onSentence: (s) => units.push(s) });
+  const sb = new SentenceBuffer({
+    minChars: 18,
+    maxChars: 280,
+    onSentence: (text, meta) => units.push({ text, boundary: meta?.isContinuation ? 'continuation' : 'sentence' }),
+  });
   sb.addText(norm + ' ');
   sb.flush();
   if (units.length === 0) return [];
 
   // Greedy packing against budget while preserving continuation vs sentence boundary tags
   const chunks = [];
-  const queue = units.map((text) => ({ text, boundary: 'sentence' }));
+  const queue = units.map((u) => ({ text: u.text, boundary: u.boundary }));
   let current = '';
   let currentBoundary = 'sentence';
 
