@@ -93,6 +93,7 @@ export class EngineManager {
     this._exportCancelling = false;
     this._exportCancelTimer = null;
     this._exportUnloadTimer = null;
+    this._protectedTempWav = null; // P1-1: never delete OPFS WAV currently loaded in <audio> player
     this._encoderOnOmni = false;
     this._cloningAborted = false;
 
@@ -266,14 +267,23 @@ export class EngineManager {
     if (this._arboPending.size > 0 || this._arboSpawning.size > 0) {
       this.unload('arbo');
     }
-    // v3.6.4: Also abort WAV assembly if cancel arrives during the 99% assembleWavFromJob phase
+    // v3.7.0 (P1-2): Abort WAV assembly cleanly with _exportCancelling window so lowMemory devices
+    // do not prematurely terminate exportWorker while OPFS SyncAccessHandle is still closing.
     if (this.exportWorker && this.exportPending.size > 0) {
-      const abortErr = this._abortError('Penyusunan audio dibatalkan oleh pengguna.');
-      for (const [reqId, req] of this.exportPending.entries()) {
-        if (req.kind !== 'assemble-wav') continue;
-        try { this.exportWorker.postMessage({ type: 'cancel-export', targetRequestId: reqId }); } catch { /* ignore */ }
-        this.exportPending.delete(reqId);
-        req.reject(abortErr);
+      const wavEntries = [...this.exportPending.entries()].filter(([, req]) => req.kind === 'assemble-wav');
+      if (wavEntries.length > 0) {
+        this._exportCancelling = true;
+        clearTimeout(this._exportCancelTimer);
+        clearTimeout(this._exportUnloadTimer);
+        const abortErr = this._abortError('Penyusunan audio dibatalkan oleh pengguna.');
+        for (const [reqId, req] of wavEntries) {
+          try { this.exportWorker.postMessage({ type: 'cancel-export', targetRequestId: reqId }); } catch { /* ignore */ }
+          this.exportPending.delete(reqId);
+          req.reject(abortErr);
+        }
+        this._scheduleExportCancelCleanup(this.exportWorker, {
+          preserveFiles: this._protectedTempWav ? [this._protectedTempWav] : null,
+        });
       }
     }
   }
@@ -428,7 +438,40 @@ export class EngineManager {
     };
   }
 
-  cancelExport() {
+  setProtectedTempWav(tempWavFile = null) {
+    this._protectedTempWav = tempWavFile || null;
+  }
+
+  _scheduleExportCancelCleanup(w, { preserveFiles = null } = {}) {
+    const keepList = Array.isArray(preserveFiles) && preserveFiles.length > 0
+      ? preserveFiles.filter(Boolean)
+      : this._protectedTempWav
+      ? [this._protectedTempWav]
+      : null;
+
+    // Give worker a clean window to abort stream loop, close SyncAccessHandle, and delete OPFS temp file
+    this._exportCancelTimer = setTimeout(() => {
+      this._exportCancelTimer = null;
+      if (this.exportWorker === w && this.exportPending.size === 0) {
+        try {
+          w.postMessage({ type: 'cleanup-export-temp', tempExportFile: null, preserveFiles: keepList });
+        } catch { /* ignore */ }
+        this._exportUnloadTimer = setTimeout(() => {
+          this._exportUnloadTimer = null;
+          this._exportCancelling = false;
+          if (this.capabilities.lowMemory && this.exportWorker === w && this.exportPending.size === 0) {
+            this.unload('export');
+          }
+          // Fallback direct OPFS cleanup in case worker terminated before processing cleanup message
+          this.cleanupExportTemp(null, { preserveFiles: keepList }).catch(() => {});
+        }, 350);
+      } else {
+        this._exportCancelling = false;
+      }
+    }, 250);
+  }
+
+  cancelExport({ preserveFiles = null } = {}) {
     if (!this.exportWorker || this.exportPending.size === 0) return false;
     this._exportCancelling = true;
     clearTimeout(this._exportCancelTimer);
@@ -442,32 +485,20 @@ export class EngineManager {
       this.exportPending.delete(reqId);
       req.reject(abortErr);
     }
-    // Give worker a clean window to abort stream loop, close SyncAccessHandle, and delete OPFS temp ZIP
-    const w = this.exportWorker;
-    this._exportCancelTimer = setTimeout(() => {
-      this._exportCancelTimer = null;
-      if (this.exportWorker === w && this.exportPending.size === 0) {
-        try { w.postMessage({ type: 'cleanup-export-temp', tempExportFile: null }); } catch { /* ignore */ }
-        this._exportUnloadTimer = setTimeout(() => {
-          this._exportUnloadTimer = null;
-          this._exportCancelling = false;
-          if (this.capabilities.lowMemory && this.exportWorker === w && this.exportPending.size === 0) {
-            this.unload('export');
-          }
-          // Fallback direct OPFS cleanup in case worker terminated before processing cleanup message
-          this.cleanupExportTemp(null).catch(() => {});
-        }, 350);
-      } else {
-        this._exportCancelling = false;
-      }
-    }, 250);
+    this._scheduleExportCancelCleanup(this.exportWorker, { preserveFiles });
     return true;
   }
 
-  async cleanupExportTemp(tempExportFile = null) {
+  async cleanupExportTemp(tempExportFile = null, { preserveFiles = null } = {}) {
+    const keepList = !tempExportFile && Array.isArray(preserveFiles) && preserveFiles.length > 0
+      ? preserveFiles.filter(Boolean)
+      : !tempExportFile && this._protectedTempWav
+      ? [this._protectedTempWav]
+      : null;
+
     if (this.exportWorker) {
       try {
-        this.exportWorker.postMessage({ type: 'cleanup-export-temp', tempExportFile });
+        this.exportWorker.postMessage({ type: 'cleanup-export-temp', tempExportFile, preserveFiles: keepList });
         return;
       } catch { /* fallback to direct OPFS cleanup */ }
     }
@@ -477,6 +508,16 @@ export class EngineManager {
         if (tempExportFile) {
           const dir = await root.getDirectoryHandle('studio-exports', { create: false });
           await dir.removeEntry(tempExportFile);
+        } else if (keepList && keepList.length > 0) {
+          const keepSet = new Set(keepList);
+          const dir = await root.getDirectoryHandle('studio-exports', { create: false });
+          const toDelete = [];
+          for await (const [name] of dir.entries()) {
+            if (!keepSet.has(name)) toDelete.push(name);
+          }
+          for (const name of toDelete) {
+            await dir.removeEntry(name, { recursive: true }).catch(() => {});
+          }
         } else {
           await root.removeEntry('studio-exports', { recursive: true });
         }

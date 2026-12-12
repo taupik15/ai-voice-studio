@@ -1229,6 +1229,7 @@ function loadAudioIntoPlayer({
   if (currentAudio?.tempWavFile && currentAudio.tempWavFile !== tempWavFile) {
     engineManager?.cleanupExportTemp(currentAudio.tempWavFile).catch(() => {});
   }
+  engineManager?.setProtectedTempWav(tempWavFile || null);
   let finalWav = wavBlob;
   if (!finalWav && pcm) {
     finalWav = encodeWav(pcm, sampleRate);
@@ -2468,7 +2469,9 @@ async function init() {
 
   $('btn-cancel-export')?.addEventListener('click', () => {
     if (!isExporting) return;
-    engineManager.cancelExport();
+    engineManager.cancelExport({
+      preserveFiles: currentAudio?.tempWavFile ? [currentAudio.tempWavFile] : null,
+    });
     showToast('Membatalkan ekspor...');
   });
 
@@ -2802,11 +2805,11 @@ async function init() {
     if (capabilities.canRunOmniVoiceWebGPU) {
       dot.classList.add('ready');
       statusText.textContent = 'WebGPU f16 & WASM Siap';
-      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.6.8';
+      $('mobile-engine-badge').textContent = 'WebGPU + WASM v3.7.0';
     } else {
       dot.classList.add('warn');
       statusText.textContent = 'WASM SIMD Aktif (No WebGPU f16)';
-      $('mobile-engine-badge').textContent = 'WASM SIMD v3.6.8';
+      $('mobile-engine-badge').textContent = 'WASM SIMD v3.7.0';
     }
 
     perfModal?.syncUI();
