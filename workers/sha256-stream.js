@@ -183,15 +183,23 @@ export class IncrementalSha256 {
  * Streams a file/blob in fixed-size slices (`chunkBytes`, default 2 MiB) into IncrementalSha256.
  * Yields briefly every 16 MiB so the worker stays responsive to cancellation and browser timers.
  */
-export async function computeSha256Streamed(readSlice, totalSize, { chunkBytes = STREAM_SHA256_CHUNK_BYTES } = {}) {
+export async function computeSha256Streamed(readSlice, totalSize, { chunkBytes = STREAM_SHA256_CHUNK_BYTES, signal = null } = {}) {
   if (typeof readSlice !== 'function' || !(totalSize > 0)) return null;
+  const checkAbort = () => {
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Verifikasi SHA-256 dibatalkan oleh pengguna.'), { name: 'AbortError', code: 'aborted' });
+    }
+  };
+  checkAbort();
   const hasher = new IncrementalSha256();
   const step = Math.max(64 * 1024, chunkBytes);
   let sinceYield = 0;
 
   for (let off = 0; off < totalSize; off += step) {
+    checkAbort();
     const len = Math.min(step, totalSize - off);
     const sliceBuf = await readSlice(off, len);
+    checkAbort();
     if (!sliceBuf || sliceBuf.byteLength !== len) {
       throw new Error(`Short read saat streaming SHA-256 pada offset ${off} (${sliceBuf?.byteLength || 0}/${len})`);
     }
@@ -202,5 +210,6 @@ export async function computeSha256Streamed(readSlice, totalSize, { chunkBytes =
       await new Promise((r) => setTimeout(r, 0));
     }
   }
+  checkAbort();
   return hasher.digestHex();
 }

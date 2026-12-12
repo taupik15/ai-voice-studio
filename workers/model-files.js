@@ -736,6 +736,7 @@ export async function evaluateSha256Integrity({
   preloadedBuffer = null,
   readStreamChunk = null,
   computeStreamHash = null,
+  signal = null,
 } = {}) {
   const normExpected = typeof expectedSha256 === 'string' && /^[0-9a-f]{64}$/i.test(expectedSha256.trim())
     ? expectedSha256.trim().toLowerCase()
@@ -758,7 +759,7 @@ export async function evaluateSha256Integrity({
     if (typeof computeStreamHash === 'function') {
       streamedSha = await computeStreamHash();
     } else if (typeof readStreamChunk === 'function') {
-      streamedSha = await computeSha256Streamed(readStreamChunk, size, { chunkBytes: STREAM_SHA256_CHUNK_BYTES });
+      streamedSha = await computeSha256Streamed(readStreamChunk, size, { chunkBytes: STREAM_SHA256_CHUNK_BYTES, signal });
     } else {
       return {
         ok: true,
@@ -860,7 +861,7 @@ export async function evaluateSha256Integrity({
 export async function verifyStoredFile(
   cache,
   url,
-  { kind = 'binary', jsonType = null, expectedMinBytes = 1, exactSize = 0, minBytes = 0, expectedSha256 = null, stagingId = null, manifestCacheName = MANIFEST_CACHE } = {}
+  { kind = 'binary', jsonType = null, expectedMinBytes = 1, exactSize = 0, minBytes = 0, expectedSha256 = null, stagingId = null, manifestCacheName = MANIFEST_CACHE, signal = null } = {}
 ) {
   const effectiveMin = Math.max(expectedMinBytes || 0, minBytes || 0);
 
@@ -1028,6 +1029,7 @@ export async function verifyStoredFile(
         size: file.size,
         expectedSha256,
         readStreamChunk: (off, len) => file.slice(off, off + len).arrayBuffer(),
+        signal,
       });
       return {
         ...info,
@@ -1109,6 +1111,7 @@ export async function verifyStoredFile(
           size: blob.size,
           expectedSha256,
           readStreamChunk: (off, len) => blob.slice(off, off + len).arrayBuffer(),
+          signal,
         });
         return {
           ...info,
@@ -1142,16 +1145,19 @@ export async function verifyStoredFile(
       const integ = await evaluateSha256Integrity({
         size,
         expectedSha256,
+        signal,
         readFullBuffer: size <= MAX_SHA256_BYTES ? () => readCached(cache, url) : null,
         computeStreamHash: size > MAX_SHA256_BYTES && expectedSha256
           ? async () => {
               const hasher = new IncrementalSha256();
               let sinceYield = 0;
               for (let i = 0; i < n; i++) {
+                if (signal?.aborted) throw createAbortError();
                 const r = await cache.match(partKey(url, size, i));
                 if (!r) throw new Error(`Bagian ${i + 1}/${n} hilang saat streaming SHA-256`);
                 const partBlob = await r.blob();
                 for (let off = 0; off < partBlob.size; off += STREAM_SHA256_CHUNK_BYTES) {
+                  if (signal?.aborted) throw createAbortError();
                   const len = Math.min(STREAM_SHA256_CHUNK_BYTES, partBlob.size - off);
                   const ab = await partBlob.slice(off, off + len).arrayBuffer();
                   hasher.update(new Uint8Array(ab));
@@ -1162,6 +1168,7 @@ export async function verifyStoredFile(
                   }
                 }
               }
+              if (signal?.aborted) throw createAbortError();
               return hasher.digestHex();
             }
           : null,
@@ -1178,6 +1185,7 @@ export async function verifyStoredFile(
       };
     }
   } catch (err) {
+    if (err?.name === 'AbortError' || err?.code === 'aborted') throw err;
     return { ...info, verified: false, corrupted: true, integrityStatus: 'corrupted', reason: `Verifikasi gagal dibaca: ${err.message}` };
   }
 
@@ -1386,6 +1394,9 @@ async function downloadWhole(cache, url, onBytes, { signal = null, maxConnection
 }
 
 async function downloadPartsToCacheOnly(cache, url, size, onBytes, { signal = null, maxConnections = DEFAULT_MAX_CONNECTIONS } = {}) {
+  // P2-P03: Each Cache API part buffers 32 MiB in RAM; cap concurrency to 1 on lowMemory phones (32 MiB peak)
+  // and at most 3 on Desktop (96 MiB peak instead of 192 MiB) to prevent Safari OOM when OPFS falls back.
+  const effectiveConns = maxConnections <= 2 ? 1 : Math.min(maxConnections, 3);
   const probe = await probeRemoteFile(url, { signal }).catch(() => ({ size: 0, finalUrl: url }));
   let activeUrl = probe.finalUrl || url;
   const refreshUrl = async () => {
@@ -1429,7 +1440,7 @@ async function downloadPartsToCacheOnly(cache, url, size, onBytes, { signal = nu
             } catch (e) {
               throw diskError(e);
             }
-          }, maxConnections, batchCtrl.signal);
+          }, effectiveConns, batchCtrl.signal);
         } catch (err) {
           if (err instanceof NoRangeSupport) {
             noRangeHit = true;

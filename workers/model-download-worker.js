@@ -315,6 +315,7 @@ async function handleDownloadComponent({ requestId, modelId, packageKey, lowMemo
       const report = await runInspectOrVerify(modelId, packageKey, {
         deepVerify: true,
         storedMeta: { ...(storedMeta || {}), onnxShards: shardNames, serverSizes },
+        signal,
       });
 
       if (!report.verified) {
@@ -365,7 +366,7 @@ async function handleDownloadComponent({ requestId, modelId, packageKey, lowMemo
   }
 }
 
-async function runInspectOrVerify(modelId, packageKey, { deepVerify = false, storedMeta = null } = {}) {
+async function runInspectOrVerify(modelId, packageKey, { deepVerify = false, storedMeta = null, signal = null } = {}) {
   const { files, shardNames } = await resolveFilesForComponent(modelId, packageKey, {
     allowFetchManifests: false,
     storedMeta,
@@ -386,6 +387,7 @@ async function runInspectOrVerify(modelId, packageKey, { deepVerify = false, sto
   const storagesUsed = new Set();
 
   for (const f of files) {
+    if (signal?.aborted) throw Object.assign(new Error('Dibatalkan'), { name: 'AbortError', code: 'aborted' });
     let rep;
     if (f.storage === 'manifest-cache') {
       rep = deepVerify
@@ -394,6 +396,7 @@ async function runInspectOrVerify(modelId, packageKey, { deepVerify = false, sto
             jsonType: f.jsonType,
             expectedMinBytes: f.expectedMinBytes || 10,
             expectedSha256: f.sha256 || null,
+            signal,
           })
         : await inspectManifestCacheFile(f.url);
     } else {
@@ -406,6 +409,7 @@ async function runInspectOrVerify(modelId, packageKey, { deepVerify = false, sto
             exactSize: f.serverSize || 0,
             minBytes: f.minBytes || 0,
             expectedSha256: f.sha256 || null,
+            signal,
           })
         : await inspectFileDetailed(cache, f.url, {
             allowNetwork: false,
@@ -641,6 +645,7 @@ async function handleStageUpdateComponent({ requestId, modelId, packageKey, lowM
             expectedMinBytes: f.expectedMinBytes || 10,
             expectedSha256: f.sha256 || null,
             manifestCacheName: stCacheName,
+            signal,
           });
         } else {
           rep = await verifyStoredFile(stCache, f.url, {
@@ -651,6 +656,7 @@ async function handleStageUpdateComponent({ requestId, modelId, packageKey, lowM
             minBytes: f.minBytes || 0,
             expectedSha256: f.sha256 || null,
             stagingId,
+            signal,
           });
         }
         const ok = !!rep.verified && !rep.corrupted;

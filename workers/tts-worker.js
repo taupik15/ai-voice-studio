@@ -1131,7 +1131,8 @@ async function synthesize(params) {
       postMessage({ type: 'cancelled', jobId });
       return;
     }
-    postMessage({ type: 'error', jobId, code: errorCode(err), message: `Synthesis failed: ${err.message}\n${err.stack}` });
+    console.warn('[tts-worker] synthesis failed:', err);
+    postMessage({ type: 'error', jobId, code: errorCode(err), message: err?.message || 'Sintesis OmniVoice gagal.' });
   }
 }
 
