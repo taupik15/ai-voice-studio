@@ -122,11 +122,8 @@ function solaStretch(input, alpha, sampleRate = 24000) {
   const numHops = Math.floor((input.length - winSize) / hopIn);
   if (numHops <= 1) return input;
 
-  // P2-P07: Preserve remaining tail (~33 ms) after final hop and normalize overlap correlation
-  const lastInEnd = Math.min(input.length, (numHops - 1) * hopIn + winSize);
-  const tailRem = Math.max(0, input.length - lastInEnd);
-  const outLen = (numHops - 1) * hopOut + winSize + tailRem;
-  const out = new Float32Array(outLen);
+  const baseLen = (numHops - 1) * hopOut + winSize;
+  const out = new Float32Array(baseLen);
   const window = new Float32Array(winSize);
   for (let i = 0; i < winSize; i++) {
     window[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (winSize - 1)));
@@ -175,25 +172,34 @@ function solaStretch(input, alpha, sampleRate = 24000) {
     outPos += hopOut;
   }
 
-  // Smoothly blend any remaining audio tail so final consonant/syllable is never truncated
-  if (tailRem > 0) {
-    const tailSrcStart = Math.max(0, input.length - tailRem);
-    const tailDstStart = (numHops - 1) * hopOut + winSize;
-    const blendLen = Math.min(hopOut, tailRem, tailDstStart);
-    for (let i = 0; i < tailRem; i++) {
-      const sample = input[tailSrcStart + i];
-      if (i < blendLen && lastBestIn + winSize + i < input.length) {
-        const w = (i + 1) / (blendLen + 1);
-        out[tailDstStart - blendLen + i] = out[tailDstStart - blendLen + i] * (1 - w) + sample * w;
-      }
-      if (tailDstStart + i < out.length) {
-        const fadeOut = i >= tailRem - 32 ? (tailRem - 1 - i) / 32 : 1;
-        out[tailDstStart + i] = sample * Math.max(0, fadeOut);
-      }
+  // P3-1: Complete the fading second half of the final Hann window with complementary (1 - window)
+  // gain and append remaining tail samples strictly ONCE (zero sample duplication / zero micro-echo).
+  const lastOutStart = (numHops - 1) * hopOut;
+  const tailAfter = Math.max(0, input.length - (lastBestIn + winSize));
+  if (tailAfter === 0) {
+    return out;
+  }
+
+  const finalOut = new Float32Array(baseLen + tailAfter);
+  finalOut.set(out, 0);
+
+  // Restore unity gain across the second half of the final Hann window [hopOut .. winSize)
+  for (let j = hopOut; j < winSize; j++) {
+    const srcIdx = lastBestIn + j;
+    if (srcIdx < input.length) {
+      finalOut[lastOutStart + j] += input[srcIdx] * (1 - window[j]);
     }
   }
 
-  return out;
+  // Append contiguous remaining tail samples with a gentle 32-sample (~1.3 ms) anti-click fade-out
+  const fadeLen = Math.min(32, tailAfter);
+  for (let i = 0; i < tailAfter; i++) {
+    const sample = input[lastBestIn + winSize + i];
+    const gain = i >= tailAfter - fadeLen ? (tailAfter - 1 - i) / fadeLen : 1;
+    finalOut[baseLen + i] = sample * Math.max(0, gain);
+  }
+
+  return finalOut;
 }
 
 /**
