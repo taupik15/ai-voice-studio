@@ -393,7 +393,7 @@ export class WhisperEngine {
       if (!this.resident) {
         this.drop(stem);
         if (activeLayerIdx >= 0) this.drop(layers[activeLayerIdx]);
-        this.drop(['e.ln.g', 'e.ln.b']);
+        this.drop(last); // P2-2: drops both e.ln.* AND any preloaded decoderNames()
       }
       throw err;
     }

@@ -259,9 +259,11 @@ export class AudioDecoder {
     enc.copyBufferToBuffer(plan.pcm, 0, plan.rb, 0, plan.pcm.size);
     d.queue.submit([enc.finish()]);
     await plan.rb.mapAsync(GPUMapMode.READ);
-    const pcm = new Float32Array(plan.rb.getMappedRange().slice(0));
-    plan.rb.unmap();
-    return pcm;
+    try {
+      return new Float32Array(plan.rb.getMappedRange().slice(0));
+    } finally {
+      try { plan.rb.unmap(); } catch { /* ignore */ }
+    }
   }
 
   plan(n) {
