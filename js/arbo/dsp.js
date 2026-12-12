@@ -351,10 +351,15 @@ export function analyzeReferenceAudio(audioBuffer) {
   // Gender classification based on pitch threshold
   // Male median F0 is typically 85-155 Hz, Female 165-255 Hz
   const isFemale = f0 >= 165;
+  // Kept for saved profile compatibility ('arba' vs 'arbo'); Paradee-8M is single-speaker (~120 Hz male base)
+  // so actual female/male pitch adaptation is performed via SOLA pitch_shift_semitones + EQ below.
   const baseSpeakerId = isFemale ? 1 : 0;
 
-  // Semitone difference relative to Arbo base model (~120 Hz)
-  const semitones = Math.max(-2.5, Math.min(2.0, 12 * Math.log2(f0 / 120)));
+  // P2-F04: Calibrate female Acoustic Fast cloning into natural non-chipmunk SOLA range (+3.8..+5.8 st,
+  // matching built-in Arba +4.5 st / Sita +5.5 st) instead of capping at +2.0 st (which sounded male).
+  const semitones = isFemale
+    ? 3.8 + Math.min(1, Math.max(0, (f0 - 165) / 85)) * 2.0
+    : Math.max(-3.0, Math.min(2.5, 12 * Math.log2(f0 / 120)));
 
   const recipe = {
     pitch_shift_semitones: parseFloat(semitones.toFixed(2))
