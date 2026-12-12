@@ -1,14 +1,14 @@
-# AI Voice Studio (v3.5 — High-Speed Studio)
+# AI Voice Studio (v3.6.5 — High-Speed Studio)
 
 Aplikasi web **100% statis (GitHub Pages)** untuk Text-to-Speech (TTS) multilingual, **Neural Zero-Shot Voice Cloning**, Voice Studio, dan Audio Production Studio langsung di browser (iPhone Safari/PWA, Android Chrome, dan Desktop) — **tanpa backend, tanpa server, dan tanpa API berbayar**.
 
 Seluruh bobot model AI diunduh langsung dari Hugging Face / CDN ke penyimpanan lokal browser (OPFS / IndexedDB / Cache Storage) dan tidak disimpan di repository GitHub.
 
-## Fitur Utama (v3.5)
+## Fitur Utama (v3.6.5)
 
 - **Dual Local AI Engine (Web Workers):**
   - **ArboTTS Fast (`Paradee-8M INT8`, ~8,6 MB):** WASM SIMD multi-worker pool (1–4 worker paralel, 45 dtk idle warm reuse di Desktop) + off-thread RBJ Biquad EQ & SOLA pitch-shift, mendukung Bahasa Indonesia & Inggris lengkap dengan ejaan angka, desimal, dan persen.
-  - **OmniVoice Pro (`WebGPU f16`, ~1,21 GB):** Multilingual (ID, EN, MS, JA, ZH, ES, FR, HI, dll.), preset **Turbo (12) / Cepat (16) / Seimbang (20) / Maksimal (32 steps)**, reusable GPU `Plan.reconfigure()`, isolated `decoder-worker.js` anti-refresh iPhone, dan tag ekspresi (`[laughter]`, `[sigh]`, `[pause 0.8s]`, `[pause 500ms]`).
+  - **OmniVoice Pro (`WebGPU f16`, ~1,21 GB; Desktop tanpa f16 memakai ONNX Runtime ~2,4 GB):** Multilingual (ID, EN, MS, JA, ZH, ES, FR, HI, dll.), auto-accent bahasa, **Kunci Suara Ini** (instan tanpa Encoder), preset **12/16/20/32 steps**, reusable GPU `Plan.reconfigure()`, dan isolated `decoder-worker.js` anti-refresh iPhone. Pada perangkat tanpa WebGPU f16 di HP atau bila butuh alternatif CPU ringan, gunakan **ArboTTS Fast**.
 - **Voice Cloning & Voice Studio:**
   - **Neural Zero-Shot Cloning (`HiggsAudioV2 Encoder`, ~622 MB)** dengan mode hemat VRAM (`resident: false` di mobile) + opsional **Auto-Transkrip Whisper Large-v3-Turbo (~936 MB)**.
   - **Acoustic Fast Clone** berbasis ArboTTS tanpa model tambahan.
